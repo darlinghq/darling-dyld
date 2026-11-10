@@ -142,8 +142,6 @@ const char* validateAdapterRows(const AdapterRow* rows, size_t count)
 
 // ------------------------------------------------------------------------------------------ thunks
 
-static const uint32_t kNop = 0xD503201F;
-
 static void putLiteral(uint32_t* words, uint64_t value)
 {
 	words[0] = (uint32_t)value;
@@ -501,22 +499,25 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 	}
 
 	// The callee gets private copies of both structs: the caller's can be read-only, and another thread can write to the
-	// caller's memory while the call runs, so nothing is read from it again after the copy. The old action is copied
-	// out afterwards, and the handler that is remembered as handed out is the one in the private copy.
+	// caller's memory while the call runs, so nothing is read from it again after the copy. The old action goes back to
+	// the caller only when the call succeeded (a failed call leaves it as it was). The copies are plain memcpy: under
+	// Darling an invalid act or old action faults in the caller's own sigaction too (libplatform's sigaction.c reads
+	// act->sa_handler, the emulated syscall writes the old action directly), so there is no EFAULT to preserve.
 	uint64_t structCopy[2];
 	uint64_t oldCopy[2];
-	bool structGenuine = false;
+	bool actCopied = false, structGenuine = false;
 	void* callerOld = nullptr;
 	if ( (row->structArg != 0) && (a[row->structArg - 1] != 0) ) {
 		memcpy(structCopy, (const void*)a[row->structArg - 1], sizeof(structCopy));
 		const HandlerArg arg = authenticateHandler(structCopy[0]);
 		structCopy[0] = arg.value;
 		structGenuine = arg.genuine;
+		actCopied = true;
 		a[row->structArg - 1] = (uint64_t)structCopy;
 	}
 	if ( (row->structArg != 0) && (a[row->structArg] != 0) ) {
 		callerOld = (void*)a[row->structArg];
-		memcpy(oldCopy, callerOld, sizeof(oldCopy));
+		oldCopy[0] = oldCopy[1] = 0;
 		a[row->structArg] = (uint64_t)oldCopy;
 	}
 
@@ -556,16 +557,23 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 	if ( originalDescriptor != 0 )
 		((BlockLiteral*)originalBlock)->descriptor = (void*)originalDescriptor;
 	const int32_t sig = signalNumber(a[0]);
-	if ( row->structArg != 0 ) {
-		// sigaction returned 0: the handler in act is the one installed (remembered only when its signature was real), and
-		// the old action holds the handler that plain code has, which arm64e code may pass back
-		if ( ((int)result == 0) && (a[row->structArg - 1] != 0) )
-			recordInstalledHandler(sig, structGenuine ? structCopy[0] : 0);
+	if ( (row->structArg != 0) && ((int)result == 0) ) {
+		// sigaction succeeded. The old action holds the handler that was installed before. Like signal(), it is signed
+		// only when it is the one that arm64e code installed with a real signature; any other (plain code's) goes back as it
+		// is, and is remembered so that arm64e code can pass it back. This looks at the table before the new handler is
+		// recorded in it.
 		if ( callerOld != nullptr ) {
+			if ( !isSpecialHandler(oldCopy[0]) ) {
+				if ( wasInstalledHere(sig, oldCopy[0]) )
+					oldCopy[0] = AdapterSign::signPointer(oldCopy[0], nullptr, false, 0, 0);
+				else
+					recordHandedOut(oldCopy[0]);
+			}
 			memcpy(callerOld, oldCopy, sizeof(oldCopy));
-			if ( (int)result == 0 )
-				recordHandedOut(oldCopy[0]);
 		}
+		// the handler in act is the one installed, remembered only when its signature was real
+		if ( actCopied )
+			recordInstalledHandler(sig, structGenuine ? structCopy[0] : 0);
 	}
 	switch ( row->ret ) {
 		case ReturnFix::None:

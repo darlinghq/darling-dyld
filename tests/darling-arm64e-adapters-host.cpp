@@ -284,7 +284,19 @@ static void checkTable()
 // ---------------------------------------------------------------- helpers for the authentication checks
 
 static bool gFpac;
-static void touch() { }
+// functions whose address, signed with modifier 0, differs from the address: with the process's random key about one
+// in 128 would sign to itself, and a "corrupted" copy of that is no corruption at all
+static void touch0() { }
+static void touch1() { }
+static void touch2() { }
+static void touch3() { }
+static uint64_t touch()
+{
+	for (void (*f)() : { touch0, touch1, touch2, touch3 })
+		if ( oracleSign((uint64_t)f, 0) != (uint64_t)f )
+			return (uint64_t)f;
+	return (uint64_t)touch0;
+}
 static uint64_t callArg0(uint64_t p, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
 {
 	((void (*)())p)();
@@ -298,7 +310,7 @@ static void detectFpac()
 	pid_t pid = fork();
 	if ( pid == 0 ) {
 		signal(SIGSEGV, SIG_DFL);
-		oracleAuth(corrupted(oracleSign(codeAddress(1), 0)), 0);
+		oracleAuth(corrupted(oracleSign(codeWithSignature(0), 0)), 0);
 		_exit(0);
 	}
 	int status = 0;
@@ -426,8 +438,8 @@ static int childOutput(void (*body)(), std::string& out)
 }
 
 static Fn8 gCallingThunk;
-static void callGoodPointer() { gCallingThunk(oracleSign((uint64_t)&touch, 0), 0, 0, 0, 0, 0, 0, 0); }
-static void callCorruptedPointer() { gCallingThunk(corrupted(oracleSign((uint64_t)&touch, 0)), 0, 0, 0, 0, 0, 0, 0); }
+static void callGoodPointer() { gCallingThunk(oracleSign(touch(), 0), 0, 0, 0, 0, 0, 0, 0); }
+static void callCorruptedPointer() { gCallingThunk(corrupted(oracleSign(touch(), 0)), 0, 0, 0, 0, 0, 0, 0); }
 
 static void checkAuthRows()
 {
@@ -594,7 +606,7 @@ static void checkHandlerRoundTrip()
 	// ones are refused. Shifting the start by 0..64 puts the wrap-around at every slot, so a ring that is a slot too long
 	// or too short loses a handler in one of the rounds.
 	if ( !gFpac ) {
-		uint64_t next = 0x000000010000a000ULL;
+		uint64_t next = 0x0000000200000000ULL;	// far from every other test's handlers: a value already in the ring is not entered twice
 		auto fresh = [&]() { next = codeWithSignatureAfter(next + 0x40, 0); return next; };
 		for (int shift = 0; shift <= 64; ++shift) {
 			for (int i = 0; i != shift; ++i) {
@@ -751,7 +763,7 @@ static void checkSignalNumbers()
 	// SIG_HOLD (5) is only for sigset, which has no adapter: here it is a pointer like any other and does not authenticate
 	if ( !gFpac ) {
 		sig(14, 5, 0, 0, 0, 0, 0, 0);
-		CHECK(gSeen[1] == oracleAuth(5, 0) && gSeen[1] != 5, "signal numbers: SIG_HOLD reached the callee as a valid pointer");
+		CHECK(gSeen[1] == oracleAuth(5, 0) && ((oracleSign(5, 0) == 5) || (gSeen[1] != 5)), "signal numbers: SIG_HOLD reached the callee as a valid pointer");
 	}
 }
 
@@ -776,7 +788,8 @@ static void checkBlockCopy()
 	CHECK(t((uint64_t)&original, 0, 0, 0, 0, 0, 0, 0) == (uint64_t)&gHeapResult, "Block_copy: the block pointer changed");
 	CHECK(oracleAuth((uint64_t)gHeapResult.invoke, (uint64_t)&gHeapResult.invoke) == plainTarget, "Block_copy: the copy's invoke is not signed for its own address (IA, address-diversified, discriminator 0)");
 	CHECK(gHeapResult.flags == kHeap, "Block_copy: flags changed");
-	CHECK((uint64_t)original.invoke != (uint64_t)gHeapResult.invoke || (uint64_t)&original == (uint64_t)&gHeapResult, "Block_copy: the copy kept the stale signature");
+	// (the two signatures differ unless the PAC of the two addresses happens to be equal, about once in 128)
+	CHECK(oracleSign(plainTarget, (uint64_t)&original.invoke) == oracleSign(plainTarget, (uint64_t)&gHeapResult.invoke) || (uint64_t)original.invoke != (uint64_t)gHeapResult.invoke, "Block_copy: the copy kept the stale signature");
 
 	// the original's signature is checked first: a corrupted one is not turned into a valid signature for the copy. With
 	// FPAC the failed authentication itself stops the process, so these two run without it.
@@ -940,7 +953,7 @@ static void checkDispatch()
 
 		// a stack block with a corrupted signature reaches the callee unusable and is left as it was
 		Block badStack = stack;
-		badStack.invoke = (void*)corrupted(oracleSign(target, (uint64_t)&badStack.invoke));
+		badStack.invoke = (void*)corrupted(oracleSign(codeWithSignature((uint64_t)&badStack.invoke), (uint64_t)&badStack.invoke));
 		void* badOriginal = badStack.invoke;
 		if ( !gFpac ) {
 			t(0x1010, (uint64_t)&badStack, 0, 0, 0, 0, 0, 0);
@@ -1099,6 +1112,73 @@ static void checkReusedGlobalAddress()
 	CHECK(gSeen[1] == (uint64_t)third, "the new mirror of a reused global block address was not reused");
 }
 
+// A failed call leaves the caller's old action exactly as it was; a successful one hands back what the callee wrote.
+static void checkOldActionWriteBack()
+{
+	Fn8 act = thunkFor("_sigaction");
+	struct Act { uint64_t handler; uint32_t mask; int32_t flags; };
+	Act good = { oracleSign(codeWithSignature(0), 0), 1, 2 };
+
+	// a failed call leaves the caller's old action exactly as it was, whatever the callee wrote into the copy it was given
+	Act untouched = { 0x7777, 0x88, 0x99 };
+	static Act written;
+	written = { 0x5555, 0x66, 0x77 };
+	gHook = [](const uint64_t* a) { if (a[2]) memcpy((void*)a[2], &written, sizeof(written)); };
+	gFakeResult = 0xffffffffULL;
+	act(5, (uint64_t)&good, (uint64_t)&untouched, 0, 0, 0, 0, 0);
+	CHECK(untouched.handler == 0x7777 && untouched.mask == 0x88 && untouched.flags == 0x99, "a failed sigaction changed the caller's old action (0x%llx)", (unsigned long long)untouched.handler);
+	// and a successful one hands it back
+	gFakeResult = 0;
+	act(5, (uint64_t)&good, (uint64_t)&untouched, 0, 0, 0, 0, 0);
+	CHECK(untouched.handler == 0x5555 && untouched.mask == 0x66 && untouched.flags == 0x77, "a successful sigaction did not hand back the old action");
+	gHook = nullptr;
+}
+
+// The old action is signed like signal()'s result: only when it is the handler that arm64e code installed with a real
+// signature. Plain code's handlers, and SIG_DFL and SIG_IGN, come back as they are.
+static void checkOldActionSigning()
+{
+	Fn8 act = thunkFor("_sigaction");
+	struct Act { uint64_t handler; uint32_t mask; int32_t flags; };
+	const uint64_t handlerA = oracleSign(codeWithSignature(0), 0), plainA = oracleStrip(handlerA);
+	const uint64_t handlerB = oracleSign(codeWithSignature(0) + 0x400, 0);
+	const uint64_t plainOld = codeWithSignatureAfter(0x000000010000b000ULL, 0);
+	static uint64_t oldWritten;
+	gHook = [](const uint64_t* a) { if (a[2]) ((Act*)a[2])->handler = oldWritten; };
+	gFakeResult = 0;
+
+	// arm64e code installs A; the next call, installing B, reads A back: signed, and the chained call authenticates
+	Act installA = { handlerA, 0, 0 }, installB = { handlerB, 0, 0 }, old = { 0, 0, 0 };
+	oldWritten = 0;
+	act(18, (uint64_t)&installA, 0, 0, 0, 0, 0, 0);
+	oldWritten = plainA;
+	act(18, (uint64_t)&installB, (uint64_t)&old, 0, 0, 0, 0, 0);
+	CHECK(old.handler != plainA && oracleAuth(old.handler, 0) == plainA, "old action: the handler arm64e code installed came back unsigned (0x%llx)", (unsigned long long)old.handler);
+
+	// plain code's handler comes back as it is, and the ring takes it
+	oldWritten = plainOld;
+	act(18, (uint64_t)&installA, (uint64_t)&old, 0, 0, 0, 0, 0);
+	CHECK(old.handler == plainOld, "old action: a plain handler was signed (0x%llx)", (unsigned long long)old.handler);
+
+	// SIG_DFL and SIG_IGN come back as they are, even for a signal that arm64e code has installed a handler on
+	for (uint64_t special : { 0ULL, 1ULL }) {
+		oldWritten = special;
+		old.handler = 0xabc;
+		act(18, (uint64_t)&installB, (uint64_t)&old, 0, 0, 0, 0, 0);
+		CHECK(old.handler == special, "old action: special value %llu came back as 0x%llx", (unsigned long long)special, (unsigned long long)old.handler);
+	}
+
+	// A is recorded again by installing it; a handler that only the ring accepted is not: it is never signed
+	oldWritten = 0;
+	act(17, (uint64_t)&installA, 0, 0, 0, 0, 0, 0);
+	Act viaRing = { plainOld, 0, 0 };
+	act(17, (uint64_t)&viaRing, 0, 0, 0, 0, 0, 0);	// accepted through the ring, installed, recorded as 0
+	oldWritten = plainOld;
+	act(17, (uint64_t)&installB, (uint64_t)&old, 0, 0, 0, 0, 0);
+	CHECK(old.handler == plainOld, "old action: a handler that only the ring accepted was signed (0x%llx)", (unsigned long long)old.handler);
+	gHook = nullptr;
+}
+
 static void checkSigaction()
 {
 	Fn8 t = thunkFor("_sigaction");
@@ -1234,6 +1314,8 @@ int main(int argc, char** argv)
 	checkReusedGlobalAddress();
 	checkRefusedBlocks();
 	checkSigaction();
+	checkOldActionWriteBack();
+	checkOldActionSigning();
 	checkHandlerRoundTrip();
 	checkSignalNumbers();
 	checkNoSigningOracle();
