@@ -771,15 +771,19 @@ static Block gHeapResult;
 static void checkBlockCopy()
 {
 	Fn8 t = thunkFor("__Block_copy");
-	const uint64_t target = codeWithSignature(0);
 	Block original = { nullptr, 0, 0, nullptr, nullptr };
-	// the original's signature must differ from the one the copy gets, or the stale-signature check below says nothing
-	uint64_t originalTarget = codeWithSignature((uint64_t)&original.invoke);
-	while ( oracleSign(originalTarget, (uint64_t)&original.invoke) == oracleSign(originalTarget, (uint64_t)&gHeapResult.invoke) )
-		originalTarget = signedCodeFrom(originalTarget + 0x40, (uint64_t)&original.invoke);
-	original.invoke = (void*)oracleSign(originalTarget, (uint64_t)&original.invoke);
-	const uint64_t plainTarget = oracleStrip((uint64_t)original.invoke);
-	(void)target;
+	// the original's signature must be real and differ from the one the copy gets (or the stale-signature check below
+	// says nothing), and a signature made for modifier 0 must not authenticate at the copy's address (or a re-sign without
+	// address diversity is caught only when the two PAC fields collide, about once in 128)
+	uint64_t plainTarget = codeWithSignature(0);
+	while ( (oracleSign(plainTarget, (uint64_t)&original.invoke) == plainTarget)
+		 || (oracleSign(plainTarget, (uint64_t)&original.invoke) == oracleSign(plainTarget, (uint64_t)&gHeapResult.invoke))
+		 || (oracleAuth(oracleSign(plainTarget, 0), (uint64_t)&gHeapResult.invoke) == plainTarget) )
+		plainTarget += 0x40;
+	original.invoke = (void*)oracleSign(plainTarget, (uint64_t)&original.invoke);
+	CHECK(oracleAuth(oracleSign(plainTarget, 0), (uint64_t)&gHeapResult.invoke) != plainTarget,
+	      "the Block_copy target verifies a signature made for modifier 0: the no-diversity mutant would survive");
+	CHECK(oracleAuth((uint64_t)original.invoke, (uint64_t)&original.invoke) == plainTarget, "the original's invoke is not signed for its own address");
 
 	// the plain Block_copy moves the literal and leaves the stale signature in the copy
 	gHeapResult = original;
