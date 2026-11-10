@@ -97,7 +97,7 @@
 		}
 		if ( !callerIsArm64e )
 			return result;
-		// a callback-taking export of a plain image is handed out as the thunk that strips the caller's signatures
+		// a callback-taking export of a plain image is handed out as the thunk that authenticates the caller's signatures
 		const ImageLoader* resultImage = dyld::findImageContainingAddress(result);
 		if ( resultImage != NULL )
 			result = (void*)dyld3::darling::adaptedTarget(machoName, (uint64_t)result, dyld3::darling::cpusubtypeIsArm64e(resultImage->machHeader()->cpusubtype));
