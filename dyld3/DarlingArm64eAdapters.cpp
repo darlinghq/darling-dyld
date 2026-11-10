@@ -358,8 +358,8 @@ static bool wasInstalledHere(uint64_t signalNumber, uint64_t handler)
 }
 
 // An arm64e image signs a block's copy and dispose helpers (IA, address diversified) and the plain blocks runtime calls
-// them unsigned, so such a block cannot be handed to plain code: until the arm64e shim exists the call stops here, with
-// the reason.
+// them unsigned, and rewriting a shared block would corrupt it for its other users; the proxy block that would serve both
+// needs an arm64e compiled shim: until then the call stops here, with the reason.
 static void refuseBlock(const AdapterRow* row, const char* what)
 {
 	dyld::warn("arm64e adapters: %s was passed %s by an arm64e image; plain code cannot call it and rewriting it in place would corrupt it for its other users: this needs the arm64e shim (decision Q3 option B)\n", row->symbol, what);
@@ -410,12 +410,13 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 			a[i] = authenticateFunction(a[i]);
 	}
 
-	// An address-diversified invoke is authenticated with the address of its own field. A stack block that the callee
-	// copies or runs before it returns gets its signature back afterwards; a heap block stays authenticated, so arm64e
-	// code that calls that same object itself later faults (not shown by the probe: L2 checks 07-09 use stack and global blocks).
-	// A block with copy or dispose helpers is refused, since plain code would call its signed helpers. A block that plain
-	// code made goes through as it is, and an invoke that fails authentication is never written into the caller's block: it
-	// stays signed, so plain code that calls it faults. The descriptor pointer is stripped and restored with the invoke.
+	// An address-diversified invoke is authenticated with the address of its own field. A stack block is rewritten for the
+	// call only (the callee copies it or runs it before it returns) and gets its signature back afterwards. A heap block
+	// is shared: plain code needs its invoke unsigned and arm64e code needs it signed, and no rewrite serves both, so it
+	// is refused. So is any block with copy or dispose helpers, whose pointers arm64e signs and plain code calls unsigned.
+	// A block that plain code made goes through as it is, and an invoke that fails authentication is never written into the
+	// caller's block: it stays signed, so plain code that calls it faults. The descriptor pointer is stripped and restored with
+	// the invoke.
 	void** restoreSlot = nullptr;
 	void* restoreValue = nullptr;
 	void* restoreDescriptor = nullptr;
@@ -424,17 +425,17 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 		// refused before any authentication, which with FPAC would stop the process without the message
 		if ( ((block->flags & kBlockIsGlobal) == 0) && (block->flags & kBlockHasCopyDispose) )
 			refuseBlock(row, "a block with copy and dispose helpers");
+		if ( ((block->flags & kBlockIsGlobal) == 0) && (block->flags & kBlockNeedsFree) )
+			refuseBlock(row, "a heap block");
 		const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, (uint64_t)&block->invoke);
 		if ( block->flags & kBlockIsGlobal ) {
 			a[row->blockArg - 1] = (uint64_t)mirrorOfGlobalBlock(block, plainInvoke);
 		}
 		else {
 			if ( authenticated(plainInvoke) ) {
-				if ( (block->flags & kBlockNeedsFree) == 0 ) {
-					restoreSlot = &block->invoke;
-					restoreValue = block->invoke;
-					restoreDescriptor = block->descriptor;
-				}
+				restoreSlot = &block->invoke;
+				restoreValue = block->invoke;
+				restoreDescriptor = block->descriptor;
 				block->invoke = (void*)plainInvoke;
 				block->descriptor = (void*)stripData((uint64_t)block->descriptor);
 			}
