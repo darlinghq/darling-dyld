@@ -1963,20 +1963,6 @@ bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
 	return p(imageIndex);
 }
 
-uint32_t _dyld_objc_class_count()
-{
-	if ( gUseDyld3 )
-		return dyld3::_dyld_objc_class_count();
-
-	DYLD_NO_LOCK_THIS_BLOCK;
-	typedef uint32_t (*funcType)(void);
-	static funcType __ptrauth_dyld_function_ptr p = NULL;
-
-	if(p == NULL)
-		dyld_func_lookup_and_resign("__dyld_objc_class_count", &p);
-	return p();
-}
-
 // The Swift runtime's other dyld SPIs. Darling serves none of the cache's Swift or objc preoptimization tables, so each
 // lookup answers "not found" (NULL, false) and the version is 0, meaning "no optimizations". The Swift runtime then ignores
 // the find_* answers and the shared cache range, and scans every conformance section, which does not depend on
@@ -2648,6 +2634,34 @@ const char* _dyld_get_objc_selector(const char* selName)
         return dyld3::_dyld_get_objc_selector(selName);
 
     return nullptr;
+}
+
+const void* _dyld_for_objc_header_opt_ro(void)
+{
+    if ( gUseDyld3 )
+        return dyld3::_dyld_for_objc_header_opt_ro();
+
+    return (gObjCOpt != nullptr) ? gObjCOpt->headeropt_ro() : nullptr;
+}
+
+void* _dyld_for_objc_header_opt_rw(void)
+{
+    if ( gUseDyld3 )
+        return dyld3::_dyld_for_objc_header_opt_rw();
+
+    return (gObjCOpt != nullptr) ? gObjCOpt->headeropt_rw() : nullptr;
+}
+
+uint32_t _dyld_objc_class_count(void)
+{
+    if ( gUseDyld3 )
+        return dyld3::_dyld_objc_class_count();
+
+    const objc_opt::objc_opt_t* opt = gObjCOpt;
+    if ( opt == nullptr )
+        return 0;
+    const objc::ClassHashTable* classes = opt->classOpt();
+    return (classes != nullptr) ? classes->classCount() : 0;
 }
 
 // This dyld2 loader does not allocate a separate protected dyld stack.

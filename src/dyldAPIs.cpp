@@ -2374,8 +2374,8 @@ uint32_t _dyld_objc_class_count()
 	if ( cache == nullptr )
 		return 0;
 	const objc_opt::objc_opt_t* objcOpt = cache->objcOpt();
-	const objc_opt::objc_clsopt_t* classes = (objcOpt != nullptr) ? objcOpt->clsopt() : nullptr;
-	return (classes != nullptr) ? classes->occupied : 0;
+	const objc::ClassHashTable* classes = (objcOpt != nullptr) ? objcOpt->classOpt() : nullptr;
+	return (classes != nullptr) ? classes->classCount() : 0;
 #endif
 }
 
