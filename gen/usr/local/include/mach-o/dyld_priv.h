@@ -875,6 +875,9 @@ extern const void *_dyld_find_pointer_hash_table_entry(const void *table,
 
 // Defined when the lookup above is available.
 #define DYLD_FIND_POINTER_HASH_TABLE_ENTRY_DEFINED 1
+// Called only by the Swift runtime to find the shared cache's prespecialized metadata. NULL when there is none.
+extern const void* _dyld_get_swift_prespecialized_data(void);
+#define DYLD_GET_SWIFT_PRESPECIALIZED_DATA_DEFINED 1
 
 //
 // Returns if the given app needs a closure built.
