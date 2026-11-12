@@ -45,7 +45,7 @@ OVERRIDE_MAIN = <<~CPP
   }
   static uint64_t stubAddress(const std::string &symbol) {
     static const std::map<std::string, uint64_t> stubs = {{"_alpha", 0x111100001000ull}, {"_gamma", 0x111100002000ull}, {"_delta_data", 0x111100003000ull},
-      {"_bravo", 0x111100004000ull}, {"_unexplained", 0x111100006000ull}, {"_OBJC_CLASS_$_beta", 0x111100005000ull}};   // _charlie has none: missing; _beta is of an export kind that is not understood (2 in the modes that need it), or kind 1 / 8 in mainKind1 / mainKind8
+      {"_bravo", 0x111100004000ull}, {"_unexplained", 0x111100006000ull}, {"_OBJC_CLASS_$_beta", 0x111100005000ull}, {"_plain_only", 0x111100007000ull}};   // _charlie has none: missing; _beta is of an export kind that is not understood (2 in the modes that need it), or kind 1 / 8 in mainKind1 / mainKind8
     auto it = stubs.find(symbol); return it == stubs.end() ? 0 : it->second;
   }
   struct Snapshot { std::vector<uint64_t> words; };
@@ -65,6 +65,13 @@ OVERRIDE_MAIN = <<~CPP
   }
   static uint64_t word(const Snapshot &s, const Fixture &f, uint64_t slot) { return s.words[(slot - f.gotMapAddr) / 8]; }
   static uint64_t *slotPtr(uint64_t slot) { return (uint64_t *)slot; }
+  // The encoding of a plain location, decoded here from the flags word (not by the reader): what the written pointer must carry.
+  struct Decoded { bool auth, addrDiv, keyData, explained; unsigned disc, addend, high7; };
+  static Decoded decodeFlags(uint32_t f) {
+    Decoded d; d.auth = f & 1; d.high7 = (f >> 1) & 0x7f; d.addend = d.auth ? (f >> 9) & 0x1f : (f >> 9) & 0x7f;
+    d.addrDiv = d.auth && ((f >> 14) & 1); d.keyData = d.auth && ((f >> 15) & 1); d.disc = d.auth ? f >> 16 : 0;
+    d.explained = d.auth ? d.high7 == 0 : (f >> 16) == 0; return d;
+  }
 
   struct Rejections { unsigned trials = 0, rejected = 0; void add(bool ok) { ++trials; if (!ok) ++rejected; } };
 
@@ -95,11 +102,14 @@ OVERRIDE_MAIN = <<~CPP
     CHECK(cache->overridePatchGotSlots(1, resolver, nullptr, &stats) == nullptr);
     CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 6 && stats.unexplained == 1 && stats.missingExports == 0 && stats.missingSlots == 0);
     CHECK(stats.patched + stats.unexplained + stats.missingSlots == stats.slots && !stats.alreadyApplied);
-    CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_gamma", "_delta_data"}));     // _beta is not even looked up
+    // the plain locations of the clients: _alpha x5, _gamma, _plain_only patched; _beta (kind 7) is not understood
+    CHECK(stats.plainSlots == 8 && stats.plainPatched == 7 && stats.plainUnexplained == 1 && stats.plainMissing == 0);
+    // one lookup per export for the GOT and the plain table together: _alpha and _gamma are not looked up again, only _plain_only is new; _beta is not even looked up
+    CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_gamma", "_delta_data", "_plain_only"}));
     // writable only once the first write is about to happen: the first lookup still sees read-only, a later one sees writable
     CHECK(permsAtResolve[0] == "r--p" && permsAtResolve[2] == "rw-p");
     CHECK(permissions(f.gotMapAddr) == "r--p");                 // restored on return
-    CHECK(otherAtResolve == (std::vector<std::string>{"r--p", "r--p", "r--p"}) && permissions(otherData) == "r--p");
+    CHECK(otherAtResolve == (std::vector<std::string>{"r--p", "r--p", "r--p", "r--p"}) && permissions(otherData) == "r--p");
 
     // --- exporter 2 (libexpb): _charlie is not provided, _unexplained has an encoding nobody can explain ---
     DyldSharedCache::PatchOverrideStats stats2;
@@ -107,15 +117,35 @@ OVERRIDE_MAIN = <<~CPP
     CHECK(cache->overridePatchGotSlots(2, resolver, nullptr, &stats2) == nullptr);
     CHECK(stats2.exports == 3 && stats2.slots == 3 && stats2.patched == 1 && stats2.unexplained == 1 && stats2.missingExports == 1 && stats2.missingSlots == 1);
     CHECK(stats2.patched + stats2.unexplained + stats2.missingSlots == stats2.slots);
+    // _bravo x2 patched, _charlie x2 missing, _unexplained: one encoding that cannot be explained, one patched
+    CHECK(stats2.plainSlots == 6 && stats2.plainPatched == 3 && stats2.plainUnexplained == 1 && stats2.plainMissing == 2);
+    CHECK(stats2.plainPatched + stats2.plainUnexplained + stats2.plainMissing == stats2.plainSlots);
     CHECK(permissions(f.gotMapAddr) == "r--p");
 
     // --- an independent walk of the whole GOT mapping ---
     const Snapshot after = snapshot(f);
     std::map<uint64_t, const Got *> listed; for (const Got &g : f.got) listed[g.slot] = &g;
-    Rejections wrongModifier;
-    unsigned patchedSeen = 0, untouchedSeen = 0;
+    std::map<uint64_t, const Plain *> plainListed; for (const Plain &p : f.plain) plainListed[p.slot] = &p;
+    Rejections wrongModifier, wrongModifierPlain, wrongKeyPlain;
+    unsigned patchedSeen = 0, untouchedSeen = 0, plainPatchedSeen = 0;
     for (uint64_t slot = f.gotMapAddr; slot < f.gotMapAddr + f.gotMapSize; slot += 8) {
       const uint64_t was = word(before, f, slot), now = word(after, f, slot);
+      auto plainIt = plainListed.find(slot);
+      if (plainIt != plainListed.end()) {
+        // a client's own pointer: its symbol's stub plus ITS OWN addend, signed with ITS OWN key, discriminator and address diversity
+        const Plain &p = *plainIt->second; const Decoded d = decodeFlags(p.flags);
+        if (!d.explained || p.symbol == "_OBJC_CLASS_$_beta" || p.symbol == "_charlie") { CHECK(now == was); ++untouchedSeen; continue; }
+        const uint64_t target = stubAddress(p.symbol) + d.addend; ++plainPatchedSeen;
+        if (d.auth) {
+          const uint64_t modifier = d.addrDiv ? ((slot & 0x0000ffffffffffffull) | ((uint64_t)d.disc << 48)) : d.disc;
+          CHECK(authenticates(d.keyData, now, modifier, target));
+          wrongModifierPlain.add(authenticates(d.keyData, now, modifier ^ 1, target));
+          wrongKeyPlain.add(authenticates(!d.keyData, now, modifier, target));
+        } else {
+          CHECK(now == (target | ((uint64_t)d.high7 << 57)));
+        }
+        continue;
+      }
       auto it = listed.find(slot);
       const bool shouldPatch = it != listed.end() && it->second->explained && it->second->symbol != "_OBJC_CLASS_$_beta" && it->second->symbol != "_charlie";
       if (!shouldPatch) { CHECK(now == was); ++untouchedSeen; continue; }
@@ -130,11 +160,12 @@ OVERRIDE_MAIN = <<~CPP
       }
     }
     CHECK(patchedSeen == 7);
+    // 7 + 3 patched. A wrong modifier or key is rejected, up to the chance that a short signature collides: the same tolerance as for the GOT
+    CHECK(plainPatchedSeen == 10 && wrongModifierPlain.trials == 7 && wrongModifierPlain.rejected * 2 > wrongModifierPlain.trials && wrongKeyPlain.trials == 7 && wrongKeyPlain.rejected * 2 > wrongKeyPlain.trials);
     printf("rejected with a wrong modifier: %u of %u\\n", wrongModifier.rejected, wrongModifier.trials);
     CHECK(wrongModifier.trials >= 4 && wrongModifier.rejected * 2 > wrongModifier.trials);
-    // the missing and the unexplained slot keep the cache's own pointer, and so do the client (plain table) slots and the control slots
+    // the missing and the unexplained slots (GOT and plain) keep the cache's own pointer, and so do the control slots
     for (const Got &g : f.got) if (g.symbol == "_OBJC_CLASS_$_beta" || g.symbol == "_charlie" || !g.explained) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
-    for (const Plain &p : f.plain) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
     for (uint64_t c : f.control) CHECK(word(after, f, c) == word(before, f, c));
 
     // --- idempotence: a second pass over a patched exporter does not even look the symbols up ---
@@ -188,6 +219,21 @@ OVERRIDE_MAIN = <<~CPP
     CHECK_ERR(cache->overridePatchGotSlots(2, good, nullptr, &stats), "could not make a DATA_CONST mapping writable");
     gFailProtect = 0;
     CHECK(snapshot(f).words == before.words && permissions(f.gotMapAddr) == "r--p");
+    // a plain location that is misaligned (the table check accepts it, as for the GOT) stops the override after the GOT part is done
+    const uint64_t locations = f.arrays.at("locations").first, clientImage = f.images[3].first;
+    uint64_t misaligned = 0;
+    for (uint64_t i = 0; i < f.arrays.at("locations").second; ++i) {
+      uint32_t offset; memcpy(&offset, (void *)(locations + 8 * i), 4);
+      if (clientImage + offset == f.plain[8].slot) misaligned = locations + 8 * i;           // the first plain location of exporter 2
+    }
+    CHECK(misaligned != 0 && f.plain[8].exporter == 2);
+    uint32_t savedOffset; memcpy(&savedOffset, (void *)misaligned, 4);
+    poke(misaligned, 4, savedOffset + 4);
+    const uint64_t plainSlot = f.plain[8].slot, plainWas = *slotPtr(plainSlot);
+    CHECK_ERR(cache->overridePatchGotSlots(2, good, nullptr, &stats), "misaligned");
+    CHECK(permissions(f.gotMapAddr) == "r--p");                                              // put back on the early exit
+    CHECK(*slotPtr(plainSlot) == plainWas);
+    poke(misaligned, 4, savedOffset);
     // a mapping that is writable already (DATA_CONST by flag, but writable by protection) must stay writable
     const uint64_t protField = flagsField + 12;                                  // initProt follows flags (8), maxProt (4)
     uint32_t savedProt; memcpy(&savedProt, (void *)protField, 4);
@@ -224,7 +270,8 @@ OVERRIDE_MAIN = <<~CPP
     DyldSharedCache::PatchOverrideStats stats;
     CHECK(cache->overridePatchGotSlots(1, resolver, captureLog, &stats) == nullptr);
     CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 7 && stats.unexplained == 0 && gLogged == 0);
-    CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_OBJC_CLASS_$_beta", "_gamma", "_delta_data"}));
+    CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_OBJC_CLASS_$_beta", "_gamma", "_delta_data", "_plain_only"}));
+    CHECK(stats.plainSlots == 8 && stats.plainPatched == 8 && stats.plainUnexplained == 0 && stats.plainMissing == 0);
     const Snapshot after = snapshot(f);
     unsigned betaSlots = 0;
     for (const Got &g : f.got) {
@@ -233,9 +280,14 @@ OVERRIDE_MAIN = <<~CPP
       CHECK(g.auth && g.keyData && !g.addrDiv && authenticates(1, word(after, f, g.slot), g.disc, stubAddress("_OBJC_CLASS_$_beta") + g.addend));
     }
     CHECK(betaSlots == 1);
-    // everything else is untouched: the other exporter's slots, the client (plain table) slots and the control words
+    for (const Plain &p : f.plain) {
+      if ( p.symbol != "_OBJC_CLASS_$_beta" ) continue;
+      const Decoded d = decodeFlags(p.flags);
+      CHECK(d.auth && d.keyData && !d.addrDiv && authenticates(1, word(after, f, p.slot), d.disc, stubAddress("_OBJC_CLASS_$_beta") + d.addend));
+    }
+    // everything else is untouched: the other exporter's slots and client (plain table) slots, and the control words
     for (const Got &g : f.got) if (g.exporter != 1) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
-    for (const Plain &p : f.plain) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
+    for (const Plain &p : f.plain) if (p.exporter != 1) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
     for (uint64_t c : f.control) CHECK(word(after, f, c) == word(before, f, c));
     printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
     return failures != 0;
@@ -257,8 +309,10 @@ OVERRIDE_MAIN = <<~CPP
     CHECK(cache->overridePatchGotSlots(1, resolver, quiet ? nullptr : captureLines, &stats) == nullptr);
     CHECK(stats.nilClasses == (nilClass ? 1u : 0u));
     CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 7 && stats.unexplained == 0 && stats.missingExports == 0 && stats.missingSlots == 0);
+    // the class's plain location follows its GOT slot (one lookup per export, so one nil count and one line)
+    CHECK(stats.plainSlots == 8 && stats.plainPatched == 8 && stats.plainUnexplained == 0 && stats.plainMissing == 0);
     const Snapshot after = snapshot(f);
-    unsigned betaSlots = 0;
+    unsigned betaSlots = 0, betaPlain = 0;
     for (const Got &g : f.got) {
       if ( g.symbol != "_OBJC_CLASS_$_beta" ) continue;
       ++betaSlots;
@@ -266,11 +320,19 @@ OVERRIDE_MAIN = <<~CPP
       else CHECK(g.auth && g.keyData && !g.addrDiv && authenticates(1, word(after, f, g.slot), g.disc, stubAddress("_OBJC_CLASS_$_beta") + g.addend));
     }
     CHECK(betaSlots == 1);
+    for (const Plain &p : f.plain) {
+      if ( p.symbol != "_OBJC_CLASS_$_beta" ) continue;
+      ++betaPlain;
+      const Decoded d = decodeFlags(p.flags);
+      if (nilClass) CHECK(word(after, f, p.slot) == 0);
+      else CHECK(d.auth && d.keyData && !d.addrDiv && authenticates(1, word(after, f, p.slot), d.disc, stubAddress("_OBJC_CLASS_$_beta") + d.addend));
+    }
+    CHECK(betaPlain == 1);
     if (quiet) CHECK(gLines.empty());   // without a logger (dyld without the verbose mapping option) the per-class line is not produced
     else if (nilClass) CHECK(gLines.size() == 1 && gLines[0].find("_OBJC_CLASS_$_beta") != std::string::npos && gLines[0].find("nil") != std::string::npos);
     else CHECK(gLines.empty());
     for (const Got &g : f.got) if (g.exporter != 1) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
-    for (const Plain &p : f.plain) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
+    for (const Plain &p : f.plain) if (p.exporter != 1) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
     for (uint64_t c : f.control) CHECK(word(after, f, c) == word(before, f, c));
     // a missing export of a regular kind still keeps the cache's pointer, with no line about it
     DyldSharedCache::PatchOverrideStats stats2;
@@ -286,15 +348,18 @@ OVERRIDE_MAIN = <<~CPP
     const Fixture f = loadManifest(dir);
     const DyldSharedCache *cache = mapFixture(dir);
     CHECK(setKind(f, "_gamma", 8) == 0);
+    CHECK(setKind(f, "_plain_only", 8) == 0);                    // an export that only the plain table lists: the same rule, through the same lookup
     const Snapshot before = snapshot(f);
     auto resolver = ^bool(const char *symbol, uint64_t *address) {
-      if (std::string(symbol) == "_gamma") return false;
+      if (std::string(symbol) == "_gamma" || std::string(symbol) == "_plain_only") return false;
       *address = stubAddress(symbol); return *address != 0; };
     DyldSharedCache::PatchOverrideStats stats;
     CHECK(cache->overridePatchGotSlots(1, resolver, nullptr, &stats) == nullptr);
     CHECK(stats.nilClasses == 0 && stats.missingExports == 1 && stats.missingSlots >= 1);
+    CHECK(stats.plainMissing == 2 && stats.plainPatched == 6 && stats.plainUnexplained == 0);   // _gamma x1 and _plain_only x1 keep the cache's pointer
     const Snapshot after = snapshot(f);
     for (const Got &g : f.got) if (g.symbol == "_gamma") CHECK(word(after, f, g.slot) == word(before, f, g.slot));
+    for (const Plain &p : f.plain) if (p.symbol == "_gamma" || p.symbol == "_plain_only") CHECK(word(after, f, p.slot) == word(before, f, p.slot));
     printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
     return failures != 0;
   }

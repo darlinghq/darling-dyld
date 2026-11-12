@@ -1985,7 +1985,7 @@ static void runRuntimeInitializersFirst(ImageLoader::InitializerTimingList& timi
 #ifdef DARLING
 #if !__ppc__ // the ppc dyld has no shared cache
 // What the GOT override has done so far in this process.
-static struct { uint64_t patched, missing, unexplained, nilClasses; } sSplitCachePatchTotals;
+static struct { uint64_t patched, missing, unexplained, nilClasses, plainPatched, plainMissing, plainUnexplained; } sSplitCachePatchTotals;
 
 // An export can sit in another library of the libSystem family on Darling than in the cache: Apple's libsystem_malloc
 // exports reallocf, Darling's is in libsystem_c. The stand-in's clients reach both through the umbrella that re-exports
@@ -2046,8 +2046,10 @@ static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbo
 // the launch is single threaded) and, for the main program, only returns when every dependent is loaded; so no cache
 // image runs before its imports are fixed. Idempotent, and a no-op without version 4 patch info or a cache image in
 // the process. A symbol the loaded image does not export is looked up in its re-export siblings (findInReExportSiblings), then
-// keeps the cache's pointer and is counted; an objc class that no Darling
-// stand-in defines is set to nil and counted (one line per class only with the verbose mapping option).
+// keeps the cache's pointer and is counted; an objc class that no Darling stand-in defines is set to nil and counted (one line per
+// class only with the verbose mapping option). The clients' own data pointers to the exporter's symbols
+// (CoreFoundation's static allocator holds _malloc and _free; constant-string isas point at the cache's class) are rewritten in the same
+// pass, or cache code would use the cache's uninitialized copy of the library.
 static void overrideSplitCacheGotSlots()
 {
 	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
@@ -2105,14 +2107,19 @@ static void overrideSplitCacheGotSlots()
 		sSplitCachePatchTotals.missing += stats.missingSlots;
 		sSplitCachePatchTotals.unexplained += stats.unexplained;
 		sSplitCachePatchTotals.nilClasses += stats.nilClasses;
-		newUnexplained += stats.unexplained;
+		sSplitCachePatchTotals.plainPatched += stats.plainPatched;
+		sSplitCachePatchTotals.plainMissing += stats.plainMissing;
+		sSplitCachePatchTotals.plainUnexplained += stats.plainUnexplained;
+		newUnexplained += stats.unexplained + stats.plainUnexplained;
 	}
 	// one line per pass: with the verbose mapping option, and without it only for an anomaly (an encoding or an export kind
 	// that was refused). Missing symbols are normal (Darling lacks some of the exports), so they are only in the verbose line.
 	if ( (newUnexplained != 0) || ((exporters != 0) && verbose) )
-		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu nilClasses=%llu (slots, but classes for nilClasses; all exporters so far)\n",
+		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu nilClasses=%llu plain-patched=%llu plain-missing=%llu plain-unexplained=%llu (locations, but classes for nilClasses; all exporters so far)\n",
 				  (unsigned long long)sSplitCachePatchTotals.patched, (unsigned long long)sSplitCachePatchTotals.missing,
-				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)sSplitCachePatchTotals.nilClasses);
+				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)sSplitCachePatchTotals.nilClasses,
+				  (unsigned long long)sSplitCachePatchTotals.plainPatched, (unsigned long long)sSplitCachePatchTotals.plainMissing,
+				  (unsigned long long)sSplitCachePatchTotals.plainUnexplained);
 }
 #endif // !__ppc__
 #endif
