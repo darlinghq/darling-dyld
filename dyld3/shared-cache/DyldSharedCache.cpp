@@ -1320,9 +1320,10 @@ const char* DyldSharedCache::forEachPatchPlainLocation(uint32_t imageIndex,
 
 // ---- override of the coalesced GOT slots of an exporter that the process provides itself ----
 static const char* const kPatchErrSign     = "patch override: the address of an exported symbol does not fit a pointer of the slot's kind";
-static const char* const kPatchErrSlot     = "patch override: a GOT slot is misaligned or lies in a mapping that cannot be made writable";
+static const char* const kPatchErrSlot     = "patch override: a patch location is misaligned or lies in a mapping that cannot be made writable";
 static const char* const kPatchErrProtect  = "patch override: could not make a DATA_CONST mapping writable";
 static const char* const kPatchErrRestore  = "patch override: could not make a DATA_CONST mapping read-only again";
+static const char* const kPatchErrMemo     = "patch override: could not allocate the exporter's lookup table";
 
 namespace {
 // Makes the read-only DATA_CONST mappings that a slot is written into writable, each on its first write, and puts them
@@ -1364,6 +1365,108 @@ struct PatchWriter {
 };
 }
 
+// What the override has learned about one export of the exporter: its GOT and its plain locations share one lookup, one log line
+// and one verdict. Kept per export of the exporter's slice, in memory that vm_allocate zero-fills (libdyld has no C++ library).
+namespace {
+enum : uint8_t { kExportUnseen = 0, kExportResolved, kExportNilClass, kExportMissing, kExportKindNotUnderstood };
+struct ExportResolution { uint64_t address; uint8_t state; };
+struct ExportMemo {
+    ExportResolution*   entries = nullptr;
+    vm_size_t           size = 0;
+    ~ExportMemo() { if ( entries != nullptr ) vm_deallocate(mach_task_self(), (vm_address_t)entries, size); }
+    bool allocate(uint64_t count) {
+        if ( count == 0 )
+            return true;
+        if ( count > (UINT64_MAX / sizeof(ExportResolution)) )
+            return false;
+        size = (vm_size_t)(count * sizeof(ExportResolution));
+        vm_address_t address = 0;
+        if ( vm_allocate(mach_task_self(), &address, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS )
+            return false;
+        entries = (ExportResolution*)address;
+        return true;
+    }
+};
+}
+
+// The kind bits of the name word follow apple-oss-distributions/dyld common/CachePatching.h (PatchKind: regular 0, cfObj2 1,
+// objcClass 8). CoreFoundation's constant objects (___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct) are
+// cfObj2 exports; Apple's dyld patches them like regular ones when the root has no eligible __const_cfobj2 object
+// (JustInTimeLoader.cpp, Loader.cpp), so they are overridden here too. Left on the cache's objects, Xcode on Darling aborted with
+// -[__NSArray0 encodeWithCoder:]: unrecognized selector. objcClass exports (the class and metaclass symbols) are patched like
+// regular ones by Apple's dyld when its objc patching does not apply.
+// A class the process's image lacks would stay the cache's class, in an image that is never loaded and whose classes are never
+// registered with objc: the first message aborts with "no class for metaclass" (darlinghq/darling#3437). Those locations become
+// nil (Apple's dyld writes its bad-root marker there instead). A fail-loud stub, which a missing disk import binds to,
+// cannot stand in for a class object, and messaging nil is a no-op. The price is that nil fails silently (isKindOfClass:nil is
+// NO, +alloc returns nil). Only the objc class and metaclass symbols are nilled; other kind 8 exports (Swift metadata,
+// __NSConcrete*Block, __xpc_type_*) the process lacks keep the cache's pointer like a missing regular export.
+static ExportResolution& resolveExportOnce(const PatchTablesV4& t, ExportResolution* entries, const dyld_cache_image_patches_v4& p, uint32_t exportIndex,
+                                           bool (^resolve)(const char* symbol, uint64_t* address), DyldSharedCache::DataConstLogFunc logFunc,
+                                           DyldSharedCache::PatchOverrideStats* stats)
+{
+    enum : uint32_t { kPatchKindRegular = 0, kPatchKindCfObj2 = 1, kPatchKindObjcClass = 8 };
+    ExportResolution& r = entries[exportIndex - p.exportsStartIndex];
+    if ( r.state != kExportUnseen )
+        return r;
+    const char* symbol = t.names + (t.exports[exportIndex].nameKind & 0x0fffffffu);
+    const uint32_t kind = t.exports[exportIndex].nameKind >> 28;
+    if ( (kind != kPatchKindRegular) && (kind != kPatchKindCfObj2) && (kind != kPatchKindObjcClass) ) {
+        r.state = kExportKindNotUnderstood;
+        if ( logFunc != nullptr )
+            logFunc("dyld: locations of '%s' have an export kind (%u) that is not understood, left as the cache's pointers\n", symbol, kind);
+    }
+    else if ( resolve(symbol, &r.address) ) {
+        r.state = kExportResolved;
+    }
+    else if ( (kind == kPatchKindObjcClass) && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) ) {
+        r.state = kExportNilClass;
+        ++stats->nilClasses;
+        if ( logFunc != nullptr )
+            logFunc("dyld: locations of objc class '%s' are set to nil: the image that stands in for the cache's does not define it\n", symbol);
+    }
+    else {
+        r.state = kExportMissing;
+    }
+    return r;
+}
+
+// One location of an exporter's symbol, GOT slot or plain client pointer alike: the symbol's address plus the location's own
+// addend, signed with the location's own key, discriminator and address diversity (an unauthenticated one with its own high7).
+static const char* applyPatchLocation(const PatchMappings& maps, PatchWriter& writer, DyldSharedCache::DataConstLogFunc logFunc, const char* what,
+                                      const DyldSharedCache::PatchLocationV4& loc, uint64_t slotUnslid, uint64_t address, bool nilClass, uint64_t* patched, uint64_t* unexplained)
+{
+    if ( !loc.explained ) {
+        ++*unexplained;
+        if ( logFunc != nullptr )
+            logFunc("dyld: %s of '%s' has an encoding that cannot be explained (flags 0x%x), left as the cache's pointer\n", what, loc.symbol, loc.flags);
+        return nullptr;
+    }
+    // the signer only has the 48-bit pointer field of an authenticated pointer, and an unauthenticated one keeps its top byte for high7
+    if ( (address >> (loc.encoding.authenticated ? 48 : 56)) != 0 )
+        return kPatchErrSign;
+    const uint64_t target = nilClass ? 0 : address + loc.encoding.addend;
+    const PatchMapping* mapping = patchMappingContaining(maps, slotUnslid, sizeof(uint64_t), true);
+    if ( (slotUnslid % sizeof(uint64_t) != 0) || (mapping == nullptr)
+      || (((mapping->flags & DYLD_CACHE_MAPPING_CONST_DATA) == 0) && ((mapping->initProt & VM_PROT_WRITE) == 0)) )
+        return kPatchErrSlot;
+    if ( !writer.prepare(mapping) )
+        return kPatchErrProtect;
+    if ( nilClass ) {
+        *loc.slot = 0;      // nil is a raw 0 whatever the encoding: there is no target to sign or add an addend to
+    }
+    else if ( loc.encoding.authenticated ) {
+        // signPointer() numbers the keys IA, IB, DA, DB
+        *loc.slot = dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, loc.slot, loc.encoding.usesAddressDiversity,
+                        loc.encoding.discriminator, loc.encoding.keyIsData ? 2 : 0);
+    }
+    else {
+        *loc.slot = target | ((uint64_t)loc.encoding.high7 << 57);
+    }
+    ++*patched;
+    return nullptr;
+}
+
 // This file is also built into libdyld, which has no C++ library: a bitmap of the exporters done, for the one cache of the process.
 static const uint32_t kMaxPatchableImages = 8192;
 static uint64_t sPatchedExporters[kMaxPatchableImages / 64];
@@ -1390,82 +1493,61 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
     if ( const char* error = openPatchTablesV4(this, maps, &t) )
         return error;
     PatchCursors cursors(UINT64_MAX);
-    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, false, &cursors) )
+    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, true, &cursors) )
         return error;
 
+    const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
+    ExportMemo memo;
+    if ( !memo.allocate(p.exportsCount) )
+        return kPatchErrMemo;
     PatchWriter writer(maps, t.slide, logFunc);
     const dyld_cache_image_got_clients_v4& g = t.gotClients[imageIndex];
     for (uint64_t i = g.exportsStartIndex; i != (uint64_t)g.exportsStartIndex + g.exportsCount; ++i) {
         const dyld_cache_got_client_export_v4& e = t.gotExports[i];
-        const char* symbol = t.names + (t.exports[e.imageExportIndex].nameKind & 0x0fffffffu);
-        uint64_t address = 0;
         ++stats->exports;
         stats->slots += e.locationsCount;
-        // the kind bits of the name word follow apple-oss-distributions/dyld common/CachePatching.h (PatchKind: regular 0, cfObj2 1,
-        // objcClass 8). CoreFoundation's constant objects (___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct) are
-        // cfObj2 exports; Apple's dyld patches them like regular ones when the root has no eligible __const_cfobj2 object
-        // (JustInTimeLoader.cpp, Loader.cpp), so they are overridden here too. Left on the cache's objects, Xcode on Darling aborted with
-        // -[__NSArray0 encodeWithCoder:]: unrecognized selector. objcClass exports (the class and metaclass symbols) are patched like
-        // regular ones by Apple's dyld when its objc patching does not apply, and the GOT locations are only the code's __got, __auth_got
-        // and __auth_ptr slots (SectionCoalescer.cpp), never the superclass or isa fields of a class, which are plain locations.
-        // A class the process's image lacks would stay the cache's class, in an image that is never loaded and whose classes are never
-        // registered with objc: the first message aborts with "no class for metaclass" (darlinghq/darling#3437). Those slots become
-        // nil (Apple's dyld writes its bad-root marker there instead). A fail-loud stub, which a missing disk import binds to,
-        // cannot stand in for a class object, and messaging nil is a no-op. The price is that nil fails silently (isKindOfClass:nil is
-        // NO, +alloc returns nil). Only the objc class and metaclass symbols are nilled; other kind 8 exports (Swift metadata,
-        // __NSConcrete*Block, __xpc_type_*) the process lacks keep the cache's pointer like a missing regular export.
-        enum : uint32_t { kPatchKindRegular = 0, kPatchKindCfObj2 = 1, kPatchKindObjcClass = 8 };
-        const uint32_t kind = t.exports[e.imageExportIndex].nameKind >> 28;
-        if ( (kind != kPatchKindRegular) && (kind != kPatchKindCfObj2) && (kind != kPatchKindObjcClass) ) {
+        const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, resolve, logFunc, stats);
+        if ( r.state == kExportKindNotUnderstood ) {
             stats->unexplained += e.locationsCount;
-            if ( logFunc != nullptr )
-                logFunc("dyld: GOT slots of '%s' have an export kind (%u) that is not understood, left as the cache's pointers\n", symbol, kind);
             continue;
         }
-        bool nilClass = false;
-        if ( !resolve(symbol, &address) ) {
-            if ( (kind != kPatchKindObjcClass) || ((strncmp(symbol, "_OBJC_CLASS_$_", 14) != 0) && (strncmp(symbol, "_OBJC_METACLASS_$_", 18) != 0)) ) {
-                ++stats->missingExports;
-                stats->missingSlots += e.locationsCount;
-                continue;
-            }
-            nilClass = true;
-            ++stats->nilClasses;
-            if ( logFunc != nullptr )
-                logFunc("dyld: GOT slots of objc class '%s' are set to nil: the image that stands in for the cache's does not define it\n", symbol);
+        if ( r.state == kExportMissing ) {
+            ++stats->missingExports;
+            stats->missingSlots += e.locationsCount;
+            continue;
         }
         for (uint64_t k = e.locationsStartIndex; k != (uint64_t)e.locationsStartIndex + e.locationsCount; ++k) {
             const dyld_cache_patchable_got_location_v4& l = t.gotLocations[k];
             const uint64_t slotUnslid = t.unslidBase + (((uint64_t)l.cacheOffsetHi << 32) | l.cacheOffsetLo);
             const PatchLocationV4 loc = patchLocation(t, e.imageExportIndex, slotUnslid, l.flags);
-            if ( !loc.explained ) {
-                ++stats->unexplained;
-                if ( logFunc != nullptr )
-                    logFunc("dyld: GOT slot of '%s' has an encoding that cannot be explained (flags 0x%x), left as the cache's pointer\n", symbol, l.flags);
+            if ( const char* error = applyPatchLocation(maps, writer, logFunc, "GOT slot", loc, slotUnslid, r.address, r.state == kExportNilClass, &stats->patched, &stats->unexplained) )
+                return error;
+        }
+    }
+    // The clients' own data pointers to the exporter's symbols (a static allocator's malloc and free callbacks, say) are not in the
+    // coalesced GOT. Every client is patched here, loaded or not: the cache maps all of its images at launch, so a client that
+    // is dlopen'ed later finds its slots done.
+    for (uint64_t i = p.clientsStartIndex; i != (uint64_t)p.clientsStartIndex + p.clientsCount; ++i) {
+        const dyld_cache_patch_client_v4& client = t.clients[i];
+        const uint64_t clientAddress = t.images[client.clientDylibIndex].address;
+        for (uint64_t j = client.exportsStartIndex; j != (uint64_t)client.exportsStartIndex + client.exportsCount; ++j) {
+            const dyld_cache_patch_client_export_v4& e = t.clientExports[j];
+            stats->plainSlots += e.locationsCount;
+            const ExportResolution& r = resolveExportOnce(t, memo.entries, p, e.imageExportIndex, resolve, logFunc, stats);
+            if ( r.state == kExportKindNotUnderstood ) {
+                stats->plainUnexplained += e.locationsCount;
                 continue;
             }
-            // the signer only has the 48-bit pointer field of an authenticated pointer, and an unauthenticated one keeps its top byte for high7
-            if ( (address >> (loc.encoding.authenticated ? 48 : 56)) != 0 )
-                return kPatchErrSign;
-            const uint64_t target = nilClass ? 0 : address + loc.encoding.addend;
-            const PatchMapping* mapping = patchMappingContaining(maps, slotUnslid, sizeof(uint64_t), true);
-            if ( (slotUnslid % sizeof(uint64_t) != 0) || (mapping == nullptr)
-              || (((mapping->flags & DYLD_CACHE_MAPPING_CONST_DATA) == 0) && ((mapping->initProt & VM_PROT_WRITE) == 0)) )
-                return kPatchErrSlot;
-            if ( !writer.prepare(mapping) )
-                return kPatchErrProtect;
-            if ( nilClass ) {
-                *loc.slot = 0;      // nil is a raw 0 whatever the encoding: there is no target to sign or add an addend to
+            if ( r.state == kExportMissing ) {
+                stats->plainMissing += e.locationsCount;
+                continue;
             }
-            else if ( loc.encoding.authenticated ) {
-                // signPointer() numbers the keys IA, IB, DA, DB
-                *loc.slot = dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, loc.slot, loc.encoding.usesAddressDiversity,
-                                loc.encoding.discriminator, loc.encoding.keyIsData ? 2 : 0);
+            for (uint64_t k = e.locationsStartIndex; k != (uint64_t)e.locationsStartIndex + e.locationsCount; ++k) {
+                const uint64_t slotUnslid = clientAddress + t.locations[k].dylibOffsetOfUse;
+                const PatchLocationV4 loc = patchLocation(t, e.imageExportIndex, slotUnslid, t.locations[k].flags);
+                if ( const char* error = applyPatchLocation(maps, writer, logFunc, "plain location", loc, slotUnslid, r.address, r.state == kExportNilClass, &stats->plainPatched, &stats->plainUnexplained) )
+                    return error;
             }
-            else {
-                *loc.slot = target | ((uint64_t)loc.encoding.high7 << 57);
-            }
-            ++stats->patched;
         }
     }
     if ( !writer.restore() )
