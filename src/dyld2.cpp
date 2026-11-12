@@ -1501,8 +1501,20 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 	}
 }
 
+#ifdef DARLING
+static void overrideSplitCacheGotSlots();
+#endif
+
 static void notifyBatch(dyld_image_states state, bool preflightOnly)
 {
+#ifdef DARLING
+	// ImageLoader::link() sends this once the images of a dlopen are bound. The add-image callbacks and objc's mapped callback run in it
+	// and read and write the cache images' data (libdyld's tlv_initialize_descriptors sets the thread-local thunks that the override
+	// would otherwise set back), so the override has to be done by then. At launch it is a no-op here (the main executable is still
+	// linking) and _main does it after the binds, before any callback is registered.
+	if ( (state == dyld_image_state_bound) && !preflightOnly )
+		overrideSplitCacheGotSlots();
+#endif
 	notifyBatchPartial(state, false, NULL, preflightOnly, false);
 }
 
@@ -1904,6 +1916,9 @@ static void runAllStaticTerminators(void* extra)
 #ifdef DARLING
 // What the GOT override has done so far in this process.
 static struct { uint64_t patched, missing, unexplained, nilClasses, plainPatched, plainMissing, plainUnexplained; } sSplitCachePatchTotals;
+// By cache image index: the images an earlier pass has seen in the process (they may have run, so their plain locations are never
+// patched later), and the exporters whose GOT is done.
+static std::vector<bool> sCacheImagesSeen, sCacheExportersDone;
 
 // An objc class can sit in another library of the family than in the cache, or in another stand-in: Darling defines some classes in
 // another framework than Apple does (UIFont is in the AppKit stand-in here, in UIFoundation there). The cache's copy of such a class
@@ -1946,8 +1961,12 @@ static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbo
 // image runs before its imports are fixed. Idempotent, and a no-op without version 4 patch info or a cache image in
 // the process. A symbol the loaded image does not export keeps the cache's pointer and is counted; an objc class that no Darling
 // stand-in defines is set to nil and counted (one line per class only with the verbose mapping option). The clients' own data pointers to the exporter's symbols
-// (CoreFoundation's static allocator holds _malloc and _free; constant-string isas point at the cache's class) are rewritten in the same
-// pass, or cache code would use the cache's uninitialized copy of the library.
+// (CoreFoundation's static allocator holds _malloc and _free; constant-string isas point at the cache's class) are rewritten too, or
+// cache code would use the cache's uninitialized copy of the library. Only for the cache images in the process (every write copies a
+// page of the cache's data): the pass at the end of the link() of the main program or of an inserted library patches the ones loaded
+// so far, and the pass that ImageLoader::link() starts through the bound notification of a dlopen patches the ones that dlopen
+// loaded, before they run. An image that an earlier pass has seen may have run, so when a stand-in appears later
+// its plain locations stay as they are, and the count of such images is logged under the verbose mapping option.
 static void overrideSplitCacheGotSlots()
 {
 	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
@@ -1959,13 +1978,31 @@ static void overrideSplitCacheGotSlots()
 	if ( !cacheImageLoaded )
 		return;
 	const bool verbose = gLinkContext.verboseMapping;
-	uint64_t exporters = 0, newUnexplained = 0;
+	uint64_t exporters = 0, newUnexplained = 0, plainWork = 0;
+	// what to do with the plain locations of each cache image of the process: patch the new ones, leave the ones seen before
+	std::vector<uint8_t> clientActions;
+	bool anyNewClient = false;
+	for (const ImageLoader* image : sAllImages) {
+		uint32_t index;
+		if ( !image->inSharedCache() || !cache->findMachHeaderImageIndex(image->machHeader(), index) )
+			continue;
+		if ( clientActions.size() <= index )
+			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
+		const bool seen = (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
+		clientActions[index] = seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch;
+		anyNewClient |= !seen;
+	}
+	const uint8_t* actions = clientActions.data();
+	const size_t actionCount = clientActions.size();
+	int (^clientAction)(uint32_t) = ^(uint32_t client) { return (client < actionCount) ? (int)actions[client] : (int)DyldSharedCache::kPlainClientIgnore; };
 	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
 		const ImageLoader* image = record.image;
 		const char* installPath = image->getInstallPath();
 		if ( dyld3::sharedCachePathIsAllowListed(cache->getIndexedImagePath(record.cacheImageIndex), dyld3::sharedCacheAllowList()) )
 			continue;
 		DyldSharedCache::PatchOverrideStats stats;
+		// an exporter that is done is entered again only for the cache images that are new
+		const bool done = (record.cacheImageIndex < sCacheExportersDone.size()) && sCacheExportersDone[record.cacheImageIndex];
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, uint64_t* address) {
 			const ImageLoader* foundIn;
 			uintptr_t found;
@@ -1982,9 +2019,21 @@ static void overrideSplitCacheGotSlots()
 			if ( verbose )
 				dyld::log("dyld: split cache GOT override: %s does not export %s, the cache's pointer stays\n", installPath, symbol);
 			return false;
-		}, verbose ? &dyld::log : nullptr, &stats);
+		}, (done && !anyNewClient) ? (int (^)(uint32_t))nullptr : clientAction, verbose ? &dyld::log : nullptr, &stats);
 		if ( error != nullptr )
 			halt(mkstringf("split cache GOT override of '%s': %s\n", installPath, error));
+		if ( sCacheExportersDone.size() <= record.cacheImageIndex )
+			sCacheExportersDone.resize(record.cacheImageIndex + 1, false);
+		sCacheExportersDone[record.cacheImageIndex] = true;
+		sSplitCachePatchTotals.plainPatched += stats.plainPatched;
+		sSplitCachePatchTotals.plainMissing += stats.plainMissing;
+		sSplitCachePatchTotals.plainUnexplained += stats.plainUnexplained;
+		newUnexplained += stats.plainUnexplained;
+		plainWork += stats.plainSlots;
+		// dyld::log only, as below
+		if ( (stats.plainClientsRunning != 0) && verbose )
+			dyld::log("dyld: split cache plain override: %s: %llu cache image(s) in the process have run already and keep the cache's own pointers to its exports\n",
+					  installPath, (unsigned long long)stats.plainClientsRunning);
 		if ( stats.alreadyApplied )
 			continue;
 		// the cache applies an exporter once: a reloaded copy at another address would find its slots already done
@@ -1994,14 +2043,18 @@ static void overrideSplitCacheGotSlots()
 		sSplitCachePatchTotals.missing += stats.missingSlots;
 		sSplitCachePatchTotals.unexplained += stats.unexplained;
 		sSplitCachePatchTotals.nilClasses += stats.nilClasses;
-		sSplitCachePatchTotals.plainPatched += stats.plainPatched;
-		sSplitCachePatchTotals.plainMissing += stats.plainMissing;
-		sSplitCachePatchTotals.plainUnexplained += stats.plainUnexplained;
-		newUnexplained += stats.unexplained + stats.plainUnexplained;
+		newUnexplained += stats.unexplained;
+	}
+	for (size_t index = 0; index != clientActions.size(); ++index) {
+		if ( clientActions[index] == DyldSharedCache::kPlainClientIgnore )
+			continue;
+		if ( sCacheImagesSeen.size() <= index )
+			sCacheImagesSeen.resize(index + 1, false);
+		sCacheImagesSeen[index] = true;
 	}
 	// one line per pass: with the verbose mapping option, and without it only for an anomaly (an encoding or an export kind
 	// that was refused). Missing symbols are normal (Darling lacks some of the exports), so they are only in the verbose line.
-	if ( (newUnexplained != 0) || ((exporters != 0) && verbose) )
+	if ( (newUnexplained != 0) || (((exporters != 0) || (plainWork != 0)) && verbose) )
 		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu nilClasses=%llu plain-patched=%llu plain-missing=%llu plain-unexplained=%llu (locations, but classes for nilClasses; all exporters so far)\n",
 				  (unsigned long long)sSplitCachePatchTotals.patched, (unsigned long long)sSplitCachePatchTotals.missing,
 				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)sSplitCachePatchTotals.nilClasses,
@@ -5603,7 +5656,9 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 #endif
 		image->link(gLinkContext, forceLazysBound, false, neverUnload, loaderRPaths, path);
 #ifdef DARLING
-		overrideSplitCacheGotSlots();
+		// the links of the launch send no bound notification (the main executable is still linking), so they run the override at their end
+		if ( gLinkContext.linkingMainExecutable )
+			overrideSplitCacheGotSlots();
 #endif
 	}
 	catch (const char* msg) {
