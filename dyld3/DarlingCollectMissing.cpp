@@ -289,6 +289,10 @@ void collectMissingEnable(const char* outputPath)
 {
 	if ( (outputPath == nullptr) || (outputPath[0] == '\0') )
 		return;
+#if !defined(__aarch64__)
+	// the thunks are arm64 instructions: on any other slice they would be garbage, so refuse instead of binding them
+	dyld::halt("DARLING_DYLD_COLLECT_MISSING is only supported on arm64");
+#endif
 	sOutputPath = strdup(outputPath);
 }
 
