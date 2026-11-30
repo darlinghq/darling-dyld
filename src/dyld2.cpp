@@ -3412,6 +3412,11 @@ static ImageLoaderMachO* instantiateFromLoadedImage(const macho_header* mh, uint
 //	if ( isCompatibleMachO((const uint8_t*)mh, path) ) {
 		ImageLoader* image = ImageLoaderMachO::instantiateMainExecutable(mh, slide, path, gLinkContext);
 		addImage(image);
+#ifdef DARLING
+		// darling-lol: the maximum protection XNU's loader gives the main
+		// executable's segments (see ImageLoaderMachO.cpp).
+		((ImageLoaderMachO*)image)->darlingRecordSegmentMaxProt();
+#endif
 		return (ImageLoaderMachO*)image;
 //	}
 	
