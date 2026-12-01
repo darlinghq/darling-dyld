@@ -1961,13 +1961,11 @@ uint32_t _dyld_objc_class_count()
 	return p();
 }
 
-// The Swift runtime's other dyld SPIs. Darling serves none of the cache's Swift or objc preoptimizations, which are tables
-// that dyld4 reads from the cache (dyld4 DyldAPIs.cpp:2719-2740, 2802-2820: no Swift optimization header answers
-// {not_found, NULL}; 2861-2886 and 2888-2905: no prebuilt loader set answers false and not_found; 4162-4177: no table
-// answers NULL; 2608-2624: no objc RW header, or no loaded bit set, answers false, and dyld2 sets no loaded bit).
-// Version 0 is "no optimizations": the Swift runtime then ignores the find_* answers and the shared cache range, and scans
-// every conformance section, which does not depend on dyld_shared_cache_some_image_overridden() being true. The exports must
-// exist: a missing one leaves the cache's GOT slot on the cache's own libdyld code, which runs against dyld state that does not exist here.
+// The Swift runtime's other dyld SPIs. Darling serves none of the cache's Swift or objc preoptimization tables, so each
+// lookup answers "not found" (NULL, false) and the version is 0, meaning "no optimizations". The Swift runtime then ignores
+// the find_* answers and the shared cache range, and scans every conformance section, which does not depend on
+// dyld_shared_cache_some_image_overridden() being true. The exports must exist: a missing one leaves the cache's GOT slot
+// on the cache's own libdyld code, which runs against dyld state that does not exist here.
 uint32_t _dyld_swift_optimizations_version(void)
 {
     return 0;
