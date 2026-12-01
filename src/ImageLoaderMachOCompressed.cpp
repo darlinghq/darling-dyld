@@ -1410,7 +1410,7 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
                                 dyld::throwf("BIND_SUBOPCODE_THREADED_APPLY missing preceding BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB");
                             do {
                                 address = segmentStartAddress + segOffset;
-                                if ( (address < segmentStartAddress) || (address + sizeof(uint64_t) > segmentEndAddress) )
+                                if ( (address < segmentStartAddress) || (address >= segmentEndAddress) || ((segmentEndAddress - address) < sizeof(uint64_t)) )
                                     throwBadBindingAddress(address, segmentEndAddress, segmentIndex, start, end, p);
                                 uint64_t value = *(uint64_t*)address;
 
