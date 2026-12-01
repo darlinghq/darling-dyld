@@ -807,76 +807,68 @@ extern uint32_t _dyld_objc_class_count(void);
 // Exists in Mac OS X 14.0 and later
 extern bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageID);
 
-// The Swift runtime's dyld SPIs (the dyld4 declarations). Darling serves no Swift optimizations: see the definitions in
-// dyldAPIsInLibSystem.cpp.
+// The dyld SPIs that the Swift runtime queries for preoptimized protocol conformances. Darling serves no Swift
+// optimizations; see the definitions in dyldAPIsInLibSystem.cpp.
 enum _dyld_protocol_conformance_result_kind {
   _dyld_protocol_conformance_result_kind_found_descriptor,
   _dyld_protocol_conformance_result_kind_found_witness_table,
   _dyld_protocol_conformance_result_kind_not_found,
   _dyld_protocol_conformance_result_kind_definitive_failure
-  // Unknown values will be considered to be a non-definitive failure, so we can
-  // add more response kinds later if needed without a synchronized submission.
+  // a caller treats a kind it does not know as a failure that is not final
 };
 
 struct _dyld_protocol_conformance_result {
-    // Note this is really a _dyld_protocol_conformance_result_kind in disguise
+    // one of _dyld_protocol_conformance_result_kind, stored as a pointer-sized integer
     uintptr_t kind;
 
-    // Contains a ProtocolConformanceDescriptor iff `kind` is _dyld_protocol_conformance_result_kind_found_descriptor
-    // Contains a WitnessTable iff `kind` is _dyld_protocol_conformance_result_kind_found_witness_table
+    // the conformance descriptor for ..._found_descriptor, the witness table for ..._found_witness_table, else unused
     const void *value;
 };
 
-// Called only by Swift to see if dyld has pre-optimized protocol conformances for the given
-// protocolDescriptor/metadataType and typeDescriptor.
+// Looks up a preoptimized conformance of a type to a protocol.
 extern struct _dyld_protocol_conformance_result
 _dyld_find_protocol_conformance(const void *protocolDescriptor,
                                 const void *metadataType,
                                 const void *typeDescriptor);
 
-// Called only by Swift to see if dyld has pre-optimized protocol conformances for the given
-// foreign type descriptor name and protocol
+// The same, for a foreign type that is identified by its name.
 extern struct _dyld_protocol_conformance_result
 _dyld_find_foreign_type_protocol_conformance(const void *protocol,
                                              const char *foreignTypeIdentityStart,
                                              size_t foreignTypeIdentityLength);
 
-// Called only by Swift to check what version of the optimizations are available.
+// Version of the preoptimizations that are available; 0 when there are none.
 extern uint32_t _dyld_swift_optimizations_version(void);
 
-// Swift uses this define to guard for the above symbols being available at build time
+// Defined when the declarations above are available.
 #define DYLD_FIND_PROTOCOL_CONFORMANCE_DEFINED 1
 
-// Called only by Swift to check if dyld has pre-optimized protocol conformances in the closure
-// for the given on-disk mach_header containing a __swift5_proto section
+// Whether the on-disk image with this header carries preoptimized protocol conformances.
 extern bool _dyld_has_preoptimized_swift_protocol_conformances(const struct mach_header* mh);
 
-// Called only by Swift to see if dyld has pre-optimized protocol conformances for the given
-// protocolDescriptor/metadataType and typeDescriptor in the closure on disk.
+// The two lookups above, for conformances preoptimized for an image on disk.
 extern struct _dyld_protocol_conformance_result
 _dyld_find_protocol_conformance_on_disk(const void *protocolDescriptor,
                                         const void *metadataType,
                                         const void *typeDescriptor,
                                         uint32_t flags);
 
-// Called only by Swift to see if dyld has pre-optimized protocol conformances for the given
-// foreign type descriptor name and protocol in the closure on disk.
 extern struct _dyld_protocol_conformance_result
 _dyld_find_foreign_type_protocol_conformance_on_disk(const void *protocol,
                                                      const char *foreignTypeIdentityStart,
                                                      size_t foreignTypeIdentityLength,
                                                      uint32_t flags);
 
-// Swift uses this define to guard for the above symbols being available at build time
+// Defined when the on-disk declarations above are available.
 #define DYLD_FIND_PROTOCOL_ON_DISK_CONFORMANCE_DEFINED 1
 
-// Called by Swift runtime to query pointer hash tables.
+// Looks a key up in a preoptimized pointer hash table; NULL when it is not there.
 extern const void *_dyld_find_pointer_hash_table_entry(const void *table,
                                                        const void *key1,
                                                        size_t restKeysCount,
                                                        const void **restKeys);
 
-// Swift uses this define to guard for the above symbol being available at build time
+// Defined when the lookup above is available.
 #define DYLD_FIND_POINTER_HASH_TABLE_ENTRY_DEFINED 1
 
 //
