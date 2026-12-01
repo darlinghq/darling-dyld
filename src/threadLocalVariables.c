@@ -36,6 +36,9 @@
 
 #include <mach-o/dyld_priv.h>
 #include "dyld_cache_ranges.h"
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 extern bool tlv_image_uses_cache_v2(const struct mach_header*) __attribute__((visibility("hidden")));
 
 
@@ -289,6 +292,36 @@ static void tlv_normalize_descriptor(TLVDescriptor* descriptor, unsigned long st
 #endif
 }
 
+// An arm64e image reaches a descriptor's thunk with blraaz (key IA, discriminator 0, no address diversity), and its
+// linker leaves only a plain bind of _tlv_bootstrap in that slot, so the thunk stored here must be signed for it.
+// Any other image calls the slot with a plain branch.
+static void* tlv_thunk_for_image(const struct mach_header* mh)
+{
+#if defined(__aarch64__) && !defined(__arm64__)
+	// Apple's clang spells the arm64 target macro __arm64__, so a plain Linux aarch64 build defines only __aarch64__
+	// and the signing below would be skipped, leaving an unsigned thunk for arm64e images: fail loudly instead.
+#error "an arm64 build must define __arm64__; without it the arm64e TLV thunk would be stored unsigned"
+#endif
+#if __has_feature(ptrauth_calls)
+	// An arm64e libdyld already gets tlv_get_addr signed (IA, discriminator 0) by the compiler: signing it again
+	// would fault the blraaz, and a plain image needs the bare address.
+	if ( dyld_header_is_arm64e(mh) )
+		return (void*)tlv_get_addr;
+	return ptrauth_strip((void*)tlv_get_addr, ptrauth_key_function_pointer);
+#else
+	// libdyld itself is plain arm64 here, hence the hint-space pacia1716.
+#if __arm64__
+	if ( dyld_header_is_arm64e(mh) ) {
+		register uint64_t value __asm__("x17") = (uint64_t)tlv_get_addr;
+		register uint64_t discriminator __asm__("x16") = 0;
+		__asm__ volatile("hint #8" : "+r"(value) : "r"(discriminator));
+		return (void*)value;
+	}
+#endif
+	return (void*)tlv_get_addr;
+#endif
+}
+
 // called when image is loaded
 static void tlv_initialize_descriptors(const struct mach_header* mh)
 {
@@ -296,6 +329,7 @@ static void tlv_initialize_descriptors(const struct mach_header* mh)
 	intptr_t		slide = 0;
 	bool			slideComputed = false;
 	const bool cacheV2 = tlv_image_uses_cache_v2(mh);
+	void* const thunk = tlv_thunk_for_image(mh);
 	const unsigned long storageSize = cacheV2 ? tlv_storage_size(mh) : 0;
 	const uint32_t cmd_count = mh->ncmds;
 	const struct load_command* const cmds = (struct load_command*)(((uint8_t*)mh) + sizeof(macho_header));
@@ -325,7 +359,7 @@ static void tlv_initialize_descriptors(const struct mach_header* mh)
 						for (TLVDescriptor* d=start; d < end; ++d) {
 							if ( cacheV2 )
 								tlv_normalize_descriptor(d, storageSize);
-							d->thunk = tlv_get_addr;
+							d->thunk = (void* (*)(TLVDescriptor*))thunk;
 							d->key = key;
 							// Legacy offsets remain unchanged; v2 offsets are normalized above.
 						}
