@@ -1833,7 +1833,13 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 	//dyld::log("trieWalk(%p, %p, %s)\n", start, end, s);
 	++fgSymbolTrieSearchs;
 	const uint8_t* p = start;
+	// a node takes at least one byte, so a walk that visits more nodes than the trie has bytes is going in a circle
+	uintptr_t nodesLeft = (uintptr_t)(end - start);
 	while ( p != NULL ) {
+		if ( nodesLeft-- == 0 ) {
+			dyld::log("trieWalk() malformed trie, child nodes form a cycle\n");
+			return NULL;
+		}
 		uintptr_t terminalSize = *p++;
 		if ( terminalSize > 127 ) {
 			// except for re-export-with-rename, all terminal sizes fit in one byte

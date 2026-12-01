@@ -3034,7 +3034,7 @@ bool ImageLoaderMachO::getLazyBindingInfo(uint32_t& lazyBindingInfoOffset, const
 				*segOffset = read_uleb128(p, lazyInfoEnd);
 				break;
 			case BIND_OPCODE_DO_BIND:
-				*doneAfterBind = ((*p & BIND_OPCODE_MASK) == BIND_OPCODE_DONE);
+				*doneAfterBind = (p >= lazyInfoEnd) || ((*p & BIND_OPCODE_MASK) == BIND_OPCODE_DONE);
 				lazyBindingInfoOffset += p - &lazyInfoStart[lazyBindingInfoOffset];
 				return true;
 				break;
