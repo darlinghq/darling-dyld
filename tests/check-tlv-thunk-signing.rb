@@ -10,7 +10,6 @@ require 'rbconfig'
 
 root = File.realpath(ARGV.reject { |a| a.start_with?('--') }.fetch(0, File.expand_path('..', __dir__)))
 source = File.read("#{root}/src/threadLocalVariables.c")
-priv_header = File.read("#{root}/include/mach-o/dyld_priv.h")
 
 def extract(source, signature)
   source[/^static [^\n]*\b#{signature}\(.*?^\}/m] or abort "#{signature} not found as a static function"
@@ -91,7 +90,7 @@ def build_and_run(root, dir, name, extracted, defines)
 end
 
 Dir.mktmpdir('tlv-thunk-signing-') do |dir|
-  extracted = FUNCTIONS.map { |f| extract(f == 'dyld_header_is_arm64e' ? priv_header : source, f) }.join("\n\n")
+  extracted = FUNCTIONS.map { |f| extract(source, f) }.join("\n\n")
   # libdyld is built for arm64 with Apple's __arm64__ spelling. A build that has the architecture but lost the macro
   # must stop at compile time: otherwise it silently stores an unsigned thunk for arm64e images. -U__aarch64__ below
   # makes the other-arch build what an x86_64 compile sees, not an aarch64 host with the signing compiled out.
@@ -103,7 +102,7 @@ Dir.mktmpdir('tlv-thunk-signing-') do |dir|
     abort "#{name}: #{verdict}" unless verdict == :pass
     puts "ok   #{name}: #{out[/RESULT \w+/]}"
   end
-  ptrauth_extracted = %w[dyld_header_is_arm64e tlv_thunk_for_image].map { |f| extract(f == 'dyld_header_is_arm64e' ? priv_header : source, f) }.join("\n\n")
+  ptrauth_extracted = %w[dyld_header_is_arm64e tlv_thunk_for_image].map { |f| extract(source, f) }.join("\n\n")
   verdict, out = build_and_run_ptrauth(root, dir, 'ptrauth-calls', ptrauth_extracted)
   puts out unless verdict == :pass
   abort "ptrauth-calls: #{verdict}" unless verdict == :pass
