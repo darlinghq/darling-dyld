@@ -4,6 +4,7 @@
 # bind opcode scanners of src/ImageLoaderMachO*.cpp are not extracted and are covered by review only. Each probe edits the
 # extracted copy back to the unchecked form and must make the driver fail.
 # usage: ruby tests/macho-parser-bounds.rb [checkout] [--no-probes]
+# MACHO_BOUNDS_CXXFLAGS=-m32 runs the same checks with 32-bit pointers.
 require 'tmpdir'
 require 'open3'
 require 'fileutils'
@@ -45,7 +46,7 @@ def build_and_run(root, dir, name, text)
   FileUtils.mkdir_p(work)
   File.write(File.join(work, 'extracted.inc'), text)
   exe = File.join(work, 'host')
-  out, st = Open3.capture2e('c++', '-std=gnu++17', '-Wall', '-Wno-unused-function', '-O1', '-I', work,
+  out, st = Open3.capture2e(ENV.fetch('CXX', 'c++'), *ENV.fetch('MACHO_BOUNDS_CXXFLAGS', '').split, '-std=gnu++17', '-Wall', '-Wno-unused-function', '-O1', '-I', work,
                             "#{root}/tests/macho-parser-bounds-host.cpp", '-o', exe)
   return [:build_failed, out] unless st.success?
   out, st = Open3.capture2e('timeout', '60', exe)
