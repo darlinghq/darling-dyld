@@ -1833,7 +1833,13 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 	//dyld::log("trieWalk(%p, %p, %s)\n", start, end, s);
 	++fgSymbolTrieSearchs;
 	const uint8_t* p = start;
+	// a node takes at least one byte, so a walk that visits more nodes than the trie has bytes is going in a circle
+	uintptr_t nodesLeft = (uintptr_t)(end - start);
 	while ( p != NULL ) {
+		if ( nodesLeft-- == 0 ) {
+			dyld::log("trieWalk() malformed trie, child nodes form a cycle\n");
+			return NULL;
+		}
 		uintptr_t terminalSize = *p++;
 		if ( terminalSize > 127 ) {
 			// except for re-export-with-rename, all terminal sizes fit in one byte
@@ -1844,11 +1850,11 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 			//dyld::log("trieWalk(%p) returning %p\n", start, p);
 			return p;
 		}
-		const uint8_t* children = p + terminalSize;
-		if ( children > end ) {
+		if ( terminalSize >= (uintptr_t)(end - p) ) {
 			dyld::log("trieWalk() malformed trie node, terminalSize=0x%lx extends past end of trie\n", terminalSize);
 			return NULL;
 		}
+		const uint8_t* children = p + terminalSize;
 		//dyld::log("trieWalk(%p) sym=%s, terminalSize=%lu, children=%p\n", start, s, terminalSize, children);
 		uint8_t childrenRemaining = *children++;
 		p = children;
@@ -1859,21 +1865,23 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 			bool wrongEdge = false;
 			// scan whole edge to get to next edge
 			// if edge is longer than target symbol name, don't read past end of symbol name
-			char c = *p;
-			while ( c != '\0' ) {
+			while ( (p < end) && (*p != '\0') ) {
 				if ( !wrongEdge ) {
-					if ( c != *ss )
+					if ( (char)*p != *ss )
 						wrongEdge = true;
 					++ss;
 				}
 				++p;
-				c = *p;
+			}
+			if ( p == end ) {
+				dyld::log("trieWalk() malformed trie node, child node extends past end of trie\n");
+				return NULL;
 			}
 			if ( wrongEdge ) {
 				// advance to next child
 				++p; // skip over zero terminator
 				// skip over uleb128 until last byte is found
-				while ( (*p & 0x80) != 0 )
+				while ( (p < end) && ((*p & 0x80) != 0) )
 					++p;
 				++p; // skip over last byte of uleb128
 				if ( p > end ) {
@@ -1886,7 +1894,7 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 				// so advance to the child's node
 				++p;
 				nodeOffset = read_uleb128(p, end);
-				if ( (nodeOffset == 0) || ( &start[nodeOffset] > end) ) {
+				if ( (nodeOffset == 0) || (nodeOffset >= (uintptr_t)(end - start)) ) {
 					dyld::log("trieWalk() malformed trie child, nodeOffset=0x%lx out of range\n", nodeOffset);
 					return NULL;
 				}

@@ -1983,8 +1983,13 @@ void MachOAnalyzer::forEachBind(Diagnostics& diag,
                 case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
                     weakImport = ( (immediate & BIND_SYMBOL_FLAGS_WEAK_IMPORT) != 0 );
                     symbolName = (char*)p;
-                    while (*p != '\0')
+                    while ( (p < end) && (*p != '\0') )
                         ++p;
+                    if ( p == end ) {
+                        diag.error("malformed binding opcodes: symbol name extends past end of opcodes");
+                        stop = true;
+                        break;
+                    }
                     ++p;
                     break;
                 case BIND_OPCODE_SET_TYPE_IMM:
@@ -2080,8 +2085,13 @@ void MachOAnalyzer::forEachBind(Diagnostics& diag,
                     case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
                         weakImport = ( (immediate & BIND_SYMBOL_FLAGS_WEAK_IMPORT) != 0 );
                         symbolName = (char*)p;
-                        while (*p != '\0')
+                        while ( (p < end) && (*p != '\0') )
                             ++p;
+                        if ( p == end ) {
+                            diag.error("malformed binding opcodes: symbol name extends past end of opcodes");
+                            stop = true;
+                            break;
+                        }
                         ++p;
                         break;
                     case BIND_OPCODE_SET_ADDEND_SLEB:
@@ -2145,8 +2155,13 @@ void MachOAnalyzer::forEachBind(Diagnostics& diag,
                     case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
                         weakImport = ( (immediate & BIND_SYMBOL_FLAGS_WEAK_IMPORT) != 0 );
                         symbolName = (char*)p;
-                        while (*p != '\0')
+                        while ( (p < end) && (*p != '\0') )
                             ++p;
+                        if ( p == end ) {
+                            diag.error("malformed binding opcodes: symbol name extends past end of opcodes");
+                            stop = true;
+                            break;
+                        }
                         ++p;
                         if ( immediate & BIND_SYMBOL_FLAGS_NON_WEAK_DEFINITION ) {
                             strongHandler(symbolName);
@@ -2621,8 +2636,13 @@ void MachOAnalyzer::parseOrgArm64eChainedFixups(Diagnostics& diag, void (^target
                 case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
                     weakImport = ( (immediate & BIND_SYMBOL_FLAGS_WEAK_IMPORT) != 0 );
                     symbolName = (char*)p;
-                    while (*p != '\0')
+                    while ( (p < end) && (*p != '\0') )
                         ++p;
+                    if ( p == end ) {
+                        diag.error("malformed binding opcodes: symbol name extends past end of opcodes");
+                        stop = true;
+                        break;
+                    }
                     ++p;
                     break;
                 case BIND_OPCODE_SET_TYPE_IMM:
@@ -2670,6 +2690,20 @@ void MachOAnalyzer::parseOrgArm64eChainedFixups(Diagnostics& diag, void (^target
     }
 }
 
+static bool chainedImportNameInPool(const char* pool, uint32_t poolSize, uint32_t nameOffset)
+{
+    for (uint32_t i = nameOffset; i < poolSize; ++i) {
+        if ( pool[i] == '\0' )
+            return true;
+    }
+    return false;
+}
+
+static bool chainedImportsFit(const dyld_chained_fixups_header* header, uint32_t dataSize, uint64_t entrySize)
+{
+    return (uint64_t)header->imports_offset + entrySize * header->imports_count <= dataSize;
+}
+
 void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback)(int libOrdinal, const char* symbolName, uint64_t addend, bool weakImport, bool& stop)) const
 {
     LinkEditInfo leInfo;
@@ -2703,10 +2737,14 @@ void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback
         int                                 libOrdinal;
         switch (header->imports_format) {
             case DYLD_CHAINED_IMPORT:
+                if ( !chainedImportsFit(header, leInfo.chainedFixups->datasize, sizeof(dyld_chained_import)) ) {
+                    diag.error("malformed import table");
+                    return;
+                }
                 imports = (dyld_chained_import*)((uint8_t*)header + header->imports_offset);
                 for (uint32_t i=0; i < header->imports_count && !stop; ++i) {
                     const char* symbolName = &symbolsPool[imports[i].name_offset];
-                    if ( imports[i].name_offset > maxSymbolOffset ) {
+                    if ( !chainedImportNameInPool(symbolsPool, maxSymbolOffset, imports[i].name_offset) ) {
                         diag.error("malformed import table, string overflow");
                         return;
                     }
@@ -2719,10 +2757,14 @@ void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback
                 }
                 break;
             case DYLD_CHAINED_IMPORT_ADDEND:
+                if ( !chainedImportsFit(header, leInfo.chainedFixups->datasize, sizeof(dyld_chained_import_addend)) ) {
+                    diag.error("malformed import table");
+                    return;
+                }
                 importsA32 = (dyld_chained_import_addend*)((uint8_t*)header + header->imports_offset);
                 for (uint32_t i=0; i < header->imports_count && !stop; ++i) {
                     const char* symbolName = &symbolsPool[importsA32[i].name_offset];
-                    if ( importsA32[i].name_offset > maxSymbolOffset ) {
+                    if ( !chainedImportNameInPool(symbolsPool, maxSymbolOffset, importsA32[i].name_offset) ) {
                         diag.error("malformed import table, string overflow");
                         return;
                     }
@@ -2735,10 +2777,14 @@ void MachOAnalyzer::forEachChainedFixupTarget(Diagnostics& diag, void (^callback
                 }
                 break;
             case DYLD_CHAINED_IMPORT_ADDEND64:
+                if ( !chainedImportsFit(header, leInfo.chainedFixups->datasize, sizeof(dyld_chained_import_addend64)) ) {
+                    diag.error("malformed import table");
+                    return;
+                }
                 importsA64 = (dyld_chained_import_addend64*)((uint8_t*)header + header->imports_offset);
                 for (uint32_t i=0; i < header->imports_count && !stop; ++i) {
                     const char* symbolName = &symbolsPool[importsA64[i].name_offset];
-                    if ( importsA64[i].name_offset > maxSymbolOffset ) {
+                    if ( !chainedImportNameInPool(symbolsPool, maxSymbolOffset, importsA64[i].name_offset) ) {
                         diag.error("malformed import table, string overflow");
                         return;
                     }

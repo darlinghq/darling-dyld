@@ -496,6 +496,10 @@ const ImageLoader::Symbol* ImageLoaderMachOCompressed::findShallowExportedSymbol
 			// re-export from another dylib, lookup there
 			const uintptr_t ordinal = read_uleb128(p, end);
 			const char* importedName = (char*)p;
+			while ( (p < end) && (*p != '\0') )
+				++p;
+			if ( p == end )
+				dyld::throwf("malformed trie, re-export name extends past end of trie in %s", this->getPath());
 			if ( importedName[0] == '\0' )
 				importedName = symbol;
 			if ( (ordinal > 0) && (ordinal <= libraryCount()) ) {
@@ -1079,7 +1083,10 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 
 	// build table of resolved targets for each symbol ordinal
 	STACK_ALLOC_OVERFLOW_SAFE_ARRAY(const void*, targetAddrs, 128);
-	targetAddrs.reserve(fixupsHeader->imports_count);
+	// imports_count comes from the file; forEachChainedFixupTarget rejects a count that does not fit,
+	// so only reserve what the smallest import entries could fill
+	const uintptr_t maxImports = fChainedFixups->datasize / sizeof(dyld_chained_import);
+	targetAddrs.reserve((fixupsHeader->imports_count < maxImports) ? fixupsHeader->imports_count : maxImports);
 	__block Diagnostics diag;
 	const dyld3::MachOAnalyzer* ma = (dyld3::MachOAnalyzer*)ml;
 	ma->forEachChainedFixupTarget(diag, ^(int libOrdinal, const char* symbolName, uint64_t addend, bool weakImport, bool& stop) {
@@ -1330,8 +1337,10 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
 				case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
 					symbolName = (char*)p;
 					symboFlags = immediate;
-					while (*p != '\0')
+					while ( (p < end) && (*p != '\0') )
 						++p;
+					if ( p == end )
+						dyld::throwf("malformed binding opcodes: symbol name extends past end of opcodes");
 					++p;
 					break;
 				case BIND_OPCODE_SET_TYPE_IMM:
@@ -1430,6 +1439,9 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
                     switch (immediate) {
                         case BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB:
                             count = read_uleb128(p, end);
+                            // each table entry needs at least one more opcode byte
+                            if ( count > (uintptr_t)(end - p) )
+                                dyld::throwf("malformed binding opcodes: threaded ordinal table size %lu exceeds remaining opcodes", count);
                             ordinalTable.clear();
                             // FIXME: ld64 wrote the wrong value here and we need to offset by 1 for now.
                             ordinalTable.reserve(count + 1);
@@ -1437,8 +1449,12 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
                             break;
                         case BIND_SUBOPCODE_THREADED_APPLY: {
                             uint64_t delta = 0;
+                            if ( segmentIndex == -1 )
+                                dyld::throwf("BIND_SUBOPCODE_THREADED_APPLY missing preceding BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB");
                             do {
                                 address = segmentStartAddress + segOffset;
+                                if ( (address < segmentStartAddress) || (address >= segmentEndAddress) || ((segmentEndAddress - address) < sizeof(uint64_t)) )
+                                    throwBadBindingAddress(address, segmentEndAddress, segmentIndex, start, end, p);
                                 uint64_t value = *(uint64_t*)address;
 
 
@@ -1458,8 +1474,6 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
                                         return;
                                     }
                                     std::tie(symbolName, addend, libraryOrdinal, symboFlags, type) = ordinalTable[ordinal].pack();
-                                    if ( (address < segmentStartAddress) || (address >= segmentEndAddress) )
-                                        throwBadBindingAddress(address, segmentEndAddress, segmentIndex, start, end, p);
                                     {
                                         handler(context, this, address, BIND_TYPE_THREADED_BIND,
                                                          symbolName, symboFlags, addend, libraryOrdinal,
@@ -1535,8 +1549,10 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 				case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
 					symbolName = (char*)p;
 					symboFlags = immediate;
-					while (*p != '\0')
+					while ( (p < end) && (*p != '\0') )
 						++p;
+					if ( p == end )
+						dyld::throwf("malformed binding opcodes: symbol name extends past end of opcodes");
 					++p;
 					break;
 				case BIND_OPCODE_SET_TYPE_IMM:
@@ -1759,8 +1775,10 @@ bool ImageLoaderMachOCompressed::incrementCoalIterator(CoalIterator& it)
 				it.symbolName = (char*)p;
 				it.weakSymbol = ((immediate & BIND_SYMBOL_FLAGS_NON_WEAK_DEFINITION) == 0);
 				it.symbolMatches = false;
-				while (*p != '\0')
+				while ( (p < end) && (*p != '\0') )
 					++p;
+				if ( p == end )
+					dyld::throwf("malformed weak binding opcodes: symbol name extends past end of opcodes");
 				++p;
 				it.curIndex = p - start;
 				return false;
