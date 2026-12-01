@@ -18,9 +18,11 @@ namespace dyld {
 //    column is the install name as the image records it (so it may start with @), the referrer falls back to the path.
 //    A symbol shared by several referrers has one thunk or guard slot; the trap names the first referrer that met it.
 //    Names only. Lines starting with '#' give the pid and the bases of our own two regions, so a fault in a guard maps to its slot.
-//  - Functions bind to a 16-byte thunk of ours (movz x0,#slot; ldr x16,<trap>; br x16). The region is read-write while an entry
-//    is written and read-execute while it runs, never both. dyld signs the address like any resolved one, so an arm64e
-//    importer's authenticated call works and reaches the trap. The trap halts with the symbol's name.
+//  - Functions bind to a 16-byte thunk of ours. arm64: movz x0,#slot; ldr x16,<trap>; br x16. x86_64: mov edi,#slot;
+//    jmp [rip+<trap>] (edi is the trap's first argument). i386: push #slot; call <trap> (the call completes the trap's cdecl
+//    frame: return address, then the slot). The region is read-write while an entry is written and read-execute while it
+//    runs, never both. dyld signs the address like any resolved one, so an arm64e importer's authenticated call works and
+//    reaches the trap. The trap halts with the symbol's name.
 //  - Data binds to a slot in a PROT_NONE region: a read faults at that slot. A bind records no type, so "data" is a name
 //    test (GUESS, see collectMissingNameLooksLikeData). A data symbol it misses gets a thunk: a read returns instruction
 //    bytes and the app fails soon after, not at the read.
@@ -167,10 +169,16 @@ static void writeRegionHeader()
 	writeLine(line, n);
 }
 
-// What the thunks branch to. x0 is the slot; a thunk is entered in place of the missing function, so the caller's
+// What the thunks branch to. The slot arrives in the first argument (x0, edi, or the stack on i386); a thunk is entered in place of the missing function, so the caller's
 // frame and link register are intact and the trap is the first thing that runs.
-static void collectedMissingTrap(uint64_t slot) __attribute__((noreturn));
-static void collectedMissingTrap(uint64_t slot)
+#if defined(__i386__)
+// the thunk's push and call leave the stack 8 bytes off the alignment that a call from compiled code gives, so realign on entry
+#define COLLECT_MISSING_TRAP_ATTRIBUTES __attribute__((noreturn, force_align_arg_pointer))
+#else
+#define COLLECT_MISSING_TRAP_ATTRIBUTES __attribute__((noreturn))
+#endif
+static void collectedMissingTrap(uintptr_t slot) COLLECT_MISSING_TRAP_ATTRIBUTES;
+static void collectedMissingTrap(uintptr_t slot)
 {
 	const SymbolInfo* info = (slot < sThunkCount) ? &sThunkSlots[slot] : nullptr;
 	const char* symbol = info ? info->symbol : "?";
@@ -204,8 +212,10 @@ static void makeRegions()
 	sGuardSlots = sThunkSlots + kSlotsPerKind;
 	sThunks = (uint8_t*)thunks;
 	sGuards = (uint8_t*)guards;
+#if !defined(__i386__)
 	const uint64_t trap = (uint64_t)(uintptr_t)&collectedMissingTrap;
 	memcpy(sThunks, &trap, sizeof(trap));	// the literal the thunks load; the first entry follows it at kStride
+#endif
 	if ( mprotect(sThunks, kThunkRegionBytes, PROT_READ | PROT_EXEC) != 0 )
 		dyld::halt("DARLING_DYLD_COLLECT_MISSING: cannot protect its thunk region");
 	writeRegionHeader();
@@ -220,13 +230,32 @@ static uintptr_t newThunk(const MissingImport& import)
 			dyld::halt("DARLING_DYLD_COLLECT_MISSING: more than 8192 missing functions");
 		sThunkSlots[sThunkCount] = { strdup(import.symbol), strdup(import.referrer), strdup(import.expectedIn) };
 		uint32_t* entry = (uint32_t*)(sThunks + kStride + kStride * slot);
-		const int64_t literalOffset = -(int64_t)(kStride + kStride * slot + 4);	// from the ldr to the literal at the region start
 		if ( mprotect(sThunks, kThunkRegionBytes, PROT_READ | PROT_WRITE) != 0 )
 			dyld::halt("DARLING_DYLD_COLLECT_MISSING: cannot write its thunk region");
+#if defined(__x86_64__)
+		const int32_t literalOffset = -(int32_t)(kStride + kStride * slot + 11);	// from the end of the jmp to the literal at the region start
+		uint8_t* code = (uint8_t*)entry;
+		code[0] = 0xBF;															// mov edi, #slot
+		memcpy(code + 1, &slot, 4);
+		code[5] = 0xFF;															// jmp [rip+<literal>]
+		code[6] = 0x25;
+		memcpy(code + 7, &literalOffset, 4);
+		memset(code + 11, 0xCC, 5);												// int3 padding
+#elif defined(__i386__)
+		uint8_t* code = (uint8_t*)entry;
+		const int32_t callOffset = (int32_t)((uint32_t)(uintptr_t)&collectedMissingTrap - (uint32_t)((uintptr_t)code + 10));	// 32-bit wraparound, as the hardware computes it
+		code[0] = 0x68;															// push #slot
+		memcpy(code + 1, &slot, 4);
+		code[5] = 0xE8;															// call <trap>
+		memcpy(code + 6, &callOffset, 4);
+		memset(code + 10, 0xCC, 6);												// int3 padding
+#else
+		const int64_t literalOffset = -(int64_t)(kStride + kStride * slot + 4);	// from the ldr to the literal at the region start
 		entry[0] = 0xD2800000u | (slot << 5);							// movz x0, #slot
 		entry[1] = 0x58000010u | ((uint32_t)((literalOffset / 4) & 0x7FFFF) << 5);	// ldr x16, <literal>
 		entry[2] = 0xD61F0200u;											// br x16
 		entry[3] = 0xD503201Fu;											// nop
+#endif
 		// Linux arm64 syncs the instruction cache for a page when it first becomes executable, not for later rewrites of it
 		__builtin___clear_cache((char*)entry, (char*)(entry + 4));
 		if ( mprotect(sThunks, kThunkRegionBytes, PROT_READ | PROT_EXEC) != 0 )
@@ -289,9 +318,9 @@ void collectMissingEnable(const char* outputPath)
 {
 	if ( (outputPath == nullptr) || (outputPath[0] == '\0') )
 		return;
-#if !defined(__aarch64__)
-	// the thunks are arm64 instructions: on any other slice they would be garbage, so refuse instead of binding them
-	dyld::halt("DARLING_DYLD_COLLECT_MISSING is only supported on arm64");
+#if !defined(__aarch64__) && !defined(__x86_64__) && !defined(__i386__)
+	// the thunks are machine code of those three slices: on any other one they would be garbage, so refuse instead of binding them
+	dyld::halt("DARLING_DYLD_COLLECT_MISSING is not supported on this architecture");
 #endif
 	sOutputPath = strdup(outputPath);
 }
