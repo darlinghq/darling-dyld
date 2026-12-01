@@ -13,6 +13,10 @@ pointers at link, else a missing lazy import would only show when called. Unset,
 Compiles dyld3/DarlingCollectMissing.cpp natively on ARM64 Linux with `dyld::halt` stubbed and `open`/`write` watched (flags, a symlink path, an unopenable path, a short write, the 8192 caps, the signed ordinals), enters the thunks (including through
 a pointer signed IA/0 and called with blraaz, the arm64e sequence) and faults on the guard.
 
+The thunks exist for arm64, x86_64 (`mov edi,#slot; jmp [rip+trap]`) and i386 (`push #slot; call trap`). The host check above
+only runs on an ARM64 host; the guest fixture below runs on every slice (the build commands are the same with `-arch x86_64`
+or `-arch i386`), and also checks that ordinary programs run normally with the variable set.
+
 ## Guest fixture
 
 Sources: `collect-missing-guest.c` (the program), `collect-missing-full.c` (the library it is linked against: exports the four

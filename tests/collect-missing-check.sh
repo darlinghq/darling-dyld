@@ -8,6 +8,8 @@ D=$1; EXPECTED=$2
 T=${TMPDIR:-/tmp}/collect-missing-check.$$
 mkdir -p "$T"
 ulimit -c 0
+# each case in its own process group: a dyld abort signals the whole group of the aborting process
+set -m
 cases() {
 	list() {
 		[ -f "$1" ] || { echo "  (no list file)"; return; }
@@ -17,7 +19,10 @@ cases() {
 		label=$1; lst=$2; shift 2
 		rm -f "$T/list.txt"
 		if [ -n "$lst" ]; then DARLING_DYLD_COLLECT_MISSING="$T/list.txt" "$@" > "$T/out.txt" 2>&1; else "$@" > "$T/out.txt" 2>&1; fi
-		echo "$label rc=$?"
+		rc=$?
+		# a read of the no-access guard is SIGBUS where the protection fails (macOS style, x86_64 and i386 Darling), SIGSEGV on arm64
+		case "$label:$rc" in on-data:138|on-data:139) rc="139 (SIGSEGV or SIGBUS)";; esac
+		echo "$label rc=$rc"
 		grep -o -e 'Symbol not found: [^ ]*' -e 'collected missing symbol was called: [^ ]*' -e 'REACHED main [a-z]*' -e 'plugin [a-z ]*loaded' "$T/out.txt" | uniq | sed 's/^/  /'
 		[ -n "$lst" ] && list "$T/list.txt"
 	}
@@ -28,6 +33,9 @@ cases() {
 	run on-c 1 "$D/collect-missing-guest" c
 	run on-data 1 "$D/collect-missing-guest" data
 	run on-plugin 1 "$D/collect-missing-guest" plugin
+	# programs with no unresolved import are not affected: they run normally and nothing is recorded
+	run on-echo 1 /bin/echo ordinary
+	run on-ls 1 /bin/ls /
 	run off-flat "" "$D/collect-missing-flat" present
 	run on-flat 1 "$D/collect-missing-flat" present
 }

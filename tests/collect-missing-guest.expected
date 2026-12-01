@@ -27,7 +27,7 @@ on-c rc=134
   collect-missing-guest	_collectMissingFunctionB	@executable_path/libcollectmissing.dylib	1	strong	lazy	trap
   collect-missing-guest	_collectMissingFunctionC	@executable_path/libcollectmissing.dylib	1	strong	lazy	trap
   collect-missing-guest	_kCollectMissingData	@executable_path/libcollectmissing.dylib	1	strong	nonlazy	guard
-on-data rc=139
+on-data rc=139 (SIGSEGV or SIGBUS)
   REACHED main data
   collect-missing-guest	_collectMissingFunctionA	@executable_path/libcollectmissing.dylib	1	strong	lazy	trap
   collect-missing-guest	_collectMissingFunctionB	@executable_path/libcollectmissing.dylib	1	strong	lazy	trap
@@ -42,6 +42,10 @@ on-plugin rc=134
   collect-missing-guest	_collectMissingFunctionC	@executable_path/libcollectmissing.dylib	1	strong	lazy	trap
   collect-missing-guest	_kCollectMissingData	@executable_path/libcollectmissing.dylib	1	strong	nonlazy	guard
   collect-missing-plugin.bundle	_collectMissingHostFunction	collect-missing-guest	-1	strong	lazy	trap
+on-echo rc=0
+  (no list file)
+on-ls rc=0
+  (no list file)
 off-flat rc=134
   Symbol not found: _kCollectMissingData
 on-flat rc=0
