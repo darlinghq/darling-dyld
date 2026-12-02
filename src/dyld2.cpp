@@ -1982,6 +1982,70 @@ static void runRuntimeInitializersFirst(ImageLoader::InitializerTimingList& timi
 	runInitializersOf(libSystemPath(gLinkContext), timingInfo);
 	runInitializersOf("/usr/lib/libobjc.A.dylib", timingInfo);
 }
+#ifdef DARLING
+#if !__ppc__ // the ppc dyld has no shared cache
+// What the GOT override has done so far in this process.
+static struct { uint64_t patched, missing, unexplained; } sSplitCachePatchTotals;
+
+// The images of a split cache import through its coalesced GOT, whose slots the mapper has signed to the cache's own
+// exporters. For every cache exporter that this process provides from disk (the records loadPhase5 keeps of a disk
+// image standing in for a cache image), point the slots of the symbols it exports at the loaded image's definitions.
+// Runs at the end of link(), which holds dyld's lock (dlopen takes it explicitly, the other APIs through their glue, and
+// the launch is single threaded) and, for the main program, only returns when every dependent is loaded; so no cache
+// image runs before its imports are fixed. Idempotent, and a no-op without version 4 patch info or a cache image in
+// the process. A symbol the loaded image does not export keeps the cache's pointer and is counted.
+static void overrideSplitCacheGotSlots()
+{
+	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
+	if ( (cache == nullptr) || !cache->hasPatchInfoV4() )
+		return;
+	bool cacheImageLoaded = false;
+	for (const ImageLoader* image : sAllImages)
+		cacheImageLoaded |= image->inSharedCache();
+	if ( !cacheImageLoaded )
+		return;
+	const bool verbose = gLinkContext.verboseMapping;
+	uint64_t exporters = 0, newUnexplained = 0;
+	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
+		const ImageLoader* image = record.image;
+		const char* installPath = image->getInstallPath();
+		if ( dyld3::sharedCachePathIsAllowListed(cache->getIndexedImagePath(record.cacheImageIndex), dyld3::sharedCacheAllowList()) )
+			continue;
+		DyldSharedCache::PatchOverrideStats stats;
+		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, uint64_t* address) {
+			const ImageLoader* foundIn;
+			uintptr_t found;
+			if ( image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) ) {
+				*address = found;
+				if ( verbose )
+					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
+				return true;
+			}
+			if ( verbose )
+				dyld::log("dyld: split cache GOT override: %s does not export %s, the cache's pointer stays\n", installPath, symbol);
+			return false;
+		}, verbose ? &dyld::log : nullptr, &stats);
+		if ( error != nullptr )
+			halt(mkstringf("split cache GOT override of '%s': %s\n", installPath, error));
+		if ( stats.alreadyApplied )
+			continue;
+		// the cache applies an exporter once: a reloaded copy at another address would find its slots already done
+		const_cast<ImageLoader*>(image)->setNeverUnload();
+		++exporters;
+		sSplitCachePatchTotals.patched += stats.patched;
+		sSplitCachePatchTotals.missing += stats.missingSlots;
+		sSplitCachePatchTotals.unexplained += stats.unexplained;
+		newUnexplained += stats.unexplained;
+	}
+	// one line per pass: with the verbose mapping option, and without it only for an anomaly (an encoding or an export kind
+	// that was refused). Missing symbols are normal (Darling lacks some of the exports), so they are only in the verbose line.
+	if ( (newUnexplained != 0) || ((exporters != 0) && verbose) )
+		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu (slots, all exporters so far)\n",
+				  (unsigned long long)sSplitCachePatchTotals.patched, (unsigned long long)sSplitCachePatchTotals.missing,
+				  (unsigned long long)sSplitCachePatchTotals.unexplained);
+}
+#endif // !__ppc__
+#endif
 
 void initializeMainExecutable()
 {
@@ -5491,7 +5555,7 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 			halt(mkstringf("DYLD_SHARED_CACHE_SPLIT_POLICY '%s': %s (line %lu)\n", basename(sSharedCacheSplitPolicy), error, (unsigned long)errorLine));
 		}
 	}
-	// mapSplitCachePrivate maps __DATA_CONST read-only, and nothing patches a split cache yet
+	// mapSplitCachePrivate maps __DATA_CONST read-only, and the GOT override takes gEnableSharedCacheDataConst == false to mean it is already writable
 	if ( !gEnableSharedCacheDataConst )
 		halt("the split dyld cache needs __DATA_CONST read-only, but this process has it read-write (DYLD_SHARED_REGION_DATA_CONST or the boot-args)\n");
 	dyld3::SplitCacheMapStats stats;
@@ -5738,6 +5802,11 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 		forceLazysBound = forceLazysBound || dyld3::darling::collectMissingEnabled();
 #endif
 		image->link(gLinkContext, forceLazysBound, false, neverUnload, loaderRPaths, path);
+#ifdef DARLING
+#if !__ppc__ // the ppc dyld has no shared cache
+		overrideSplitCacheGotSlots();
+#endif
+#endif
 	}
 	catch (const char* msg) {
 		garbageCollectImages();
