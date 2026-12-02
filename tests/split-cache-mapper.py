@@ -38,7 +38,7 @@ if not (reservation and mapper and stats and auth_mode and variants and signer):
 # What a variant of the generator must do: None = map, else a part of the error message. The variants that only break what
 # the legacy preflight checks (the code signature) are not looked at by this function and map.
 EXPECT = {
-    "valid": None, "data_second_mapping": None, "auth_target_outside_region": None, "no_auth": None, "bad_codesig": None, "sig_before_eof": None, "sig_inside_mapping": None,
+    "valid": None, "data_second_mapping": None, "auth_target_outside_region": None, "no_auth": None, "patch": None, "bad_codesig": None, "sig_before_eof": None, "sig_inside_mapping": None,
     "bad_uuid": "sub-cache does not match the main file",
     "bad_vm_offset": "sub-cache vm offset does not match its first mapping",
     "main_overlap": "mappings overlap", "sub_overlap": "mappings overlap",
