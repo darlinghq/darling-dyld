@@ -79,7 +79,7 @@ struct SplitCacheMapStats {
 
 // Maps a split cache (main file + sub-caches) privately at its preferred address. Authenticated pointers are signed
 // with this process's keys (rebase.authSigned), or left unsigned in the leave-alone mode (rebase.authLeftAlone), in
-// which case code must not run from a cache that has any.
+// which case code must not run from a cache that has any. dyld calls it only when DYLD_SHARED_CACHE_SPLIT_DIR is set.
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
                           SplitCacheAuthMode authMode = kSplitCacheAuthSign);
 
