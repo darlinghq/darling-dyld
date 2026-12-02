@@ -33,7 +33,7 @@ VARIANTS = [
     "sub_first_mapping_offset", "bad_alignment", "sub_bad_magic", "sub_bad_platform", "sub_wx_prot", "sub_bad_prot_bits",
     "main_wx", "slide_outside_file", "sub_outside_region", "chain_start_unaligned", "main_count_mismatch", "page_starts_range",
     "page_starts_truncated", "chain_leaves_page", "chain_start_outside", "unknown_slide_version",
-    "target_outside_region", "bad_page_size", "data_second_mapping",
+    "target_outside_region", "bad_page_size", "data_second_mapping", "auth_target_outside_region", "no_auth",
 ]
 
 
@@ -113,6 +113,16 @@ def build(base, variant):
         PAGE + 0x28: plain(rt(0x10040), 0x80, 4),
         PAGE + 0x48: auth(rt(0xC100), 0x0042, 0, 0, 0),
     }
+    if v == "no_auth":
+        chain[PAGE + 0x20] = plain(rt(0xC040), 0, 1)
+        chain[PAGE + 0x48] = plain(rt(0xC100), 0, 0)
+    # page 3 (auth_target_outside_region: its first entry is out of range, after the page-1 slots were already signed):
+    # every key x address-diversity x diversity edge (0 and 0xffff), as one chain of 8 entries
+    matrix = [(key, addr_div, div) for key in (0, 1) for addr_div in (0, 1) for div in (0, 0xFFFF)]
+    assert matrix[2] == (0, 1, 0)
+    for i, (key, addr_div, div) in enumerate([] if v == "no_auth" else matrix):
+        target = rt(REGION_SIZE + 0x4000) if (v == "auth_target_outside_region" and i == 0) else rt(0xC200 + 0x40 * i)
+        chain[3 * PAGE + 0x100 + 8 * i] = auth(target, div, addr_div, key, 1 if i + 1 < len(matrix) else 0)
     last = {2 * PAGE + 0x3FF8: plain(rt(0x4010), 0, 0)}  # page 2: a one-entry chain in the last slot
     if v == "chain_leaves_page":
         last[2 * PAGE + 0x3FF8] = plain(rt(0x4010), 0, 1)
@@ -124,10 +134,10 @@ def build(base, variant):
     for off, raw in list(chain.items()) + list(last.items()):
         struct.pack_into("<Q", data, off, raw)
     slots = {}
-    for off in (PAGE + 0x18, 3 * PAGE):
+    for off in (PAGE + 0x18, 3 * PAGE, 3 * PAGE + 0xF8):
         slots[data_addr + off] = struct.unpack_from("<Q", data, off)[0]
 
-    starts = [0xFFFF, 0x10, 0x3FF8, 0xFFFF]
+    starts = [0xFFFF, 0x10, 0x3FF8, 0xFFFF if v == "no_auth" else 0x100]
     count = npages
     version = 5
     page_size = PAGE
@@ -216,18 +226,21 @@ def build(base, variant):
 
     # ---- values the tests expect after mapping
     expect = []
+    auth_lines = []
     plain_n = auth_n = 0
     for off, raw in sorted(list(chain.items()) + list(last.items())):
         if raw >> 63:
             auth_n += 1
-            expect.append((data_addr + off, raw))
+            auth_lines.append("auth 0x%x 0x%x %d %d 0x%x 0x%x" % (
+                data_addr + off, value_add + (raw & (2 ** 34 - 1)), (raw >> 51) & 1, (raw >> 50) & 1, (raw >> 34) & 0xFFFF, raw))
         else:
             plain_n += 1
             expect.append((data_addr + off, (value_add + (raw & (2 ** 34 - 1))) | (((raw >> 34) & 0xFF) << 56)))
     manifest = ["base 0x%x" % base,
                 "image 0x%x %s" % (image_addr, INSTALL_NAME.decode()),
-                "stats files=3 mappings=%d pages=2 plain=%d auth=%d" % (4 if v == "data_second_mapping" else 3, plain_n, auth_n),
+                "stats files=3 mappings=%d pages=%d plain=%d auth=%d" % (4 if v == "data_second_mapping" else 3, len([x for x in starts if x != 0xFFFF]), plain_n, auth_n),
                 "region 0x%x 0x%x" % (base, REGION_SIZE)]
+    manifest += auth_lines
     manifest += ["expect 0x%x 0x%x" % (a, val) for a, val in expect]
     manifest += ["untouched 0x%x 0x%x" % (a, val) for a, val in sorted(slots.items())]
     return files, "\n".join(manifest) + "\n"
