@@ -59,6 +59,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     struct mach_header { uint32_t magic; };
     typedef struct mach_header macho_header;
     struct dyld_cache_image_info { uint64_t address,modTime,inode; uint32_t pathFileOffset,pad; };
+    #include "#{root}/dyld3/DarlingCacheControl.cpp"
     namespace dyld3 {
       namespace closure {
         const unsigned kFormatVersion = 1;
@@ -103,14 +104,14 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     using namespace dyld3;
     class ImageLoader {
     public:
-      struct LinkContext { bool allowEnvVarsPath = true; const char* const* rootPaths = nullptr; };
+      struct LinkContext { bool allowEnvVarsPath = true; bool verboseLoading = false; const char* const* rootPaths = nullptr; };
       int tag = 0;                       // 1 = cache, 2 = disk
       const void* mh = nullptr;
       uint32_t overrides = 0;
       const void* machHeader() const { return mh; }
       void setOverridesCachedDylib(uint32_t n) { overrides = n; }
     };
-    static ImageLoader gPool[64]; static int gPoolUsed = 0;
+    static ImageLoader gPool[256]; static int gPoolUsed = 0;
     static ImageLoader* newImage(int tag) { ImageLoader* i = &gPool[gPoolUsed++]; *i = ImageLoader(); i->tag = tag; return i; }
     struct ImageLoaderMachO {
       static ImageLoader* instantiateFromCache(macho_header*, const char*, long, const struct stat&, ImageLoader::LinkContext&);
@@ -134,6 +135,8 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       }
       bool sandboxBlockedStat(const char*) { return false; }
       const char* mkstringf(const char*, ...) { return ""; }
+      void log(const char*, ...) {}
+      __attribute__((noreturn)) void halt(const char* message) { throw std::string(message); }
       __attribute__((noreturn)) void throwf(const char* fmt, ...) { char buf[256]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap); throw std::string(buf); }
       #{record_struct}
       #{relative}
@@ -222,6 +225,22 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       // an empty policy serves nothing over a disk copy, not even libz
       CHECK(loadSplitCachePolicy(writePolicy("empty.policy", "").c_str(), &line) == nullptr);
       CHECK(servedSet() == "");
+
+      // DARLING_DYLD_FROM_CACHE and DARLING_DYLD_FROM_DARLING sit above the policy file (dyld3/DarlingCacheControl.h)
+      dyld3::darling::CacheControl& control = dyld3::darling::cacheControl();
+      CHECK(loadSplitCachePolicy(writePolicy("cxx2.policy", "/usr/lib/libc++.1.dylib\\n/usr/lib/libc++abi.dylib\\n").c_str(), &line) == nullptr);
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/libobjc.A.dylib", &control.fromCache) == nullptr);
+      CHECK(servedSet() == "234");           // libobjc is not in the policy, FROM_CACHE serves it from the cache anyway
+      control = dyld3::darling::CacheControl();
+      CHECK(dyld3::darling::parseImageSelectors("/usr/lib/libc++.1.dylib", &control.fromDarling) == nullptr);
+      dyld::gLinkContext.rootPaths = kRoots;
+      dyld3::gDisk.clear(); dyld3::gDisk["/prefix/usr/lib/libc++.1.dylib"] = 702;
+      CHECK(loadRooted("/prefix/usr/lib/libc++.1.dylib", kPaths[2]) == 2 && dyld::seen.cacheCalls == 0);   // the policy lists it, FROM_DARLING wins
+      dyld3::gDisk.clear();
+      CHECK(loadRooted("/prefix/usr/lib/libc++.1.dylib", kPaths[2]) == -1);                                  // no file in the prefix: abort, not the cache
+      dyld::gLinkContext.rootPaths = nullptr;
+      CHECK(served(3));                      // the policy's other entry is untouched
+      control = dyld3::darling::CacheControl();
 
       if (failures) { printf("%d failure(s)\\n", failures); return 1; }
       puts("PASS a policy listing libz, libexpat, libc++ and libc++abi serves them under DYLD_ROOT_PATH; the default list and exact replacement");

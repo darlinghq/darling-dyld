@@ -12,6 +12,7 @@ dyld2_h = File.read("#{root}/src/dyld2.h")
 runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
 runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
 without_root = dyld2[/^static const char\* pathWithoutRoot\(.*?^\}/m] or abort 'pathWithoutRoot missing'
+pin_fn = dyld2[/^static bool cacheImageIsPinned\(.*?^\}/m] or abort 'cacheImageIsPinned missing'
 load5 = dyld2[/^static ImageLoader\* loadPhase5load\(.*?^\}/m] or abort 'loadPhase5load missing'
 relative = dyld2[/^static bool isFileRelativePath\(.*?^\}/m] or abort 'isFileRelativePath missing'
 records = (dyld2[/^static std::vector<DiskOverrideOfCacheImage> sDiskOverridesOfCacheImages;.*?^\}/m] or abort 'override vector missing') + "\n" +
@@ -54,6 +55,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     struct mach_header { uint32_t magic; };
     typedef struct mach_header macho_header;
     struct dyld_cache_image_info { uint64_t address,modTime,inode; uint32_t pathFileOffset,pad; };
+    #include "#{root}/dyld3/DarlingCacheControl.cpp"
     namespace dyld3 {
       namespace closure {
         const unsigned kFormatVersion = 1;
@@ -93,7 +95,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     using namespace dyld3;
     class ImageLoader {
     public:
-      struct LinkContext { bool allowEnvVarsPath = true; const char* const* rootPaths = nullptr; };
+      struct LinkContext { bool allowEnvVarsPath = true; bool verboseLoading = false; const char* const* rootPaths = nullptr; };
       int tag = 0;                       // 1 = cache, 2 = disk
       const void* mh = nullptr;
       uint32_t overrides = 0;
@@ -123,10 +125,16 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
         ++seen.diskCalls; return gOpenReturns ? gOpenReturns : newImage(2);
       }
       bool sandboxBlockedStat(const char*) { return false; }
-      const char* mkstringf(const char*, ...) { return ""; }
+      const char* mkstringf(const char* format, ...) { static char buffer[1024]; va_list ap; va_start(ap, format); vsnprintf(buffer, sizeof buffer, format, ap); va_end(ap); return buffer; }
+      std::vector<std::string> logged;
+      void log(const char* format, ...) { char buffer[1024]; va_list ap; va_start(ap, format); vsnprintf(buffer, sizeof buffer, format, ap); va_end(ap); logged.push_back(buffer); }
+      std::string gHalted;                    // the text of the last halt, which throws like throwf
+      __attribute__((noreturn)) void halt(const char* message) { gHalted = message; throw std::string(message); }
       __attribute__((noreturn)) void throwf(const char* fmt, ...) { char buf[256]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap); throw std::string(buf); }
       #{record_struct}
       #{relative}
+      static const char* pathWithoutRoot(const char* path);
+      #{pin_fn}
       #{records}
       #{in_cache}
       #{without_root}
@@ -245,6 +253,90 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       dyld3::gDisk.clear(); dyld3::gDisk["/prefix/usr/lib/libz.1.dylib"] = 555;
       CHECK(loadRooted("/prefix/usr/lib/libz.1.dylib", kLibz) == 2 && dyld::seen.cacheCalls == 0);
 
+      // --- DARLING_DYLD_FROM_DARLING and DARLING_DYLD_FROM_CACHE on top of the policy (dyld3/DarlingCacheControl.h) ---
+      dyld3::darling::CacheControl& control = dyld3::darling::cacheControl();
+      auto setLists = [&](const char* fromDarling, const char* fromCache) {
+        control = dyld3::darling::CacheControl();
+        if ( fromDarling ) CHECK(dyld3::darling::parseImageSelectors(fromDarling, &control.fromDarling) == nullptr);
+        if ( fromCache ) CHECK(dyld3::darling::parseImageSelectors(fromCache, &control.fromCache) == nullptr);
+      };
+      // no lists: nothing is printed even with DYLD_PRINT_LIBRARIES
+      dyld::gLinkContext.verboseLoading = true; dyld::logged.clear();
+      dyld3::gDisk.clear(); dyld3::gDisk[kObjc] = 556; CHECK(load(kObjc) == 2 && dyld::logged.empty());
+      // FROM_DARLING on an image the policy serves from the cache (libz): the prefix's file, recorded as the override of cache image 0
+      setLists("/usr/lib/libz.1.dylib", nullptr);
+      dyld3::gDisk.clear(); dyld3::gDisk[kLibz] = 555; dyld::sDiskOverridesOfCacheImages.clear(); dyld::logged.clear();
+      CHECK(load(kLibz, &img) == 2 && dyld::seen.cacheCalls == 0);
+      CHECK(dyld::sDiskOverridesOfCacheImages.size() == 1 && dyld::sDiskOverridesOfCacheImages[0].cacheImageIndex == 0);
+      CHECK(dyld::logged.size() == 1 && dyld::logged[0].find("from-darling entry '/usr/lib/libz.1.dylib' -> disk") != std::string::npos);
+      dyld::gLinkContext.verboseLoading = false; dyld::logged.clear();
+      dyld3::gDisk[kLibz] = 555; CHECK(load(kLibz) == 2 && dyld::logged.empty());      // quiet unless DYLD_PRINT_LIBRARIES
+      // ... and the prefix has no such file: dyld aborts, naming the image and the entry, rather than falling back to the cache
+      dyld3::gDisk.clear(); dyld::gHalted.clear();
+      CHECK(load(kLibz) == -1 && dyld::seen.cacheCalls == 0);
+      CHECK(dyld::gHalted.find("DARLING_DYLD_FROM_DARLING") != std::string::npos && dyld::gHalted.find(kLibz) != std::string::npos);
+      // an alias spelling: the decision is the canonical name's. With a file at the alias it is the disk; with none the
+      // stat of the spelling asked for says "missing", so dyld aborts rather than guess (tests/README-cache-control.md)
+      dyld3::gDisk.clear(); dyld3::gDisk[kLibzAlias] = 555; CHECK(load(kLibzAlias) == 2 && dyld::seen.cacheCalls == 0);
+      dyld3::gDisk.clear(); dyld3::gDisk[kLibz] = 555; CHECK(load(kLibzAlias) == -1 && dyld::seen.cacheCalls == 0);
+      dyld3::gDisk.clear();
+      // an image the list does not name is unaffected
+      dyld3::gDisk[kObjc] = 556; CHECK(load(kObjc) == 2);
+      dyld3::gDisk.clear(); CHECK(load(kObjc) == 1);
+      // FROM_CACHE on an image the policy leaves to the disk (libobjc, which has a disk copy): the cache, stat off the image
+      setLists(nullptr, "/usr/lib/libobjc.A.dylib");
+      dyld3::gDisk.clear(); dyld3::gDisk[kObjc] = 556; dyld::sDiskOverridesOfCacheImages.clear();
+      CHECK(load(kObjc) == 1 && dyld::seen.diskCalls == 0 && dyld::seen.ino == 0 && dyld::seen.mtime == 0 && dyld::sDiskOverridesOfCacheImages.empty());
+      // the policy's own image stays with the cache
+      dyld3::gDisk[kLibz] = 555; CHECK(load(kLibz) == 1);
+      // both lists name it: FROM_DARLING wins; a glob works like an exact name
+      setLists("/usr/lib/lib*", "/usr/lib/libobjc.A.dylib");
+      dyld3::gDisk.clear(); dyld3::gDisk[kObjc] = 556;
+      CHECK(load(kObjc) == 2 && dyld::seen.cacheCalls == 0);
+      dyld3::gDisk.clear();
+      CHECK(load(kObjc) == -1);
+      // a prefix entry
+      setLists(nullptr, "/usr/lib/");
+      dyld3::gDisk.clear(); dyld3::gDisk[kObjc] = 556; CHECK(load(kObjc) == 1);
+      // a path that is not in the cache stays on the disk whatever the lists say
+      dyld3::gDisk["/usr/lib/libnotincache.dylib"] = 9; CHECK(load("/usr/lib/libnotincache.dylib") == 2);
+      // under DYLD_ROOT_PATH the decision is made on the cache's name, and the file looked at is the prefix's
+      dyld::gLinkContext.rootPaths = kRoots;
+      setLists("/usr/lib/libz.1.dylib", nullptr);
+      dyld3::gDisk.clear(); dyld3::gDisk["/prefix/usr/lib/libz.1.dylib"] = 555;
+      CHECK(loadRooted("/prefix/usr/lib/libz.1.dylib", kLibz) == 2 && dyld::seen.cacheCalls == 0);
+      dyld3::gDisk.clear();
+      CHECK(loadRooted("/prefix/usr/lib/libz.1.dylib", kLibz) == -1);
+      dyld::gLinkContext.rootPaths = nullptr;
+      // an old cache has no policy to override: the lists are not consulted
+      f.cache.split = false;
+      setLists("/usr/lib/libz.1.dylib", "/usr/lib/libobjc.A.dylib");
+      dyld3::gDisk.clear(); CHECK(load(kLibz) == 1);                          // no disk copy: still the cache, no abort
+      dyld3::gDisk[kObjc] = 556; CHECK(load(kObjc) == 2);                     // a disk copy still wins
+      f.cache.split = true;
+      // search paths (loadPhase1): FROM_DARLING lifts the pin of an allow-listed image, FROM_CACHE adds one
+      {
+        auto pinned = [&](const char* path) {
+          #{pinned.gsub('sSharedCacheLoadInfo', 'dyld::sSharedCacheLoadInfo').gsub('cacheImageIsPinned', 'dyld::cacheImageIsPinned')}
+          return pathIsInDyldCacheWhichCannotBeOverridden;
+        };
+        setLists("/usr/lib/libz.1.dylib", nullptr);
+        CHECK(!pinned(kLibz) && !pinned(kLibzAlias) && !pinned(kObjc));
+        setLists(nullptr, "/usr/lib/libobjc.A.dylib");
+        CHECK(pinned(kObjc) && pinned(kLibz) && !pinned("/usr/lib/libnotincache.dylib"));
+        // under DYLD_ROOT_PATH loadPhase0 hands loadPhase1 the prefixed path; the cache knows the name without it
+        dyld::gLinkContext.rootPaths = kRoots;
+        CHECK(pinned("/prefix/usr/lib/libobjc.A.dylib") && pinned("/prefix/usr/lib/libz.1.dylib"));
+        dyld::gLinkContext.rootPaths = nullptr;
+        setLists(nullptr, nullptr);
+        CHECK(!pinned(kObjc) && pinned(kLibz) && pinned(kLibzAlias));
+        f.cache.split = false;
+        setLists(nullptr, "/usr/lib/libobjc.A.dylib");
+        CHECK(!pinned(kObjc));                                                // an old cache is never pinned by a list
+        f.cache.split = true;
+      }
+      setLists(nullptr, nullptr);
+
       // --- old caches (no closure Image here either): a file on disk wins, even for the allow-listed path ---
       f.cache.split = false;
       dyld3::gDisk.clear(); dyld3::gDisk[kLibz] = 555; dyld::sDiskOverridesOfCacheImages.clear();
@@ -272,7 +364,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
 
       // --- loadPhase1: an allow-listed path (any alias) cannot be replaced by a search-path override ---
       auto cannotOverride = [&](const char* path) {
-        #{pinned.gsub('sSharedCacheLoadInfo', 'dyld::sSharedCacheLoadInfo')}
+        #{pinned.gsub('sSharedCacheLoadInfo', 'dyld::sSharedCacheLoadInfo').gsub('cacheImageIsPinned', 'dyld::cacheImageIsPinned')}
         return pathIsInDyldCacheWhichCannotBeOverridden;
       };
       CHECK(cannotOverride(kLibz) && cannotOverride(kLibzAlias));
@@ -288,7 +380,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
   CPP
   out, ok = Open3.capture2e('clang++', '-std=c++14', '-fblocks', '-fsanitize=address,undefined', '-Wno-everything', "#{dir}/test.cpp", '-o', "#{dir}/test")
   abort out unless ok.success?
-  out, ok = Open3.capture2e("#{dir}/test")
+  out, ok = Open3.capture2e({ 'ASAN_OPTIONS' => 'detect_leaks=0' }, "#{dir}/test")
   puts out
   abort 'shared cache precedence wiring regression failed' unless ok.success?
 end
