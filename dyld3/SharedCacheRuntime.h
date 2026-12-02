@@ -90,6 +90,11 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
 // certainly missing counts as none: any other failure to reach it is left to mapSplitCachePrivate to report.
 const char* splitCacheMainFile(const char* dir, uint32_t cputype, uint32_t cpusubtype, char* path, size_t pathSize,
                                dyld_select_file_result* result);
+
+// Replaces the built-in allow-list with the policy file at path (DYLD_SHARED_CACHE_SPLIT_POLICY): the header line
+// "darling-dyld-cache-policy 1", then one absolute install name per line. nullptr on success; otherwise why not,
+// the allow-list is unchanged and *errorLine is the line at fault (0 when it is not about one line).
+const char* loadSplitCachePolicy(const char* path, size_t* errorLine);
 #endif
 
 
