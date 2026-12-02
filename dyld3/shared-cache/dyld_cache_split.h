@@ -55,8 +55,15 @@ static inline const char* dyld_split_mapping_error(const dyld_cache_mapping_and_
 struct dyld_split_rebase_stats {
     uint64_t    pagesWithChains;
     uint64_t    plainRebased;
+    uint64_t    authSigned;         // authenticated entries, signed by the caller's signer
     uint64_t    authLeftAlone;      // authenticated entries, still in their on-disk form
 };
+
+// Signs the pointer `target` for the slot at `location`: key IA (dataKey false) or DA, the 16-bit diversity blended
+// with the slot address when addressDiversity is set. Stores the result in *signedValue and returns null, or returns
+// why it cannot sign. Supplied by the caller, because only it may execute the PAC instructions.
+typedef const char* (*dyld_split_sign_fn)(uint64_t target, void* location, bool addressDiversity, uint16_t diversity, bool dataKey,
+                                          uint64_t* signedValue);
 
 // The pointer a plain entry becomes. It must lie in the region; the address one past the region's last byte counts
 // (an end-of-array pointer), anything beyond does not.
@@ -75,11 +82,12 @@ static inline bool dyld_split_slide_target(const dyld_cache_slide_info5& header,
     return true;
 }
 
-// Rebases plain v5 entries of one mapping in place at preferred address (slide 0); authenticated entries are
-// left alone and counted. Any structural error aborts before writing outside the page a chain started in.
+// Rebases the entries of one mapping in place at preferred address (slide 0). Plain entries become pointers.
+// Authenticated entries are signed by `sign` (their target is checked like a plain one's first), or, when `sign` is
+// null, left alone and counted. Any structural error aborts before writing outside the page a chain started in.
 static inline const char* dyld_split_rebase_v5(uint8_t* mappingContent, uint64_t mappingSize, uint64_t regionStart,
                                                uint64_t regionSize, const uint8_t* slideInfo, uint64_t slideInfoSize,
-                                               dyld_split_rebase_stats* stats)
+                                               dyld_split_rebase_stats* stats, dyld_split_sign_fn sign = nullptr)
 {
     if ( slideInfoSize < sizeof(dyld_cache_slide_info5) )
         return "split cache slide info is truncated";
@@ -111,8 +119,20 @@ static inline const char* dyld_split_rebase_v5(uint8_t* mappingContent, uint64_t
             memcpy(&raw, pageContent + offset, sizeof(raw));
             dyld_cache_slide_pointer5 pointer;
             pointer.raw = raw;
-            if ( pointer.auth.auth ) {
+            if ( pointer.auth.auth && sign == nullptr ) {
                 ++stats->authLeftAlone;
+            }
+            else if ( pointer.auth.auth ) {
+                uint64_t target;
+                const char* error = nullptr;
+                if ( !dyld_split_slide_target(header, pointer.auth.runtimeOffset, regionStart, regionSize, &target, &error) )
+                    return error;
+                // keyIsData: 0 = IA, 1 = DA
+                if ( (error = sign(target, pageContent + offset, pointer.auth.addrDiv != 0, (uint16_t)pointer.auth.diversity,
+                                   pointer.auth.keyIsData != 0, &raw)) != nullptr )
+                    return error;
+                memcpy(pageContent + offset, &raw, sizeof(raw));
+                ++stats->authSigned;
             }
             else {
                 uint64_t target;

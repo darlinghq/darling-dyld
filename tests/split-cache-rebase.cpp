@@ -30,6 +30,24 @@ static dyld_cache_mapping_and_slide_info mapping(uint64_t address, uint64_t size
 
 static uint64_t plain(uint64_t runtimeOffset, uint64_t high8, uint64_t next) { return runtimeOffset | (high8 << 34) | (next << 52); }
 static uint64_t auth(uint64_t runtimeOffset, uint64_t diversity, uint64_t next) { return runtimeOffset | (diversity << 34) | (1ULL << 50) | (next << 52) | (1ULL << 63); }
+static uint64_t authKey(uint64_t runtimeOffset, uint64_t diversity, uint64_t addrDiv, uint64_t keyIsData, uint64_t next)
+{
+    return runtimeOffset | (diversity << 34) | (addrDiv << 50) | (keyIsData << 51) | (next << 52) | (1ULL << 63);
+}
+
+// A signer that records its arguments and writes them into the result, so that a test can tell which ones it got.
+struct SignCall { uint64_t target; void* location; bool addressDiversity; uint16_t diversity; bool dataKey; };
+static SignCall gCalls[8];
+static unsigned gCallCount;
+static const char* recordingSigner(uint64_t target, void* location, bool addressDiversity, uint16_t diversity, bool dataKey, uint64_t* signedValue)
+{
+    if ( gCallCount < 8 )
+        gCalls[gCallCount] = { target, location, addressDiversity, diversity, dataKey };
+    ++gCallCount;
+    *signedValue = 0x7000000000000000ULL | target;
+    return nullptr;
+}
+static const char* refusingSigner(uint64_t, void*, bool, uint16_t, bool, uint64_t*) { ++gCallCount; return "signer refused"; }
 
 // slide info for `starts.size()` pages
 static std::vector<uint8_t> slideInfo(const std::vector<uint16_t>& starts, uint64_t valueAdd, uint32_t version = 5, uint32_t pageSize = kPage)
@@ -197,6 +215,44 @@ int main()
         put(content, 0, auth(0x3FFFFFFFFULL, 0, 0));
         const uint64_t before = at(content, 0);
         CHECK(rebase(content, slideInfo({ 0 }, valueAdd), &stats) == nullptr && at(content, 0) == before && stats.authLeftAlone == 1);
+    }
+
+    // with a signer, authenticated entries are signed in place: the target is checked like a plain entry's, the key,
+    // address diversity bit and diversity reach the signer as the entry has them, and the slot's address is the one
+    // the signature is for. Plain entries and the chain walk are unchanged.
+    {
+        std::vector<uint8_t> content(kPage, 0);
+        put(content, 0x10, authKey(0x6000, 0xBEEF, 1, 0, 1));        // IA, address diversity
+        put(content, 0x18, authKey(0x6040, 0xFFFF, 0, 1, 1));        // DA, no address diversity
+        put(content, 0x20, plain(0x7000, 0, 1));
+        put(content, 0x28, authKey(0x6080, 0, 0, 0, 0));
+        gCallCount = 0;
+        memset(&stats, 0, sizeof stats);
+        CHECK(dyld_split_rebase_v5(content.data(), content.size(), kRegion, kRegionSize, slideInfo({ 0x10 }, valueAdd).data(),
+                                   slideInfo({ 0x10 }, valueAdd).size(), &stats, recordingSigner) == nullptr);
+        CHECK(stats.authSigned == 3 && stats.plainRebased == 1 && stats.authLeftAlone == 0 && gCallCount == 3);
+        CHECK(gCalls[0].target == valueAdd + 0x6000 && gCalls[0].location == content.data() + 0x10 && gCalls[0].addressDiversity
+              && gCalls[0].diversity == 0xBEEF && !gCalls[0].dataKey);
+        CHECK(gCalls[1].target == valueAdd + 0x6040 && gCalls[1].location == content.data() + 0x18 && !gCalls[1].addressDiversity
+              && gCalls[1].diversity == 0xFFFF && gCalls[1].dataKey);
+        CHECK(gCalls[2].target == valueAdd + 0x6080 && !gCalls[2].addressDiversity && gCalls[2].diversity == 0 && !gCalls[2].dataKey);
+        CHECK(at(content, 0x10) == (0x7000000000000000ULL | (valueAdd + 0x6000)) && at(content, 0x18) == (0x7000000000000000ULL | (valueAdd + 0x6040)));
+        CHECK(at(content, 0x20) == valueAdd + 0x7000);               // the plain entry is not passed to the signer
+        // the target of an authenticated entry is range-checked before the signer sees it, and nothing is written for it
+        std::vector<uint8_t> outside(kPage, 0);
+        put(outside, 0, authKey(kRegionSize + 1, 0, 0, 0, 0));
+        gCallCount = 0;
+        CHECK_ERROR(dyld_split_rebase_v5(outside.data(), outside.size(), kRegion, kRegionSize, slideInfo({ 0 }, kRegion).data(),
+                                         slideInfo({ 0 }, kRegion).size(), &stats, recordingSigner), "split cache slide info target lies outside the cache region");
+        CHECK(gCallCount == 0 && at(outside, 0) == authKey(kRegionSize + 1, 0, 0, 0, 0));
+        // a signer that cannot sign stops the walk with its message and nothing is written for that entry
+        std::vector<uint8_t> refused(kPage, 0);
+        put(refused, 0, authKey(0x6000, 0, 0, 0, 1));
+        put(refused, 8, plain(0x7000, 0, 0));
+        gCallCount = 0;
+        CHECK_ERROR(dyld_split_rebase_v5(refused.data(), refused.size(), kRegion, kRegionSize, slideInfo({ 0 }, valueAdd).data(),
+                                         slideInfo({ 0 }, valueAdd).size(), &stats, refusingSigner), "signer refused");
+        CHECK(gCallCount == 1 && at(refused, 0) == authKey(0x6000, 0, 0, 0, 1) && at(refused, 8) == plain(0x7000, 0, 0));
     }
 
     if ( failures == 0 )
