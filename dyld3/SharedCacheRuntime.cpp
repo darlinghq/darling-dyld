@@ -1176,8 +1176,8 @@ static bool mapCachePrivate(const SharedCacheOptions& options, SharedCacheLoadIn
 
 
 #if defined(DARLING)
-// Maps a split cache (main file + sub-caches) privately at its preferred address and rebases plain v5 entries.
-// Authenticated entries are left in on-disk form and counted in stats until signed by the caller.
+// Maps a split cache (main file + sub-caches) privately at its preferred address and rebases its v5 entries: plain
+// ones become pointers, authenticated ones are signed with this process's own keys (or left in on-disk form).
 static const uint32_t kDyldSplitMaxFileMappings = 16;
 static const uint32_t kDyldSplitMaxMappings     = 64;
 static const uint32_t kDyldSplitMaxSubCaches    = 32;
@@ -1203,6 +1203,41 @@ static bool splitPreadAll(int fd, uint64_t offset, void* buffer, size_t length)
         length -= (size_t)n;
     }
     return true;
+}
+
+// Signs authenticated entries by executing the PAC instructions with the keys this process already has. dyld is a
+// Darwin binary and has no getauxval(), so before the first signature the host kernel's auxiliary vector is asked
+// whether the CPU has pointer authentication at all.
+struct SplitPointerSigner {
+    bool    verified = false;
+};
+
+static const char* splitSignPointer(void* context, uint64_t target, void* location, bool addrDiv, uint16_t diversity,
+                                    uint8_t key, uint64_t* result)
+{
+    SplitPointerSigner* signer = (SplitPointerSigner*)context;
+    // HWCAP_PACA only says the CPU can execute the PAC instructions, to avoid SIGILL. A process whose keys are disabled
+    // gets the plain target back from them, which is what such a process needs, so that is not an error.
+    if ( !signer->verified ) {
+#if defined(__aarch64__) || defined(__arm64__)
+        uint64_t auxv[256];
+        const int fd = dyld3::open("/proc/self/auxv", O_RDONLY, 0);
+        if ( fd == -1 )
+            return "split cache has authenticated pointers but the host auxiliary vector cannot be opened to check pointer authentication";
+        size_t length = 0;
+        ssize_t n;
+        while ( (length < sizeof(auxv)) && ((n = ::pread(fd, (uint8_t*)auxv + length, sizeof(auxv) - length, (off_t)length)) > 0) )
+            length += (size_t)n;
+        ::close(fd);
+        if ( const char* error = dyld_split_auxv_pointer_auth_error(auxv, length / (2 * sizeof(uint64_t))) )
+            return error;
+        signer->verified = true;
+#else
+        return "split cache has authenticated pointers but pointer authentication needs an arm64 host";
+#endif
+    }
+    *result = MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, location, addrDiv, diversity, key);
+    return nullptr;
 }
 
 // Opens one file of the cache and reads its header; a sub-cache must match the main file's architecture and platform.
@@ -1259,13 +1294,17 @@ static int splitMmapProtection(uint32_t vmProt)
     return ((vmProt & VM_PROT_READ) ? PROT_READ : 0) | ((vmProt & VM_PROT_WRITE) ? PROT_WRITE : 0) | ((vmProt & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
 }
 
-bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats)
+bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
+                          SplitCacheAuthMode authMode)
 {
     memset(stats, 0, sizeof(*stats));
     results->loadAddress = nullptr;
     results->slide = 0;
     results->errorMessage = nullptr;
 
+    SplitPointerSigner pointerSigner;
+    const dyld_split_signer signer = { splitSignPointer, &pointerSigner };
+    const dyld_split_signer* const authSigner = (authMode == kSplitCacheAuthSign) ? &signer : nullptr;
     SplitCacheFiles files;
     dyld_split_mapping mappings[kDyldSplitMaxMappings];
     uint32_t mappingCount = 0;
@@ -1386,7 +1425,7 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         if ( ::mprotect(content, (size_t)info.size, PROT_READ | PROT_WRITE) != 0 )
             error = "could not make split cache data writable for rebasing";
         else
-            error = dyld_split_rebase_v5((uint8_t*)content, info.size, regionStart, regionSize, slideInfo, info.slideInfoFileSize, &stats->rebase);
+            error = dyld_split_rebase_v5((uint8_t*)content, info.size, regionStart, regionSize, slideInfo, info.slideInfoFileSize, authSigner, &stats->rebase);
         ::free(slideInfo);
         if ( error != nullptr ) {
             results->errorMessage = error;
@@ -1409,9 +1448,9 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     if ( verbose ) {
         // The path names the host's store; the log carries the file name only.
         const char* fileName = strrchr(results->path, '/');
-        dyld::log("mapped split dyld cache private to process (%s): %u mappings in %u files, %llu plain pointers rebased, %llu authenticated pointers left in on-disk form\n",
+        dyld::log("mapped split dyld cache private to process (%s): %u mappings in %u files, %llu plain pointers rebased, %llu authenticated pointers signed, %llu authenticated pointers left in on-disk form\n",
                   (fileName != nullptr) ? fileName + 1 : results->path, mappingCount, files.count, (unsigned long long)stats->rebase.plainRebased,
-                  (unsigned long long)stats->rebase.authLeftAlone);
+                  (unsigned long long)stats->rebase.authSigned, (unsigned long long)stats->rebase.authLeftAlone);
     }
     reservation.keep();
     return true;

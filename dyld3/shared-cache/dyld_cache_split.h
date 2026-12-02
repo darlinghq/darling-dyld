@@ -55,8 +55,39 @@ static inline const char* dyld_split_mapping_error(const dyld_cache_mapping_and_
 struct dyld_split_rebase_stats {
     uint64_t    pagesWithChains;
     uint64_t    plainRebased;
+    uint64_t    authSigned;         // authenticated entries, turned into signed pointers
     uint64_t    authLeftAlone;      // authenticated entries, still in their on-disk form
 };
+
+// Signs one authenticated entry: target is the pointer to sign, location the real address of the slot it goes in
+// (the address a signature with address diversity is bound to), key is 0 for IA and 2 for DA (the numbering of
+// Arm64e::signPointer; the v5 key field is one bit, so IB and DB never occur). Returns null and sets *result, or says why it cannot. It must only execute the signing
+// instruction: no key may be set, reset or disabled.
+typedef const char* (*dyld_split_sign_fn)(void* context, uint64_t target, void* location, bool addrDiv,
+                                          uint16_t diversity, uint8_t key, uint64_t* result);
+
+struct dyld_split_signer {
+    dyld_split_sign_fn  sign;
+    void*               context;
+};
+
+// Why the AT_HWCAP of an auxiliary vector (entryCount {type, value} pairs of uint64_t) shows no pointer authentication
+// on an arm64 host (HWCAP_PACA), or null when it does. The PAC instructions are undefined on a CPU without it and
+// would raise SIGILL in the middle of the walk.
+static inline const char* dyld_split_auxv_pointer_auth_error(const uint64_t* entries, uint64_t entryCount)
+{
+    static const uint64_t kAtNull = 0;
+    static const uint64_t kAtHwcap = 16;
+    static const uint64_t kHwcapPaca = 1ULL << 30;
+    for (uint64_t i = 0; i != entryCount; ++i) {
+        if ( entries[2 * i] == kAtNull )
+            break;
+        if ( entries[2 * i] == kAtHwcap )
+            return ((entries[2 * i + 1] & kHwcapPaca) != 0) ? nullptr
+                 : "split cache has authenticated pointers but the host has no pointer authentication (HWCAP_PACA is not set)";
+    }
+    return "split cache has authenticated pointers but the host auxiliary vector has no AT_HWCAP";
+}
 
 // The pointer a plain entry becomes. It must lie in the region; the address one past the region's last byte counts
 // (an end-of-array pointer), anything beyond does not.
@@ -75,11 +106,15 @@ static inline bool dyld_split_slide_target(const dyld_cache_slide_info5& header,
     return true;
 }
 
-// Rebases plain v5 entries of one mapping in place at preferred address (slide 0); authenticated entries are
-// left alone and counted. Any structural error aborts before writing outside the page a chain started in.
+// Rebases the v5 entries of one mapping in place at its preferred address (slide 0), which is also the address of
+// every slot; the caller guarantees mappingContent is that address when signer is used (mapSplitCachePrivate maps
+// MAP_FIXED at the preferred address and refuses any other). Plain entries become pointers.
+// Authenticated entries are signed by signer (target = value_add + runtimeOffset, key IA or DA by keyIsData,
+// modifier = diversity, with the slot address blended in when addrDiv is set); with a null signer they are left in
+// their on-disk form and counted. Any structural error aborts before writing outside the page a chain started in.
 static inline const char* dyld_split_rebase_v5(uint8_t* mappingContent, uint64_t mappingSize, uint64_t regionStart,
                                                uint64_t regionSize, const uint8_t* slideInfo, uint64_t slideInfoSize,
-                                               dyld_split_rebase_stats* stats)
+                                               const dyld_split_signer* signer, dyld_split_rebase_stats* stats)
 {
     if ( slideInfoSize < sizeof(dyld_cache_slide_info5) )
         return "split cache slide info is truncated";
@@ -111,8 +146,19 @@ static inline const char* dyld_split_rebase_v5(uint8_t* mappingContent, uint64_t
             memcpy(&raw, pageContent + offset, sizeof(raw));
             dyld_cache_slide_pointer5 pointer;
             pointer.raw = raw;
-            if ( pointer.auth.auth ) {
+            if ( pointer.auth.auth && signer == nullptr ) {
                 ++stats->authLeftAlone;
+            }
+            else if ( pointer.auth.auth ) {
+                uint64_t target;
+                const char* error = nullptr;
+                if ( !dyld_split_slide_target(header, pointer.auth.runtimeOffset, regionStart, regionSize, &target, &error) )
+                    return error;
+                if ( (error = signer->sign(signer->context, target, pageContent + offset, pointer.auth.addrDiv != 0,
+                                           (uint16_t)pointer.auth.diversity, pointer.auth.keyIsData ? 2 : 0, &raw)) != nullptr )
+                    return error;
+                memcpy(pageContent + offset, &raw, sizeof(raw));
+                ++stats->authSigned;
             }
             else {
                 uint64_t target;
