@@ -8,7 +8,11 @@ the counts, every slot value and the protections the generator's manifest lists,
 malformed one must be refused with the expected message; so must a region that is already occupied. The cache maps at its
 own address (0x180000000), which must be free in the test process, and the host page size must be at most 16 KiB.
 
-Authenticated entries are mapped with kSplitCacheAuthLeaveAlone here and must keep their on-disk word.
+Authenticated entries are tested in both modes. Left alone (kSplitCacheAuthLeaveAlone) they must keep their on-disk word. Signed
+(the default) every authenticated slot is checked by a forked child that authenticates it with the PAC instructions (autia/autda,
+with a modifier built here from the manifest, not by the code under test) and must get back exactly the target; wrong modifiers and
+wrong keys must be rejected. That part runs only on an arm64 host whose CPU has pointer authentication, and says SKIP otherwise.
+The host check of the auxiliary vector is run on fabricated vectors. No key is ever set or changed.
 
 Usage: python3 -I tests/split-cache-mapper.py [checkout]
 """
@@ -62,6 +66,9 @@ EXPECT = {
     "target_outside_region": "target lies outside the cache region",
     "bad_page_size": "invalid page size",
 }
+# Refused only when authenticated entries are signed: leaving them alone never computes their target.
+EXPECT_SIGNING = {"auth_target_outside_region": "target lies outside the cache region"}
+EXPECT["auth_target_outside_region"] = None
 if set(EXPECT) != set(re.findall(r'"([a-z_0-9]+)"', variants.group(1))):
     sys.exit("FAIL: EXPECT and the generator's VARIANTS differ")
 
@@ -336,6 +343,65 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     generate(fixture)
     out = run(tmp, fixture, "occupy")
     check(out.returncode == 1 and "could not reserve unoccupied private shared cache region" in out.stdout, f"an occupied region is refused ({out.stdout.strip()})")
+
+    # ---- signing the authenticated entries with this process's own keys
+    pac = "pac=1" in subprocess.run([f"{tmp}/harness", "-", "-", "probe"], capture_output=True, text=True).stdout
+    arm64 = os.uname().machine in ("aarch64", "arm64")
+    print(f"host: {os.uname().machine}, pointer authentication {'present' if pac else 'absent'}")
+
+    # a target outside the region is refused before anything is signed, on every host
+    for variant, message in EXPECT_SIGNING.items():
+        fixture = f"{tmp}/sign_{variant}"
+        generate(fixture, "--variant", variant)
+        out = run(tmp, fixture, mode="sign")
+        check(out.returncode == 1 and message in out.stdout and "region_free=1" in out.stdout, f"signing {variant}: refused with '{message}', region released ({out.stdout.strip()})")
+
+    # the host check, on fabricated auxiliary vectors (AT_HWCAP is 16, HWCAP_PACA bit 30); arm64 hosts only, as elsewhere signing is refused outright
+    def auxv(name, *words):
+        path = f"{tmp}/{name}.auxv"
+        open(path, "wb").write(struct.pack(f"<{len(words)}Q", *words))
+        return path
+    fixture = f"{tmp}/sign_valid"
+    generate(fixture)
+    if arm64:
+        no_pac = "host has no pointer authentication (HWCAP_PACA is not set)"
+        for name, env, message in (
+            ("auxv without PACA", {"SPLIT_TEST_AUXV": auxv("nopac", 33, 0x1000, 16, 0xFF | (1 << 29), 0, 0)}, no_pac),
+            ("auxv without AT_HWCAP", {"SPLIT_TEST_AUXV": auxv("nohwcap", 33, 0x1000, 0, 0)}, "host auxiliary vector has no AT_HWCAP"),
+            ("empty auxv", {"SPLIT_TEST_AUXV": auxv("empty")}, "host auxiliary vector has no AT_HWCAP"),
+            ("auxv cut inside an entry", {"SPLIT_TEST_AUXV": auxv("cut", 33, 0x1000, 16)}, "host auxiliary vector has no AT_HWCAP"),
+            ("missing auxv", {"SPLIT_TEST_AUXV": f"{tmp}/nonexistent.auxv"}, "host auxiliary vector cannot be opened"),
+        ):
+            out = run(tmp, fixture, mode="sign", env=env)
+            check(out.returncode == 1 and f"error=split cache has authenticated pointers but the {message}" in out.stdout and "region_free=1" in out.stdout,
+                  f"{name}: signing is refused and the region released ({out.stdout.strip()})")
+        # leaving them alone needs no pointer authentication, whatever the vector says
+        out = run(tmp, fixture, mode="leave", env={"SPLIT_TEST_AUXV": auxv("nopac2", 16, 0)})
+        check(out.returncode == 0 and "wrong=0" in out.stdout, "leaving authenticated entries alone ignores the host's pointer authentication")
+    else:
+        out = run(tmp, fixture, mode="sign")
+        check(out.returncode == 1 and "pointer authentication needs an arm64 host" in out.stdout and "region_free=1" in out.stdout, f"signing is refused on a host that is not arm64 ({out.stdout.strip()})")
+
+    if not pac:
+        print("SKIP signing tests that execute the PAC instructions: this host has no pointer authentication")
+        if arm64:
+            out = run(tmp, fixture, mode="sign")
+            check(out.returncode == 1 and "HWCAP_PACA is not set" in out.stdout, f"signing is refused on this arm64 host without pointer authentication ({out.stdout.strip()})")
+    for variant in ("valid", "data_second_mapping") if pac else ():
+        fixture = f"{tmp}/sign_{variant}"
+        generate(fixture, "--variant", variant)
+        manifest = open(f"{fixture}/manifest.txt").read()
+        expected_words = len(re.findall(r"^(?:expect|untouched|auth) ", manifest, re.M))
+        expected_auth = len(re.findall(r"^auth ", manifest, re.M))
+        out = run(tmp, fixture, mode="sign")
+        stats_ok = re.search(r"^stats (.*)$", manifest, re.M).group(1) + "\n" in out.stdout and f"auth signed={expected_auth} left=0\n" in out.stdout
+        check(out.returncode == 0 and stats_ok and f"words checked={expected_words} wrong=0\n" in out.stdout,
+              f"signing {variant}: maps, every plain word is as expected and all {expected_auth} authenticated slots authenticate to their target ({out.stdout.strip().splitlines()[-2:]})")
+        own = re.search(r"own accepted=(\d+)/(\d+) wrong rejected=(\d+)/(\d+)", out.stdout)
+        # a PAC is a truncated MAC, so a wrong modifier or key is accepted with a small probability (about 1 in 128 for a data key
+        # with top-byte tagging): the wrong trials are pooled and need a clear majority, the right ones must all pass
+        check(own is not None and own.group(1) == own.group(2) == str(expected_auth) and int(own.group(4)) == 4 * expected_auth and int(own.group(3)) >= 0.9 * int(own.group(4)),
+              f"signing {variant}: every authenticated slot accepts its own modifier and key, and wrong ones are rejected ({own.group(0) if own else out.stdout})")
 
 if failures:
     print(f"FAILED: {failures}")
