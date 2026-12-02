@@ -382,6 +382,7 @@ struct EnvironmentVariables {
 	bool						DYLD_DISABLE_DOFS;
 	bool						hasOverride;
                             //  DYLD_SHARED_CACHE_DIR           ==> sSharedCacheOverrideDir
+                            //  DYLD_SHARED_CACHE_SPLIT_DIR     ==> sSharedCacheSplitDir (Darling only)
 							//	DYLD_ROOT_PATH					==> gLinkContext.rootPaths
 							//	DYLD_IMAGE_SUFFIX				==> gLinkContext.imageSuffix
 							//	DYLD_PRINT_OPTS					==> gLinkContext.verboseOpts
@@ -449,6 +450,9 @@ static UndefinedHandler				sUndefinedHandler = NULL;
 static ImageLoader*					sBundleBeingLoaded = NULL;	// hack until OFI is reworked
 static dyld3::SharedCacheLoadInfo	sSharedCacheLoadInfo;
 static const char*					sSharedCacheOverrideDir;
+#ifdef DARLING
+static const char*					sSharedCacheSplitDir;	// DYLD_SHARED_CACHE_SPLIT_DIR, null when not set
+#endif
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
@@ -2392,6 +2396,12 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	else if ( (strcmp(key, "DYLD_SHARED_CACHE_DIR") == 0) && gLinkContext.allowEnvVarsSharedCache  ) {
 		sSharedCacheOverrideDir = value;
 	}
+#ifdef DARLING
+	// A restricted process must not choose which cache it maps, so this needs the path permission as well.
+	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_DIR") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath ) {
+		sSharedCacheSplitDir = value;
+	}
+#endif
 	else if ( strcmp(key, "DYLD_USE_CLOSURES") == 0 ) {
 		// Handled elsewhere
 	}
@@ -4413,6 +4423,29 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 
 
 
+// update global state
+static void installSharedCacheGlobalState(bool forcePrivate)
+{
+	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
+		gLinkContext.dyldCache 								= sSharedCacheLoadInfo.loadAddress;
+		dyld::gProcessInfo->processDetachedFromSharedRegion = forcePrivate;
+		dyld::gProcessInfo->sharedCacheSlide                = sSharedCacheLoadInfo.slide;
+		dyld::gProcessInfo->sharedCacheBaseAddress          = (unsigned long)sSharedCacheLoadInfo.loadAddress;
+		sSharedCacheLoadInfo.loadAddress->getUUID(dyld::gProcessInfo->sharedCacheUUID);
+		dyld3::kdebug_trace_dyld_image(DBG_DYLD_UUID_SHARED_CACHE_A, sSharedCacheLoadInfo.path, (const uuid_t *)&dyld::gProcessInfo->sharedCacheUUID[0], {0,0}, {{ 0, 0 }}, (const mach_header *)sSharedCacheLoadInfo.loadAddress);
+	}
+}
+
+// If this process wants a different __DATA_CONST state from the shared region, then override that now
+static void matchSharedCacheDataConstState(bool sharedCacheDataConstIsEnabled)
+{
+	if ( (sSharedCacheLoadInfo.loadAddress != nullptr) && (gEnableSharedCacheDataConst != sharedCacheDataConstIsEnabled) ) {
+		uint32_t permissions = gEnableSharedCacheDataConst ? VM_PROT_READ : (VM_PROT_READ | VM_PROT_WRITE);
+		sSharedCacheLoadInfo.loadAddress->changeDataConstPermissions(mach_task_self(), permissions,
+																	 (gLinkContext.verboseMapping ? &dyld::log : nullptr));
+	}
+}
+
 static void mapSharedCache(uintptr_t mainExecutableSlide)
 {
 	dyld3::SharedCacheOptions opts;
@@ -4428,16 +4461,7 @@ static void mapSharedCache(uintptr_t mainExecutableSlide)
     // <rdar://problem/56299169> kern.bootargs is now blocked
 	opts.disableASLR		= (mainExecutableSlide == 0) && dyld3::internalInstall(); // infer ASLR is off if main executable is not slid
 	loadDyldCache(opts, &sSharedCacheLoadInfo);
-
-	// update global state
-	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
-		gLinkContext.dyldCache 								= sSharedCacheLoadInfo.loadAddress;
-		dyld::gProcessInfo->processDetachedFromSharedRegion = opts.forcePrivate;
-		dyld::gProcessInfo->sharedCacheSlide                = sSharedCacheLoadInfo.slide;
-		dyld::gProcessInfo->sharedCacheBaseAddress          = (unsigned long)sSharedCacheLoadInfo.loadAddress;
-		sSharedCacheLoadInfo.loadAddress->getUUID(dyld::gProcessInfo->sharedCacheUUID);
-		dyld3::kdebug_trace_dyld_image(DBG_DYLD_UUID_SHARED_CACHE_A, sSharedCacheLoadInfo.path, (const uuid_t *)&dyld::gProcessInfo->sharedCacheUUID[0], {0,0}, {{ 0, 0 }}, (const mach_header *)sSharedCacheLoadInfo.loadAddress);
-	}
+	installSharedCacheGlobalState(opts.forcePrivate);
 
 //#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
 // RAM disk booting does not have shared cache yet
@@ -4450,6 +4474,20 @@ static void mapSharedCache(uintptr_t mainExecutableSlide)
 //	}
 //#endif
 }
+
+#ifdef DARLING
+// The user asked for this cache with DYLD_SHARED_CACHE_SPLIT_DIR, so a failure to map it must not leave the process running without it.
+static void mapSplitSharedCache(const macho_header* mainExecutableMH)
+{
+	char path[sizeof(sSharedCacheLoadInfo.path)];
+	if ( const char* error = dyld3::splitCacheMainFilePath(sSharedCacheSplitDir, mainExecutableMH->cputype, mainExecutableMH->cpusubtype, path, sizeof(path)) )
+		halt(mkstringf("DYLD_SHARED_CACHE_SPLIT_DIR='%s': %s\n", sSharedCacheSplitDir, error));
+	dyld3::SplitCacheMapStats stats;
+	if ( !dyld3::mapSplitCachePrivate(path, gLinkContext.verboseMapping, &sSharedCacheLoadInfo, &stats) )
+		halt(mkstringf("could not map the split dyld cache '%s': %s\n", path, sSharedCacheLoadInfo.errorMessage ? sSharedCacheLoadInfo.errorMessage : "no reason given"));
+	installSharedCacheGlobalState(true);
+}
+#endif
 
 
 
@@ -7028,13 +7066,17 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 #else
 		mapSharedCache(mainExecutableSlide);
 #endif
-
-		// If this process wants a different __DATA_CONST state from the shared region, then override that now
-		if ( (sSharedCacheLoadInfo.loadAddress != nullptr) && (gEnableSharedCacheDataConst != sharedCacheDataConstIsEnabled) ) {
-			uint32_t permissions = gEnableSharedCacheDataConst ? VM_PROT_READ : (VM_PROT_READ | VM_PROT_WRITE);
-			sSharedCacheLoadInfo.loadAddress->changeDataConstPermissions(mach_task_self(), permissions,
-																		 (gLinkContext.verboseMapping ? &dyld::log : nullptr));
-		}
+		matchSharedCacheDataConstState(sharedCacheDataConstIsEnabled);
+	}
+#else
+	// Off unless DYLD_SHARED_CACHE_SPLIT_DIR names a split macOS cache. Prebuilt closures do not exist for a split cache.
+	if ( sSharedCacheSplitDir != nullptr ) {
+		// the cache is private to this process, and addImage only records its dylibs' UUIDs in that mode
+		gLinkContext.sharedRegionMode = ImageLoader::kUsePrivateSharedRegion;
+		mapSplitSharedCache(mainExecutableMH);
+		sClosureMode = ClosureMode::Off;
+		// mapSplitCachePrivate maps __DATA_CONST read-only whatever this process wants, so that is the state to match
+		matchSharedCacheDataConstState(true);
 	}
 #endif // !DARLING
 

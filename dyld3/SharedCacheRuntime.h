@@ -31,6 +31,9 @@
 
 #include "DyldSharedCache.h"
 #include "PointerAuth.h"
+#if defined(DARLING)
+#include "dyld_cache_split.h"
+#endif
 
 namespace dyld3 {
 
@@ -57,6 +60,40 @@ bool loadDyldCache(const SharedCacheOptions& options, SharedCacheLoadInfo* resul
 // the native rseq area keeps the CPU number, relative to the thread pointer.
 // Set by dyld's _main before the cache is loaded.
 extern const char* gDarlingRseqCpuOffset;
+#endif
+
+#if defined(DARLING)
+// What mapSplitCachePrivate() does with authenticated slide-info entries. Signing is the production behaviour and the
+// default; kSplitCacheAuthLeaveAlone exists for the host tests on machines without pointer authentication.
+enum SplitCacheAuthMode {
+    kSplitCacheAuthSign,        // sign them with this process's own keys; fails when the host has no pointer authentication
+    kSplitCacheAuthLeaveAlone,  // keep them in their on-disk chain form
+};
+
+// What mapSplitCachePrivate() did.
+struct SplitCacheMapStats {
+    uint32_t                    files;
+    uint32_t                    mappings;
+    dyld_split_rebase_stats     rebase;
+};
+
+// Maps a split cache (main file + sub-caches) privately at its preferred address. Authenticated pointers are signed
+// with this process's keys (rebase.authSigned), or left unsigned in the leave-alone mode (rebase.authLeftAlone), in
+// which case code must not run from a cache that has any. dyld calls it only when DYLD_SHARED_CACHE_SPLIT_DIR is set.
+bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
+                          SplitCacheAuthMode authMode = kSplitCacheAuthSign);
+
+// The architecture part of the split cache's main file name for a main executable (dyld_shared_cache_<name>), or
+// nullptr when no cache exists for it. Subtype flag bits are ignored. x86_64 has a name but no split mapper.
+const char* splitCacheArchName(uint32_t cputype, uint32_t cpusubtype);
+
+// nullptr when dir is usable as a cache directory (absolute, no control characters, short enough), else why not.
+const char* splitCacheDirError(const char* dir);
+
+// Writes the main cache file's path (dir, a separator unless dir ends in one, the cache name) into path.
+// nullptr on success, else why it cannot be built: a bad dir, an architecture without a cache or
+// without split mapper support, or a path longer than pathSize.
+const char* splitCacheMainFilePath(const char* dir, uint32_t cputype, uint32_t cpusubtype, char* path, size_t pathSize);
 #endif
 
 

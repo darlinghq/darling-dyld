@@ -37,6 +37,7 @@
 #include <sys/mman.h>
 #include <mach/mach.h>
 #include <mach-o/fat.h>
+#include <stdlib.h>
 #include <mach-o/loader.h>
 #include <mach-o/ldsyms.h>
 #include <mach/shared_region.h>
@@ -46,6 +47,7 @@
 
 #include "dyld_cache_format.h"
 #include "dyld_cache_ranges.h"
+#include "dyld_cache_split.h"
 #include "SharedCacheRuntime.h"
 #include "Loading.h"
 #include "BootArgs.h"
@@ -1173,6 +1175,358 @@ static bool mapCachePrivate(const SharedCacheOptions& options, SharedCacheLoadIn
 }
 
 
+#if defined(DARLING)
+// Maps a split cache (main file + sub-caches) privately at its preferred address and rebases plain v5 entries.
+// Authenticated entries are signed with the process's own keys, or left in on-disk form and counted in stats on request.
+static const uint32_t kDyldSplitMaxFileMappings = 16;
+static const uint32_t kDyldSplitMaxMappings     = 64;
+static const uint32_t kDyldSplitMaxSubCaches    = 32;
+
+struct SplitCacheFiles {
+    int         fds[kDyldSplitMaxSubCaches + 1];
+    uint32_t    count = 0;
+    ~SplitCacheFiles() {
+        for (uint32_t i = 0; i != count; ++i)
+            ::close(fds[i]);
+    }
+};
+
+static bool splitPreadAll(int fd, uint64_t offset, void* buffer, size_t length)
+{
+    uint8_t* out = (uint8_t*)buffer;
+    while ( length != 0 ) {
+        ssize_t n = ::pread(fd, out, length, (off_t)offset);
+        if ( n <= 0 )
+            return false;
+        out += n;
+        offset += (uint64_t)n;
+        length -= (size_t)n;
+    }
+    return true;
+}
+
+// Opens one file of the cache and reads its header; a sub-cache must match the main file's architecture and platform.
+static const char* splitOpenFile(const char* path, SplitCacheFiles& files, int* fd, uint64_t* length,
+                                 dyld_cache_header* header, const dyld_cache_header* mainHeader)
+{
+    if ( files.count > kDyldSplitMaxSubCaches )
+        return "split cache has too many files";
+    *fd = dyld3::open(path, O_RDONLY, 0);
+    if ( *fd == -1 )
+        return "split cache file open() failed";
+    files.fds[files.count++] = *fd;
+    struct stat statBuf;
+    if ( ::fstat(*fd, &statBuf) != 0 )
+        return "split cache file fstat() failed";
+    *length = (uint64_t)statBuf.st_size;
+    if ( (*length < sizeof(*header)) || !splitPreadAll(*fd, 0, header, sizeof(*header)) )
+        return "split cache file header unreadable";
+    if ( strncmp(header->magic, "dyld_v1", 7) != 0 )
+        return "split cache file has wrong magic";
+    if ( (mainHeader != nullptr)
+      && ((memcmp(header->magic, mainHeader->magic, sizeof(header->magic)) != 0) || (header->platform != mainHeader->platform)) )
+        return "split cache sub-cache does not match the main file";
+    return nullptr;
+}
+
+// Appends the mappings of one file to all[], each checked against the region, the file and the mappings before it.
+static const char* splitLoadFileMappings(int fd, uint64_t fileLength, const dyld_cache_header& header, uint32_t fileIndex,
+                                         uint64_t regionStart, uint64_t regionSize, dyld_split_mapping* all, uint32_t* total)
+{
+    const uint32_t count = header.mappingWithSlideCount;
+    if ( (count == 0) || (count > kDyldSplitMaxFileMappings) || (*total + count > kDyldSplitMaxMappings) )
+        return "split cache file has an invalid mapping count";
+    if ( (header.mappingWithSlideOffset % alignof(dyld_cache_mapping_and_slide_info) != 0)
+      || !cacheRangeContains(0, fileLength, header.mappingWithSlideOffset, uint64_t(count) * sizeof(dyld_cache_mapping_and_slide_info)) )
+        return "split cache mapping table lies outside its file";
+    for (uint32_t i = 0; i != count; ++i) {
+        dyld_split_mapping& m = all[*total];
+        if ( !splitPreadAll(fd, header.mappingWithSlideOffset + uint64_t(i) * sizeof(m.info), &m.info, sizeof(m.info)) )
+            return "split cache mapping table unreadable";
+        m.file = fileIndex;
+        // Each file's header is read through its first mapping, so that one has to start the file.
+        if ( (i == 0) && (m.info.fileOffset != 0) )
+            return "split cache file does not start with its header";
+        if ( const char* error = dyld_split_mapping_error(m.info, fileLength, regionStart, regionSize, (uint64_t)getpagesize(), all, *total) )
+            return error;
+        ++*total;
+    }
+    return nullptr;
+}
+
+// Why signing is impossible on this host, or nullptr when it is possible. dyld is a Darwin binary and has no
+// getauxval(), so AT_HWCAP is read from the auxiliary vector the host kernel exposes (arm64 HWCAP_PACA).
+static const char* splitPointerAuthError()
+{
+#if defined(__aarch64__) || defined(__arm64__)
+    static const uint64_t kAtNull = 0;
+    static const uint64_t kAtHwcap = 16;
+    static const uint64_t kHwcapPaca = 1ULL << 30;
+    const int fd = dyld3::open("/proc/self/auxv", O_RDONLY, 0);
+    if ( fd == -1 )
+        return "split cache has authenticated pointers but the host auxiliary vector cannot be opened to check pointer authentication";
+    const char* error = "split cache has authenticated pointers but the host auxiliary vector has no AT_HWCAP";
+    for (uint64_t i = 0; i != 128; ++i) {
+        uint64_t entry[2];
+        if ( !splitPreadAll(fd, i * sizeof(entry), entry, sizeof(entry)) ) {
+            error = "split cache has authenticated pointers but the host auxiliary vector is unreadable";
+            break;
+        }
+        if ( entry[0] == kAtNull )
+            break;
+        if ( entry[0] == kAtHwcap ) {
+            error = ((entry[1] & kHwcapPaca) != 0) ? nullptr
+                  : "split cache has authenticated pointers but the host has no pointer authentication (HWCAP_PACA is not set)";
+            break;
+        }
+    }
+    ::close(fd);
+    return error;
+#else
+    return "split cache has authenticated pointers but pointer authentication needs an arm64 host";
+#endif
+}
+
+// signPointer() numbers the keys IA, IB, DA, DB; the slide info has IA (0) and DA (1). Whether the host can sign is
+// checked when the first authenticated entry is met, so that a cache without any maps on a host without pointer
+// authentication.
+static const char* splitSignPointer(uint64_t target, void* location, bool addressDiversity, uint16_t diversity, bool dataKey,
+                                    uint64_t* signedValue)
+{
+    // A plain cache, not a function-local static: dyld has no other guarded static initializer.
+    static const char* hostError;
+    static bool hostChecked;
+    if ( !hostChecked ) {
+        hostError = splitPointerAuthError();
+        hostChecked = true;
+    }
+    if ( hostError != nullptr )
+        return hostError;
+    *signedValue = MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, location, addressDiversity, diversity, dataKey ? 2 : 0);
+    return nullptr;
+}
+
+static int splitMmapProtection(uint32_t vmProt)
+{
+    return ((vmProt & VM_PROT_READ) ? PROT_READ : 0) | ((vmProt & VM_PROT_WRITE) ? PROT_WRITE : 0) | ((vmProt & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
+}
+
+bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
+                          SplitCacheAuthMode authMode)
+{
+    memset(stats, 0, sizeof(*stats));
+    results->loadAddress = nullptr;
+    results->slide = 0;
+    results->errorMessage = nullptr;
+
+    SplitCacheFiles files;
+    dyld_split_mapping mappings[kDyldSplitMaxMappings];
+    uint32_t mappingCount = 0;
+    const char* error = nullptr;
+    int mainFd;
+    uint64_t mainLength;
+    dyld_cache_header mainHeader;
+    const size_t mainPathLength = strlen(mainCachePath);
+    if ( mainPathLength >= sizeof(results->path) ) {
+        results->errorMessage = "split cache path is too long";
+        return false;
+    }
+    if ( (error = splitOpenFile(mainCachePath, files, &mainFd, &mainLength, &mainHeader, nullptr)) != nullptr ) {
+        results->errorMessage = error;
+        return false;
+    }
+    const uint64_t regionStart = mainHeader.sharedRegionStart;
+    const uint64_t regionSize = mainHeader.sharedRegionSize;
+    const uint32_t subCacheCount = mainHeader.subCacheArrayCount;
+    const uint64_t pageSize = (uint64_t)getpagesize();
+    if ( !dyld_cache_header_is_split(mainHeader) || (regionStart == 0) || (regionSize == 0) || (regionStart % pageSize != 0)
+      || (regionSize % pageSize != 0) || (subCacheCount > kDyldSplitMaxSubCaches)
+      || !cacheRangeContains(0, mainLength, mainHeader.subCacheArrayOffset, uint64_t(subCacheCount) * sizeof(dyld_subcache_entry)) ) {
+        results->errorMessage = "split cache main file header is invalid";
+        return false;
+    }
+    if ( (error = splitLoadFileMappings(mainFd, mainLength, mainHeader, 0, regionStart, regionSize, mappings, &mappingCount)) != nullptr ) {
+        results->errorMessage = error;
+        return false;
+    }
+    // DyldSharedCache reads the header and its tables through the first mapping of the main file, so that mapping
+    // has to start the region and hold every table the header points to, and the legacy mapping array has to agree.
+    const dyld_cache_mapping_and_slide_info& first = mappings[0].info;
+    if ( (first.address != regionStart) || (mainHeader.mappingCount != mainHeader.mappingWithSlideCount)
+      || !cacheRangeContains(0, first.size, mainHeader.mappingOffset, uint64_t(mainHeader.mappingCount) * sizeof(dyld_cache_mapping_info))
+      || !cacheRangeContains(0, first.size, mainHeader.mappingWithSlideOffset, uint64_t(mainHeader.mappingWithSlideCount) * sizeof(dyld_cache_mapping_and_slide_info))
+      || !cacheRangeContains(0, first.size, mainHeader.imagesOffsetSplit, uint64_t(mainHeader.imagesCountSplit) * sizeof(dyld_cache_image_info)) ) {
+        results->errorMessage = "split cache main file does not map its header tables at the region start";
+        return false;
+    }
+    for (uint32_t i = 0; i != mainHeader.mappingCount; ++i) {
+        dyld_cache_mapping_info legacy;
+        if ( !splitPreadAll(mainFd, mainHeader.mappingOffset + uint64_t(i) * sizeof(legacy), &legacy, sizeof(legacy))
+          || (legacy.address != mappings[i].info.address) || (legacy.size != mappings[i].info.size)
+          || (legacy.fileOffset != mappings[i].info.fileOffset) ) {
+            results->errorMessage = "split cache main file mapping tables disagree";
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i != subCacheCount; ++i) {
+        dyld_subcache_entry entry;
+        if ( !splitPreadAll(mainFd, mainHeader.subCacheArrayOffset + uint64_t(i) * sizeof(entry), &entry, sizeof(entry)) ) {
+            results->errorMessage = "split cache sub-cache table unreadable";
+            return false;
+        }
+        const size_t suffixLength = strnlen(entry.fileSuffix, sizeof(entry.fileSuffix));
+        if ( (suffixLength == 0) || (suffixLength == sizeof(entry.fileSuffix)) || (memchr(entry.fileSuffix, '/', suffixLength) != nullptr)
+          || (mainPathLength + suffixLength >= sizeof(results->path)) ) {
+            results->errorMessage = "split cache sub-cache file suffix is invalid";
+            return false;
+        }
+        char path[sizeof(results->path)];
+        memcpy(path, mainCachePath, mainPathLength);
+        memcpy(path + mainPathLength, entry.fileSuffix, suffixLength);
+        path[mainPathLength + suffixLength] = '\0';
+
+        int fd;
+        uint64_t length;
+        dyld_cache_header header;
+        if ( (error = splitOpenFile(path, files, &fd, &length, &header, &mainHeader)) != nullptr ) {
+            results->errorMessage = error;
+            return false;
+        }
+        if ( memcmp(header.uuid, entry.uuid, sizeof(entry.uuid)) != 0 ) {
+            results->errorMessage = "split cache sub-cache does not match the main file";
+            return false;
+        }
+        const uint32_t firstMapping = mappingCount;
+        if ( (error = splitLoadFileMappings(fd, length, header, i + 1, regionStart, regionSize, mappings, &mappingCount)) != nullptr ) {
+            results->errorMessage = error;
+            return false;
+        }
+        // The main file's table places the sub-cache; its own header names its first mapping as the region start.
+        if ( mappings[firstMapping].info.address - regionStart != entry.cacheVMOffset ) {
+            results->errorMessage = "split cache sub-cache vm offset does not match its first mapping";
+            return false;
+        }
+    }
+
+    // Reserve the whole region first so that a collision fails before any live mapping is replaced.
+    DarlingCacheReservation reservation;
+    if ( !reservation.acquire(regionStart, regionSize) ) {
+        results->errorMessage = "could not reserve unoccupied private shared cache region";
+        return false;
+    }
+    for (uint32_t i = 0; i != mappingCount; ++i) {
+        void* address = (void*)(uintptr_t)mappings[i].info.address;
+        if ( ::mmap(address, (size_t)mappings[i].info.size, PROT_READ, MAP_FIXED | MAP_PRIVATE,
+                    files.fds[mappings[i].file], (off_t)mappings[i].info.fileOffset) != address ) {
+            results->errorMessage = "could not mmap() part of split dyld cache";
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i != mappingCount; ++i) {
+        const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
+        if ( info.slideInfoFileSize == 0 )
+            continue;
+        uint8_t* slideInfo = (uint8_t*)::malloc((size_t)info.slideInfoFileSize);
+        if ( (slideInfo == nullptr) || !splitPreadAll(files.fds[mappings[i].file], info.slideInfoFileOffset, slideInfo, (size_t)info.slideInfoFileSize) ) {
+            ::free(slideInfo);
+            results->errorMessage = "split cache slide info unreadable";
+            return false;
+        }
+        // The file mapping is private, so writing to it copies pages on demand and never touches the file.
+        void* content = (void*)(uintptr_t)info.address;
+        if ( ::mprotect(content, (size_t)info.size, PROT_READ | PROT_WRITE) != 0 )
+            error = "could not make split cache data writable for rebasing";
+        else
+            error = dyld_split_rebase_v5((uint8_t*)content, info.size, regionStart, regionSize, slideInfo, info.slideInfoFileSize, &stats->rebase,
+                                         (authMode == kSplitCacheAuthSign) ? splitSignPointer : nullptr);
+        ::free(slideInfo);
+        if ( error != nullptr ) {
+            results->errorMessage = error;
+            return false;
+        }
+    }
+
+    for (uint32_t i = 0; i != mappingCount; ++i) {
+        if ( ::mprotect((void*)(uintptr_t)mappings[i].info.address, (size_t)mappings[i].info.size,
+                        splitMmapProtection(mappings[i].info.initProt)) != 0 ) {
+            results->errorMessage = "could not apply split cache mapping protections";
+            return false;
+        }
+    }
+
+    stats->files = files.count;
+    stats->mappings = mappingCount;
+    results->loadAddress = (const DyldSharedCache*)(uintptr_t)regionStart;
+    strlcpy(results->path, mainCachePath, sizeof(results->path));
+    if ( verbose ) {
+        // The path names the host's store; the log carries the file name only.
+        const char* fileName = strrchr(results->path, '/');
+        dyld::log("mapped split dyld cache private to process (%s): %u mappings in %u files, %llu plain pointers rebased, %llu authenticated pointers signed, %llu authenticated pointers left in on-disk form\n",
+                  (fileName != nullptr) ? fileName + 1 : results->path, mappingCount, files.count, (unsigned long long)stats->rebase.plainRebased,
+                  (unsigned long long)stats->rebase.authSigned, (unsigned long long)stats->rebase.authLeftAlone);
+    }
+    reservation.keep();
+    return true;
+}
+#endif // DARLING
+
+#if defined(DARLING)
+// The longest directory accepted: the main file name and a sub-cache suffix must still fit in SharedCacheLoadInfo::path.
+static const size_t kSplitCacheDirMaxLength = 200;
+
+const char* splitCacheArchName(uint32_t cputype, uint32_t cpusubtype)
+{
+    const uint32_t subtype = cpusubtype & ~CPU_SUBTYPE_MASK;
+    if ( cputype == CPU_TYPE_ARM64 ) {
+        if ( subtype == CPU_SUBTYPE_ARM64E )
+            return "arm64e";
+        if ( (subtype == CPU_SUBTYPE_ARM64_ALL) || (subtype == CPU_SUBTYPE_ARM64_V8) )
+            return "arm64";
+        return nullptr;
+    }
+    if ( cputype == CPU_TYPE_X86_64 )
+        return "x86_64";
+    return nullptr;
+}
+
+const char* splitCacheDirError(const char* dir)
+{
+    if ( dir == nullptr )
+        return "no directory given";
+    const size_t length = strnlen(dir, kSplitCacheDirMaxLength + 1);
+    if ( length == 0 )
+        return "the directory is empty";
+    if ( dir[0] != '/' )
+        return "the directory is not an absolute path";
+    if ( length > kSplitCacheDirMaxLength )
+        return "the directory path is too long";
+    for (size_t i = 0; i != length; ++i) {
+        if ( ((unsigned char)dir[i] < 0x20) || (dir[i] == 0x7f) )
+            return "the directory path contains a control character";
+    }
+    return nullptr;
+}
+
+const char* splitCacheMainFilePath(const char* dir, uint32_t cputype, uint32_t cpusubtype, char* path, size_t pathSize)
+{
+    if ( const char* error = splitCacheDirError(dir) )
+        return error;
+    const char* arch = splitCacheArchName(cputype, cpusubtype);
+    if ( arch == nullptr )
+        return "the main executable's architecture has no dyld shared cache";
+    if ( cputype == CPU_TYPE_X86_64 )
+        return "the split cache mapper does not support x86_64 caches";
+    const size_t dirLength = strlen(dir);
+    const char* separator = (dir[dirLength - 1] == '/') ? "" : "/";
+    if ( (strlcpy(path, dir, pathSize) >= pathSize) || (strlcat(path, separator, pathSize) >= pathSize)
+      || (strlcat(path, DYLD_SHARED_CACHE_BASE_NAME, pathSize) >= pathSize) || (strlcat(path, arch, pathSize) >= pathSize) )
+        return "the cache file path is too long";
+    return nullptr;
+}
+#endif // DARLING, the file name of a split cache
+
 
 bool loadDyldCache(const SharedCacheOptions& options, SharedCacheLoadInfo* results)
 {
@@ -1209,15 +1563,17 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
         return false;
 
     if ( (loadInfo.loadAddress->header.formatVersion != dyld3::closure::kFormatVersion)
-      || (loadInfo.loadAddress->header.dylibsImageArrayAddr == 0) ) {
+      || (loadInfo.loadAddress->header.dylibsImageArrayAddr == 0)
+      || loadInfo.loadAddress->isSplitCache() ) {
         // support for older cache with a different Image* format
 #if TARGET_OS_IPHONE
         uint64_t hash = 0;
         for (const char* s=dylibPathToFind; *s != '\0'; ++s)
                 hash += hash*4 + *s;
 #endif
-        const dyld_cache_image_info* const start = (dyld_cache_image_info*)((uint8_t*)loadInfo.loadAddress + loadInfo.loadAddress->header.imagesOffset);
-        const dyld_cache_image_info* const end = &start[loadInfo.loadAddress->header.imagesCount];
+        uint32_t imagesCount;
+        const dyld_cache_image_info* const start = loadInfo.loadAddress->imageTable(imagesCount);
+        const dyld_cache_image_info* const end = &start[imagesCount];
         // The path trie can outlive the dyld3 ImageArray format. Use recorded
         // aliases (including framework Current paths), not guessed versions.
         uint32_t aliasIndex = 0;
@@ -1225,7 +1581,7 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
           && loadInfo.loadAddress->header.dylibsTrieAddr != 0
           && loadInfo.loadAddress->header.dylibsTrieSize != 0
           && loadInfo.loadAddress->hasImagePath(dylibPathToFind, aliasIndex)
-          && aliasIndex < loadInfo.loadAddress->header.imagesCount ) {
+          && aliasIndex < imagesCount ) {
             const dyld_cache_image_info* p = &start[aliasIndex];
             results->mhInCache = (const mach_header*)(p->address + loadInfo.slide);
             results->pathInCache = (const char*)loadInfo.loadAddress + p->pathFileOffset;
