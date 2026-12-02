@@ -118,7 +118,8 @@ namespace dyld {
 	extern uintptr_t			fastBindLazySymbol(ImageLoader** imageLoaderCache, uintptr_t lazyBindingInfoOffset);
 	extern bool					inSharedCache(const char* path);
 
-	// A disk image loaded at a path that a split cache also serves. Recorded by loadPhase5; no consumer yet.
+	// A disk image loaded at a path that a split cache also serves. Recorded by loadPhase5; the split cache GOT override
+	// (overrideSplitCacheGotSlots) takes its exporters from these.
 	struct DiskOverrideOfCacheImage {
 		const ImageLoader*	image;
 		uint32_t			cacheImageIndex;	// position in the cache's image table
