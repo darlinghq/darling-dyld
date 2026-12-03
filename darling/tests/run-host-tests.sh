@@ -8,3 +8,5 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$cc" -O1 -Wall -Wextra -pthread -I "$root/src" "$here/dylib-arena.c" -o "$tmp/dylib-arena"
 "$tmp/dylib-arena"
+"$cc" -O1 -Wall -Wextra -I "$root/src" "$here/arm64-subtypes.c" -o "$tmp/arm64-subtypes"
+"$tmp/arm64-subtypes"
