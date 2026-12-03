@@ -1489,18 +1489,22 @@ bool loadDyldCache(const SharedCacheOptions& options, SharedCacheLoadInfo* resul
 
 bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dylibPathToFind, SharedCacheFindDylibResults* results)
 {
+    results->cacheImageIndex = kNoCacheImageIndex;
     if ( loadInfo.loadAddress == nullptr )
         return false;
 
     if ( (loadInfo.loadAddress->header.formatVersion != dyld3::closure::kFormatVersion)
-      || (loadInfo.loadAddress->header.dylibsImageArrayAddr == 0) ) {
-        // support for older cache with a different Image* format
+      || (loadInfo.loadAddress->header.dylibsImageArrayAddr == 0)
+      || loadInfo.loadAddress->isSplitCache() ) {
+        // support for older cache with a different Image* format, and for split caches, which have no closures
 #if TARGET_OS_IPHONE
         uint64_t hash = 0;
         for (const char* s=dylibPathToFind; *s != '\0'; ++s)
                 hash += hash*4 + *s;
 #endif
-        const dyld_cache_image_info* const start = (dyld_cache_image_info*)((uint8_t*)loadInfo.loadAddress + loadInfo.loadAddress->header.imagesOffset);
+        uint32_t imagesCount;
+        const dyld_cache_image_info* const start = loadInfo.loadAddress->imageTable(imagesCount);
+        const dyld_cache_image_info* const end = &start[imagesCount];
         // The path trie can outlive the dyld3 ImageArray format. Use recorded
         // aliases (including framework Current paths), not guessed versions.
         if ( loadInfo.loadAddress->header.mappingCount > 0
@@ -1512,18 +1516,18 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
             if ( mappings[0].fileOffset == 0 ) {
                 uint32_t aliasIndex = 0;
                 if ( loadInfo.loadAddress->hasImagePath(dylibPathToFind, aliasIndex)
-                  && aliasIndex < loadInfo.loadAddress->header.imagesCount ) {
+                  && aliasIndex < imagesCount ) {
                     const dyld_cache_image_info* p = &start[aliasIndex];
                     results->mhInCache = (const mach_header*)(p->address + loadInfo.slide);
                     results->pathInCache = (const char*)loadInfo.loadAddress + p->pathFileOffset;
                     results->slideInCache = loadInfo.slide;
                     results->image = nullptr;
+                    results->cacheImageIndex = aliasIndex;
                     return true;
                 }
                 return false;
             }
         }
-        const dyld_cache_image_info* const end = &start[loadInfo.loadAddress->header.imagesCount];
         for (const dyld_cache_image_info* p = start; p != end; ++p) {
 #if TARGET_OS_IPHONE
             // on iOS, inode is used to hold hash of path
@@ -1536,6 +1540,7 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
                 results->pathInCache  = aPath;
                 results->slideInCache = loadInfo.slide;
                 results->image        = nullptr;
+                results->cacheImageIndex = (uint32_t)(p - start);
                 return true;
             }
         }
@@ -1555,6 +1560,7 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
     results->mhInCache    = (const mach_header*)((uintptr_t)loadInfo.loadAddress + results->image->cacheOffset());
     results->pathInCache  = results->image->path();
     results->slideInCache = loadInfo.slide;
+    results->cacheImageIndex = imageIndex;
     return true;
 }
 
