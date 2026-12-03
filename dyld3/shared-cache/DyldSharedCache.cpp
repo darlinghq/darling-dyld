@@ -420,7 +420,8 @@ const mach_header* DyldSharedCache::getIndexedImageEntry(uint32_t index, uint64_
 
  const char* DyldSharedCache::getIndexedImagePath(uint32_t index) const
 {
-    auto dylibs = (const dyld_cache_image_info*)((char*)this + header.imagesOffset);
+    uint32_t imagesCount;
+    auto dylibs = imageTable(imagesCount);
     return (char*)this + dylibs[index].pathFileOffset;
 }
 
@@ -816,6 +817,9 @@ void DyldSharedCache::forEachPatchableUseOfExport(uint32_t imageIndex, uint32_t 
 #if (BUILDING_LIBDYLD || BUILDING_DYLD)
 void DyldSharedCache::changeDataConstPermissions(mach_port_t machTask, uint32_t permissions,
                                                  DataConstLogFunc logFunc) const {
+    // forEachRegion reads the main file's mappings only, and a split cache is mapped read-only and never patched yet
+    if ( isSplitCache() )
+        return;
 
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     uintptr_t slide = (uintptr_t)this - (uintptr_t)(mappings[0].address);
@@ -1008,6 +1012,8 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
     uint32_t imageIndex;
     if ( hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) ) {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
+        if ( images == nullptr )
+            return nullptr;     // a split cache has no image array: no objc tables yet
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
         objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
     } else {
@@ -1043,6 +1049,8 @@ const void* DyldSharedCache::objcOptPtrs() const {
     uint32_t imageIndex;
     if ( hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) ) {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
+        if ( images == nullptr )
+            return nullptr;     // a split cache has no image array: no objc tables yet
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
         objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
     } else {
@@ -1078,6 +1086,8 @@ std::pair<const void*, uint64_t> DyldSharedCache::getObjCConstantRange() const {
     uint32_t imageIndex;
     if ( hasImagePath("/usr/lib/system/libdyld.dylib", imageIndex) ) {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
+        if ( images == nullptr )
+            return { nullptr, 0 };  // a split cache has no image array
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
         libDyldMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
 

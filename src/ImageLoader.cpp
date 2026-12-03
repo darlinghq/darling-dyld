@@ -411,6 +411,8 @@ void ImageLoader::applyInterposingToDyldCache(const LinkContext& context) {
 		return;
 	if (!context.dyldCache->header.builtFromChainedFixups)
 		return;
+	if (context.dyldCache->isSplitCache())
+		return;	// a split cache has patch info version 4, which forEachPatchableExport does not read: known gap
 	if (fgInterposingTuples.empty())
 		return;
 

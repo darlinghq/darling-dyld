@@ -730,7 +730,14 @@ uintptr_t ImageLoaderMachOCompressed::resolveWeak(const LinkContext& context, co
 			// and use that to trigger patching the cache to use the implementation outside the cache.
 			uintptr_t implAddr = implIn->getExportedSymbolAddress(implSym, context, nullptr, false, symbolName);
 			if ( ((dyld3::MachOLoaded*)implMh)->inDyldCache() ) {
-				if ( foundOutsideCache != 0 ) {
+				if ( (foundOutsideCache != 0) && (context.dyldCache->cachedDylibsImageArray() == nullptr) ) {
+					// A split cache has no closure images, which the patching below needs, so the cache's own uses of this
+					// weak definition keep the cache's copy. Known gap: the patch info v4 has no per-symbol override yet.
+					lastFoundInCache = implAddr;
+					if ( context.verboseWeakBind )
+						dyld::log("dyld: weak bind, cache has no image array: not patching uses of %s in the cache\n", symbolName);
+				}
+				else if ( foundOutsideCache != 0 ) {
 					// have an implementation in cache and and earlier one not in the cache, patch cache to use earlier one
 					lastFoundInCache = implAddr;
 					uint32_t imageIndex;
