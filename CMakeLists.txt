@@ -83,6 +83,18 @@ set_property(TARGET system_dyld_obj APPEND_STRING PROPERTY
 	COMPILE_FLAGS " -fno-exceptions -fno-rtti -DBUILDING_LIBDYLD=1")
 set_property(TARGET system_dyld APPEND_STRING PROPERTY
 	LINK_FLAGS " -Wl,-compatibility_version,1.0.0 -Wl,-current_version,421.1.0")
+# Stamp libdyld with the emulated macOS release as its minimum OS, the way the system libraries of a macOS release carry that
+# release (observed: libdyld.dylib of macOS 26.7 has minos 26.7). Observed in guest runs: with the default stamp (the deployment
+# target), the developer-tool front ends refuse tools that need a newer OS; with the emulated release stamped they run. The cause
+# is not established (inference: the front end compares against this library's stamp). The release comes from the emulated
+# kernel (libsystem_kernel, configured before this directory), as for SystemVersion.plist. The flag comes after the deployment
+# target that the compiler flags carry, so that it wins.
+get_property(DARLING_OS_PRODUCT_VERSION GLOBAL PROPERTY DARLING_OS_PRODUCT_VERSION)
+if (NOT DARLING_OS_PRODUCT_VERSION)
+	message(FATAL_ERROR "libsystem_kernel did not publish the emulated macOS version")
+endif ()
+set_property(TARGET system_dyld APPEND_STRING PROPERTY
+	LINK_FLAGS " -mmacosx-version-min=${DARLING_OS_PRODUCT_VERSION}")
 #target_link_libraries(system_dyld PRIVATE platform_static32 platform_static64 system_c system_kernel compiler_rt launch)
 
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS_SAVED} -nostdlib")
