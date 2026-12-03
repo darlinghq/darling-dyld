@@ -235,6 +235,22 @@ uint64_t DyldSharedCache::getCodeSignAddress() const
     return mappings[header.mappingCount-1].address + mappings[header.mappingCount-1].size;
 }
 
+// A split cache lists its images in the main file at imagesOffsetSplit; the legacy table is empty then.
+const dyld_cache_image_info* DyldSharedCache::imageTable(uint32_t& count) const
+{
+    if ( dyld_cache_header_is_split(header) ) {
+        count = header.imagesCountSplit;
+        return (const dyld_cache_image_info*)((const char*)this + header.imagesOffsetSplit);
+    }
+    count = header.imagesCount;
+    return (const dyld_cache_image_info*)((const char*)this + header.imagesOffset);
+}
+
+bool DyldSharedCache::isSplitCache() const
+{
+    return dyld_cache_header_is_split(header);
+}
+
 void DyldSharedCache::forEachRegion(void (^handler)(const void* content, uint64_t vmAddr, uint64_t size,
                                                     uint32_t initProt, uint32_t maxProt, uint64_t flags)) const
 {
