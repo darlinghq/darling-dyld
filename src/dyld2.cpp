@@ -6791,6 +6791,14 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		if ( (mainExecutableMH->cpusubtype == CPU_SUBTYPE_ARM64_V8) || (mainExecutableMH->cpusubtype == CPU_SUBTYPE_ARM64_ALL) )
 			sKeysDisabled = true;
 	}
+#elif defined(DARLING) && defined(__arm64__)
+	// Darling's dyld is plain arm64, so the block above is not built. Darling's loader (mldr) passes the same
+	// ptrauth_disabled=1 when it turned the PAC keys off for this process (the DisablePointerAuthentication
+	// setting), which is what lets an arm64e slice run in a plain arm64 process.
+	if ( const char* disableStr = _simple_getenv(apple, "ptrauth_disabled") ) {
+		if ( strcmp(disableStr, "1") == 0 )
+			sKeysDisabled = true;
+	}
 #endif
 
     // Grab the cdHash of the main executable from the environment
