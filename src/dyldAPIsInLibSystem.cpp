@@ -45,6 +45,10 @@
 #include <mach-o/dyld_images.h>
 #include <mach-o/dyld.h>
 #include <mach-o/dyld_priv.h>
+#include <mach-o/dyld_introspection.h>
+#include <mach-o/loader.h>
+#include <mach/mach_init.h>
+#include <mach/vm_prot.h>
 
 #include <ptrauth.h>
 
@@ -2016,6 +2020,228 @@ const void* _dyld_find_pointer_hash_table_entry(const void* table, const void* k
     (void)table; (void)key1; (void)restKeysCount; (void)restKeys;
     return NULL;
 }
+
+// ---- dyld introspection (dyld_introspection.h), begin ----
+// CoreSymbolication, ktrace and the other Xcode symbolication libraries import these from libdyld. Darling answers them for the
+// images of the current process only, from the image list that libdyld already keeps: a snapshot is a copy of that list, an image is
+// a header, a path and a slide. It reports no installed or mapped shared cache (so dyld_shared_cache_* is never handed a handle),
+// and no other task. The segment addresses are the runtime (slid) addresses of the loaded image.
+struct dyld_image_s {
+    const mach_header_64* mh;
+    const char*           path;
+    intptr_t              slide;
+};
+
+struct dyld_process_s {
+    uint32_t placeholder;   // there is one process, the current one; the handle only has to be allocated and disposed
+};
+
+struct dyld_process_snapshot_s {
+    uint32_t     count;
+    dyld_image_s images[1];     // count entries, allocated together with the snapshot
+};
+
+static const load_command* introspectionFirstCommand(const dyld_image_s* image, uint32_t* ncmds)
+{
+    if ( image == nullptr )
+        return nullptr;
+    *ncmds = image->mh->ncmds;
+    return (const load_command*)(image->mh + 1);
+}
+
+// calls handler for every command of the given kind until it returns false
+template <typename Handler>
+static void introspectionForEachCommand(const dyld_image_s* image, uint32_t kind, Handler handler)
+{
+    uint32_t ncmds = 0;
+    const load_command* cmd = introspectionFirstCommand(image, &ncmds);
+    for (uint32_t i = 0; (cmd != nullptr) && (i != ncmds); ++i) {
+        if ( cmd->cmd == kind ) {
+            if ( !handler(cmd) )
+                return;
+        }
+        cmd = (const load_command*)((const char*)cmd + cmd->cmdsize);
+    }
+}
+
+dyld_process_t dyld_process_create_for_current_task(void)
+{
+    dyld_process_s* process = (dyld_process_s*)malloc(sizeof(dyld_process_s));
+    if ( process != nullptr )
+        process->placeholder = 0;
+    return process;
+}
+
+dyld_process_t dyld_process_create_for_task(mach_port_t task, kern_return_t* kr)
+{
+    // a caller may hold a read port of its own task, whose name is not mach_task_self()
+    if ( !mach_task_is_self(task) ) {
+        if ( kr != nullptr )
+            *kr = KERN_NOT_SUPPORTED;
+        return nullptr;
+    }
+    dyld_process_t process = dyld_process_create_for_current_task();
+    if ( kr != nullptr )
+        *kr = (process != nullptr) ? KERN_SUCCESS : KERN_RESOURCE_SHORTAGE;
+    return process;
+}
+
+void dyld_process_dispose(dyld_process_t process)
+{
+    free(process);
+}
+
+dyld_process_snapshot_t dyld_process_snapshot_create_for_process(dyld_process_t process, kern_return_t* kr)
+{
+    if ( process == nullptr ) {
+        if ( kr != nullptr )
+            *kr = KERN_INVALID_ARGUMENT;
+        return nullptr;
+    }
+    // the image list can change while it is read: ask for the count once and skip any slot that has gone
+    const uint32_t imageCount = _dyld_image_count();
+    dyld_process_snapshot_s* snapshot = (dyld_process_snapshot_s*)malloc(sizeof(dyld_process_snapshot_s) + imageCount * sizeof(dyld_image_s));
+    if ( snapshot == nullptr ) {
+        if ( kr != nullptr )
+            *kr = KERN_RESOURCE_SHORTAGE;
+        return nullptr;
+    }
+    snapshot->count = 0;
+    for (uint32_t i = 0; i != imageCount; ++i) {
+        const mach_header* mh = _dyld_get_image_header(i);
+        if ( (mh == nullptr) || (mh->magic != MH_MAGIC_64) )
+            continue;
+        const char* path = _dyld_get_image_name(i);
+        const intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        // each lookup takes the image list lock on its own, so a concurrent dlclose can shift the indices between them
+        if ( _dyld_get_image_header(i) != mh )
+            continue;
+        dyld_image_s& image = snapshot->images[snapshot->count++];
+        image.mh    = (const mach_header_64*)mh;
+        image.path  = path;
+        image.slide = slide;
+    }
+    if ( kr != nullptr )
+        *kr = KERN_SUCCESS;
+    return snapshot;
+}
+
+void dyld_process_snapshot_dispose(dyld_process_snapshot_t snapshot)
+{
+    free(snapshot);
+}
+
+void dyld_process_snapshot_for_each_image(dyld_process_snapshot_t snapshot, void (^block)(dyld_image_t image))
+{
+    if ( snapshot == nullptr )
+        return;
+    for (uint32_t i = 0; i != snapshot->count; ++i)
+        block(&snapshot->images[i]);
+}
+
+dyld_shared_cache_t dyld_process_snapshot_get_shared_cache(dyld_process_snapshot_t snapshot)
+{
+    (void)snapshot;
+    return nullptr;
+}
+
+bool dyld_image_copy_uuid(dyld_image_t image, uuid_t* uuid)
+{
+    bool found = false;
+    introspectionForEachCommand(image, LC_UUID, [&](const load_command* cmd) {
+        memcpy(*uuid, ((const uuid_command*)cmd)->uuid, sizeof(uuid_t));
+        found = true;
+        return false;
+    });
+    return found;
+}
+
+const char* dyld_image_get_installname(dyld_image_t image)
+{
+    const char* name = nullptr;
+    introspectionForEachCommand(image, LC_ID_DYLIB, [&](const load_command* cmd) {
+        name = (const char*)cmd + ((const dylib_command*)cmd)->dylib.name.offset;
+        return false;
+    });
+    return name;
+}
+
+const char* dyld_image_get_file_path(dyld_image_t image)
+{
+    return (image != nullptr) ? image->path : nullptr;
+}
+
+bool dyld_image_for_each_segment_info(dyld_image_t image, void (^block)(const char* segmentName, uint64_t vmAddr, uint64_t vmSize, int perm))
+{
+    bool any = false;
+    introspectionForEachCommand(image, LC_SEGMENT_64, [&](const load_command* cmd) {
+        const segment_command_64* seg = (const segment_command_64*)cmd;
+        char name[sizeof(seg->segname) + 1];
+        memcpy(name, seg->segname, sizeof(seg->segname));
+        name[sizeof(seg->segname)] = '\0';
+        block(name, seg->vmaddr + image->slide, seg->vmsize, seg->initprot);
+        any = true;
+        return true;
+    });
+    return any;
+}
+
+bool dyld_image_content_for_segment(dyld_image_t image, const char* segmentName, void (^contentReader)(const void* content, uint64_t vmAddr, uint64_t vmSize))
+{
+    bool found = false;
+    // a name longer than a segname field must not match a segment whose 16 characters it merely starts with
+    if ( (segmentName == nullptr) || (strnlen(segmentName, sizeof(segment_command_64::segname) + 1) > sizeof(segment_command_64::segname)) )
+        return false;
+    introspectionForEachCommand(image, LC_SEGMENT_64, [&](const load_command* cmd) {
+        const segment_command_64* seg = (const segment_command_64*)cmd;
+        if ( strncmp(seg->segname, segmentName, sizeof(seg->segname)) != 0 )
+            return true;
+        // a segment that is not readable (__PAGEZERO) has no content to hand out; a readable zero-fill segment does
+        if ( !(seg->initprot & VM_PROT_READ) )
+            return false;
+        const uint64_t address = seg->vmaddr + image->slide;
+        contentReader((const void*)(uintptr_t)address, address, seg->vmsize);
+        found = true;
+        return false;
+    });
+    return found;
+}
+
+// no shared cache is ever reported, so these have no handle to answer for; they exist because importers bind them at load time
+void dyld_for_each_installed_shared_cache(void (^block)(dyld_shared_cache_t cache))
+{
+    (void)block;
+}
+
+void dyld_shared_cache_for_each_image(dyld_shared_cache_t cache, void (^block)(dyld_image_t image))
+{
+    (void)cache; (void)block;
+}
+
+uint64_t dyld_shared_cache_get_base_address(dyld_shared_cache_t cache)
+{
+    (void)cache;
+    return 0;
+}
+
+uint64_t dyld_shared_cache_get_mapped_size(dyld_shared_cache_t cache)
+{
+    (void)cache;
+    return 0;
+}
+
+bool dyld_shared_cache_is_mapped_private(dyld_shared_cache_t cache)
+{
+    (void)cache;
+    return false;
+}
+
+void dyld_shared_cache_copy_uuid(dyld_shared_cache_t cache, uuid_t* uuid)
+{
+    (void)cache;
+    memset(*uuid, 0, sizeof(uuid_t));
+}
+// ---- dyld introspection, end ----
 
 bool _dyld_shared_cache_is_locally_built()
 {
