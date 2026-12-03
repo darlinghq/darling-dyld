@@ -3056,11 +3056,11 @@ static const cpu_subtype_t kARM[kARM_RowCount][9] = {
 		// arm64 or arm64e with keys off
 		static const cpu_subtype_t kARM64eKeysOff[] = { CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
 	#else
+	#if defined(DARLING)
+		#include "DarlingArm64Subtypes.h"
+	#else
 		// arm64 main binary
 		static const cpu_subtype_t kARM64[] = { CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
-	#if defined(DARLING)
-		// DARLING arm64e compat: arm64e main binary, prefer arm64e slices but accept arm64 ones (Darling's own libraries)
-		static const cpu_subtype_t kARM64eDarling[] = { CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
 	#endif
 	#endif // __arm64e__
 #endif
@@ -3104,10 +3104,12 @@ static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t sub
 		#if defined(DARLING)
 			// DARLING arm64e compat: this dyld is built for plain arm64 but also runs arm64e programs, which
 			// need the arm64e slice of universal libraries (e.g. the Swift runtime) to authenticate their pointers.
-			if ( (sMainExecutableMachHeader != NULL) && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) )
-				return kARM64eDarling;
-		#endif
+			return darlingArm64SubtypePreference(
+					(sMainExecutableMachHeader != NULL) && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E),
+					sKeysDisabled);
+		#else
 			return kARM64;
+		#endif
 		#endif
 			break;
 	#endif
