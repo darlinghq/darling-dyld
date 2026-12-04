@@ -20,6 +20,7 @@
 #ifndef _MACH_O_UTILS_H_
 #define _MACH_O_UTILS_H_
 
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <mach/machine.h>
@@ -47,6 +48,41 @@ __API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0), watchos(8.0));
 // its architecture is unknown.
 extern const char* _Nullable macho_arch_name_for_mach_header(const struct mach_header* _Nullable mh)
 __API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0), watchos(8.0));
+
+#ifdef __BLOCKS__
+  #if __has_attribute(noescape)
+    #define __MACHO_NOESCAPE __attribute__((__noescape__))
+  #else
+    #define __MACHO_NOESCAPE
+  #endif
+
+// Maps a Mach-O or universal (fat) file and calls the block once for a thin
+// file, or once per slice in header order for a universal file. The slice
+// pointer is only valid during the call, and setting *stop ends the
+// iteration. The block may be NULL, then only the result tells what the file
+// is. Returns zero, or an errno value: ENOENT or EACCES from opening the
+// path, EINVAL for something that is not a non-empty regular file, EFTYPE for a
+// file that is neither Mach-O nor universal, and EBADMACHO for a malformed
+// universal header.
+extern int macho_for_each_slice(const char* _Nonnull path, void (^ _Nullable callback)(const struct mach_header* _Nonnull slice, uint64_t sliceFileOffset, size_t size, bool* _Nonnull stop) __MACHO_NOESCAPE)
+__API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0), watchos(8.0));
+
+// The same for an open file descriptor. The file position is not used or
+// changed. Returns EBADF for a closed descriptor.
+extern int macho_for_each_slice_in_fd(int fd, void (^ _Nullable callback)(const struct mach_header* _Nonnull slice, uint64_t sliceFileOffset, size_t size, bool* _Nonnull stop) __MACHO_NOESCAPE)
+__API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0), watchos(8.0));
+
+// Finds the slice that the running process could load and calls the block
+// once with it. The block may be NULL. Returns zero when there is such a
+// slice, otherwise the errors of macho_for_each_slice() or EBADARCH when the
+// file is Mach-O or universal but has no loadable slice.
+extern int macho_best_slice(const char* _Nonnull path, void (^ _Nullable bestSlice)(const struct mach_header* _Nonnull slice, uint64_t sliceFileOffset, size_t sliceSize) __MACHO_NOESCAPE)
+__API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0), watchos(8.0));
+
+// The same for an open file descriptor.
+extern int macho_best_slice_in_fd(int fd, void (^ _Nullable bestSlice)(const struct mach_header* _Nonnull slice, uint64_t sliceFileOffset, size_t sliceSize) __MACHO_NOESCAPE)
+__API_AVAILABLE(macos(13.0), ios(16.0), tvos(16.0), watchos(8.0));
+#endif /* __BLOCKS__ */
 
 #ifdef __cplusplus
 }
