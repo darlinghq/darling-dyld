@@ -58,6 +58,11 @@ public:
 
 
 	bool								inSharedCache() const { return fInSharedCache; }
+#ifdef DARLING
+	// record each mapped segment's maxprot as the range's maximum
+	// protection, as XNU's Mach-O loader does for the main executable.
+	void								darlingRecordSegmentMaxProt() const;
+#endif
 	void								disableCoverageCheck() { fCoveredCodeLength = UINT64_MAX; }
 
 	const char*							getInstallPath() const;

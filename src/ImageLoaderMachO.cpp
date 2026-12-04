@@ -53,6 +53,10 @@ extern "C" {
 }
 #endif
 
+#ifdef DARLING
+extern "C" void __darling_maxprot_record(unsigned long addr, unsigned long len, int max);
+#endif
+
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
@@ -2798,6 +2802,28 @@ void ImageLoaderMachO::darlingSealSegments()
 		else if ( result < 0 ) {
 			dyld::warn("cannot seal %s in %s: errno=%d\n", segName(i), getPath(), -result);
 		}
+	}
+}
+#endif
+
+#ifdef DARLING
+/* XNU maps the main executable with each segment's maxprot as
+ * the maximum protection, so its __TEXT (maxprot r-x) can never be made
+ * writable without VM_PROT_COPY (observed on macOS 26.7.3 and 10.14.4: EACCES /
+ * KERN_PROTECTION_FAILURE). Images dyld maps later keep the full maximum on
+ * macOS, so this is only called for the main executable. __PAGEZERO-style
+ * segments (maxprot 0) are skipped: under Darling that range is not reserved
+ * the way XNU reserves it, and other mappings may live there. */
+void ImageLoaderMachO::darlingRecordSegmentMaxProt() const
+{
+	for (unsigned int i = 0, e = segmentCount(); i < e; ++i) {
+		const struct macho_segment_command* seg = segLoadCommand(i);
+		int maxprot = seg->maxprot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+		if (maxprot == 0 || maxprot == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE))
+			continue;
+		if (segSize(i) == 0)
+			continue;
+		__darling_maxprot_record(segActualLoadAddress(i), segSize(i), maxprot);
 	}
 }
 #endif
