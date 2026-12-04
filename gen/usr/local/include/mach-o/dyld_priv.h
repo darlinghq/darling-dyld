@@ -180,7 +180,9 @@ extern bool dyld_program_minos_at_least(dyld_build_version_t version) __API_AVAI
 // Function that walks through the load commands and calls the internal block for every version found
 // Intended as a fallback for very complex (and rare) version checks, or for tools that need to
 // print our everything for diagnostic reasons
+#if __BLOCKS__ /* the interfaces that take a block; not available where there are no Blocks */
 extern void dyld_get_image_versions(const struct mach_header* mh, void (^callback)(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version)) __API_AVAILABLE(macos(10.14), ios(12.0), watchos(5.0), tvos(12.0), bridgeos(3.0));
+#endif /* __BLOCKS__ */
 
 // Convienence constants for dyld version SPIs.
 
@@ -725,7 +727,9 @@ typedef struct dyld_shared_cache_dylib_text_info dyld_shared_cache_dylib_text_in
 //
 // Exists in Mac OS X 10.11 and later
 //           iOS 9.0 and later
+#if __BLOCKS__ /* the interfaces that take a block; not available where there are no Blocks */
 extern int dyld_shared_cache_iterate_text(const uuid_t cacheUuid, void (^callback)(const dyld_shared_cache_dylib_text_info* info));
+#endif /* __BLOCKS__ */
 
 
 //
@@ -735,7 +739,9 @@ extern int dyld_shared_cache_iterate_text(const uuid_t cacheUuid, void (^callbac
 //
 // Exists in Mac OS X 10.12 and later
 //           iOS 10.0 and later
+#if __BLOCKS__ /* the interfaces that take a block; not available where there are no Blocks */
 extern int dyld_shared_cache_find_iterate_text(const uuid_t cacheUuid, const char* extraSearchDirs[], void (^callback)(const dyld_shared_cache_dylib_text_info* info));
+#endif /* __BLOCKS__ */
 #endif /* __BLOCKS */
 
 
@@ -1018,8 +1024,10 @@ extern const char* _dyld_get_objc_selector(const char* selName);
 //
 // Exists in Mac OS X 10.15 and later
 // Exists in iOS 13.0 and later
+#if __BLOCKS__ /* the interfaces that take a block; not available where there are no Blocks */
 extern void _dyld_for_each_objc_class(const char* className,
                                       void (^callback)(void* classPtr, bool isLoaded, bool* stop));
+#endif /* __BLOCKS__ */
 
 
 // Called only by objc to see if dyld has pre-optimized protocols with this name.
@@ -1031,8 +1039,10 @@ extern void _dyld_for_each_objc_class(const char* className,
 //
 // Exists in Mac OS X 10.15 and later
 // Exists in iOS 13.0 and later
+#if __BLOCKS__ /* the interfaces that take a block; not available where there are no Blocks */
 extern void _dyld_for_each_objc_protocol(const char* protocolName,
                                          void (^callback)(void* protocolPtr, bool isLoaded, bool* stop));
+#endif /* __BLOCKS__ */
 
 
 // called by exit() before it calls cxa_finalize() so that thread_local
