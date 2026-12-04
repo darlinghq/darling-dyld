@@ -296,7 +296,7 @@ static const struct dyld_func dyld_funcs[] = {
 #endif
 #ifdef DARLING
 	{"__dyld_get_elfcalls", (void*)elfcalls_get_pointer },
-	// darling-lol: the per-process maximum-protection table (libsystem_kernel mman.c)
+	// the per-process maximum-protection table (libsystem_kernel mman.c)
 	{"__dyld_get_maxprot_table", (void*)__darling_maxprot_table_pointer },
 #if __arm64__
 	{"__dyld_get_elfcalls_size", (void*)elfcalls_get_size },

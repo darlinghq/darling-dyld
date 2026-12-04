@@ -2807,9 +2807,9 @@ void ImageLoaderMachO::darlingSealSegments()
 #endif
 
 #ifdef DARLING
-/* darling-lol: XNU maps the main executable with each segment's maxprot as
+/* XNU maps the main executable with each segment's maxprot as
  * the maximum protection, so its __TEXT (maxprot r-x) can never be made
- * writable without VM_PROT_COPY (measured on macOS 15: EACCES /
+ * writable without VM_PROT_COPY (observed on macOS 26.7.3 and 10.14.4: EACCES /
  * KERN_PROTECTION_FAILURE). Images dyld maps later keep the full maximum on
  * macOS, so this is only called for the main executable. __PAGEZERO-style
  * segments (maxprot 0) are skipped: under Darling that range is not reserved

@@ -59,7 +59,7 @@ public:
 
 	bool								inSharedCache() const { return fInSharedCache; }
 #ifdef DARLING
-	// darling-lol: record each mapped segment's maxprot as the range's maximum
+	// record each mapped segment's maxprot as the range's maximum
 	// protection, as XNU's Mach-O loader does for the main executable.
 	void								darlingRecordSegmentMaxProt() const;
 #endif
