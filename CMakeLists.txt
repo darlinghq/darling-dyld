@@ -31,7 +31,22 @@ include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 set(DYLIB_INSTALL_NAME "/usr/lib/system/libdyld.dylib")
-add_circular(system_dyld FAT
+# The ppc slice (opt-in, see cmake/darling_ppc.cmake): the libdyld of Mac OS X 10.5 is the dyld2 glue, which finds the
+# functions of the dyld executable through _dyld_func_lookup (dyldLibSystemClientPPC.c)
+set(dyld_ppc_sources
+	src/dyldLibSystemClientPPC.c
+	src/dyldLibSystemGlue.c
+)
+set(dyld_ppc_options
+	-DBUILDING_LIBDYLD=1 -DHAVE_STDINT_H=1 -fno-exceptions -fno-rtti
+	-I${CMAKE_CURRENT_SOURCE_DIR}/launch-cache -I${CMAKE_CURRENT_SOURCE_DIR}
+	-I${CMAKE_CURRENT_SOURCE_DIR}/include -I${CMAKE_CURRENT_SOURCE_DIR}/include/mach-o
+	-I${CMAKE_CURRENT_SOURCE_DIR}/dyld3/shared-cache -I${CMAKE_CURRENT_SOURCE_DIR}/dyld3
+	-I${CMAKE_CURRENT_SOURCE_DIR}/src -I${CMAKE_SOURCE_DIR}/src/external/darlingserver/include)
+add_circular(system_dyld FAT PPC PPC_STRICT
+	PPC_SOURCES ${dyld_ppc_sources}
+	PPC_OPTIONS ${dyld_ppc_options}
+	PPC_SIBLINGS system_c system_kernel system_malloc system_pthread platform compiler_rt
 	SOURCES
 	src/dyldAPIsInLibSystem.cpp
 	src/dyld_stub_binder.S
