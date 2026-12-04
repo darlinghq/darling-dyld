@@ -55,6 +55,7 @@ extern "C" {
 
 #ifdef DARLING
 extern "C" void __darling_maxprot_record(unsigned long addr, unsigned long len, int max);
+extern "C" void __darling_maxprot_init(void);
 #endif
 
 #if __has_feature(ptrauth_calls)
@@ -2816,6 +2817,8 @@ void ImageLoaderMachO::darlingSealSegments()
  * the way XNU reserves it, and other mappings may live there. */
 void ImageLoaderMachO::darlingRecordSegmentMaxProt() const
 {
+	// Off unless DARLING_ENFORCE_MAX_PROTECTION is set: the call reads it, and with it unset nothing is recorded.
+	__darling_maxprot_init();
 	for (unsigned int i = 0, e = segmentCount(); i < e; ++i) {
 		const struct macho_segment_command* seg = segLoadCommand(i);
 		int maxprot = seg->maxprot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
