@@ -3406,6 +3406,10 @@ bool isCompatibleMachO(const uint8_t* firstPage, const char* path, int fd=-1, ui
 
 // The kernel maps in main executable before dyld gets control.  We need to 
 // make an ImageLoader* for the already mapped in main executable.
+#ifdef DARLING
+extern "C" void __darling_maxprot_init(int on);
+#endif
+
 static ImageLoaderMachO* instantiateFromLoadedImage(const macho_header* mh, uintptr_t slide, const char* path)
 {
 	// try mach-o loader
@@ -3415,6 +3419,10 @@ static ImageLoaderMachO* instantiateFromLoadedImage(const macho_header* mh, uint
 #ifdef DARLING
 		// the maximum protection XNU's loader gives the main
 		// executable's segments (see ImageLoaderMachO.cpp).
+		// Off unless DARLING_ENFORCE_MAX_PROTECTION is set to something other than empty or 0: then the table
+		// stays disabled and nothing is recorded or enforced.
+		const char* enforce = _simple_getenv(gLinkContext.envp, "DARLING_ENFORCE_MAX_PROTECTION");
+		__darling_maxprot_init(enforce != NULL && enforce[0] != '\0' && !(enforce[0] == '0' && enforce[1] == '\0'));
 		((ImageLoaderMachO*)image)->darlingRecordSegmentMaxProt();
 #endif
 		return (ImageLoaderMachO*)image;
