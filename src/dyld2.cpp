@@ -3933,6 +3933,12 @@ static bool findInSharedCacheImageBySpelling(const char* path, char (&resolved)[
 		return true;
 	if ( (sSharedCacheLoadInfo.loadAddress == nullptr) || !sSharedCacheLoadInfo.loadAddress->isSplitCache() || (path[0] != '/') )
 		return false;
+	// realpath() fails for a path that does not exist, and costs a file system walk per component to find out: a stat() of
+	// the path is one lookup. A missing path is every probe of DYLD_LIBRARY_PATH and DYLD_FRAMEWORK_PATH for a library that
+	// is not there.
+	struct stat statBuf;
+	if ( dyld3::stat(path, &statBuf) != 0 )
+		return false;
 	if ( realpath(path, resolved) == NULL )
 		return false;
 	const char* const resolvedAsCacheKnowsIt = pathWithoutRoot(resolved);

@@ -96,6 +96,8 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       static std::map<std::string, int> gDisk;             // path -> inode of the file at that path
       int stat(const char* path, struct ::stat* sb) {
         auto it = gDisk.find(path);
+        char followed[PATH_MAX];   // like the real call, a symlink answers for the file it points to
+        if ( it == gDisk.end() && ::realpath(path, followed) != nullptr ) it = gDisk.find(followed);
         if ( it == gDisk.end() ) { errno = ENOENT; return -1; }   // like the real call, leaves sb untouched
         memset(sb, 0, sizeof(*sb)); sb->st_ino = it->second; sb->st_mtime = 777; return 0;
       }
@@ -142,7 +144,11 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       #{records}
       #{in_cache}
       #{without_root}
+      static int gRealpathCalls = 0;
+      static char* countedRealpath(const char* path, char* resolved) { ++gRealpathCalls; return ::realpath(path, resolved); }
+      #define realpath countedRealpath
       #{spelling}
+      #undef realpath
       #{load5}
     }
     ImageLoader* ImageLoaderMachO::instantiateFromCache(macho_header*, const char* path, long, const struct stat& sb, ImageLoader::LinkContext&) {
@@ -230,6 +236,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
         writePolicy(cacheName + "\\n");
         char buf[PATH_MAX];
         dyld3::SharedCacheFindDylibResults found;
+        dyld3::gDisk.clear(); dyld3::gDisk[root + kCanonical] = 700; dyld3::gDisk[root + kOther] = 5;   // the files that the symlinks lead to
         for (const std::string& s : { kCanonical, kAliasA, kAliasB }) {
           const std::string given = rooted ? root + s : spell(s);
           CHECK(dyld::findInSharedCacheImageBySpelling(given.c_str(), buf, found) && std::string(found.pathInCache) == cacheName);
@@ -237,6 +244,14 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
         const std::string otherAlias = root + kOtherAlias, dangling = root + "/usr/lib/libdangling.dylib";
         CHECK(!dyld::findInSharedCacheImageBySpelling(otherAlias.c_str(), buf, found));
         CHECK(!dyld::findInSharedCacheImageBySpelling(dangling.c_str(), buf, found));
+        // a path that is not on disk is turned away by one stat(): no realpath() walk, which every DYLD_LIBRARY_PATH probe of a missing library would cost
+        { const std::string missing = root + "/usr/lib/libmissing.dylib";
+          dyld::gRealpathCalls = 0;
+          CHECK(!dyld::findInSharedCacheImageBySpelling(missing.c_str(), buf, found));
+          CHECK(dyld::gRealpathCalls == 0);
+          dyld::gRealpathCalls = 0;
+          CHECK(dyld::findInSharedCacheImageBySpelling((rooted ? root + kAliasA : spell(kAliasA)).c_str(), buf, found));
+          CHECK(dyld::gRealpathCalls == 1); }
         // a relative spelling is never resolved against the working directory: found as the cache lists it or not at all
         { char here[PATH_MAX]; getcwd(here, sizeof here); const std::string d = root + std::string(kCanonical).substr(0, std::string(kCanonical).rfind('/'));
           CHECK(chdir(d.c_str()) == 0);

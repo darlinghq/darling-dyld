@@ -91,6 +91,8 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       static std::map<std::string, int> gDisk;             // path -> inode of the file at that path
       int stat(const char* path, struct ::stat* sb) {
         auto it = gDisk.find(path);
+        char followed[PATH_MAX];   // like the real call, a symlink answers for the file it points to
+        if ( it == gDisk.end() && ::realpath(path, followed) != nullptr ) it = gDisk.find(followed);
         if ( it == gDisk.end() ) { errno = ENOENT; return -1; }   // like the real call, leaves sb untouched
         memset(sb, 0, sizeof(*sb)); sb->st_ino = it->second; sb->st_mtime = 777; return 0;
       }
@@ -308,6 +310,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
         const char* roots[2] = { root.c_str(), nullptr };
         dyld::gLinkContext.rootPaths = roots;
         const std::string prefixed = root + kLibz, linked = root + "/usr/lib/libz-link.dylib", dangling = root + "/usr/lib/libdangling.dylib";
+        dyld3::gDisk.clear(); dyld3::gDisk[prefixed] = 1;   // the file the symlink leads to
         CHECK(cannotOverride(prefixed.c_str()) && cannotOverride(linked.c_str()));
         CHECK(!cannotOverride(dangling.c_str()));
         dyld::gLinkContext.rootPaths = nullptr;
