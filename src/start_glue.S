@@ -38,6 +38,21 @@ Lstart:
 #endif /* __i386__ */
 
 
+#if __ppc__
+
+    .text
+    .align 2
+    .globl _start
+    .private_extern _start
+_start:
+	nop			; main() of an LC_MAIN program returns here
+Lstart:
+	bl	_exit		; with its result in r3
+	trap
+
+#endif /* __ppc__ */
+
+
 #if __x86_64__
 
     .align 2
