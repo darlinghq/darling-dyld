@@ -96,6 +96,77 @@ _stub_binding_helper_interface2:
 #endif /* __i386__ */
 
 
+#if __ppc__
+/*
+ * The lazy symbol stubs of ppc images (the dyld_stub_binding_helper of crt1.o and dylib1.o) enter
+ * here with the address of the lazy pointer in r11 and the mach header of the image in r12. The
+ * argument registers r3-r10 and f1-f13 and the link register are kept for the target, which is
+ * entered through ctr once dyld::bindLazySymbol(mh, lazyPointer) has filled in the pointer.
+ */
+#define FRAME_SIZE	192	/* linkage and parameter areas (56), r3-r10 (32), f1-f13 (104) */
+#define GPR_SAVE	56
+#define FPR_SAVE	88
+
+	.text
+	.align 2
+	.globl _stub_binding_helper
+_stub_binding_helper:
+	mflr	r0
+	stw	r0,8(r1)
+	stwu	r1,-FRAME_SIZE(r1)
+	stw	r3,GPR_SAVE+0(r1)
+	stw	r4,GPR_SAVE+4(r1)
+	stw	r5,GPR_SAVE+8(r1)
+	stw	r6,GPR_SAVE+12(r1)
+	stw	r7,GPR_SAVE+16(r1)
+	stw	r8,GPR_SAVE+20(r1)
+	stw	r9,GPR_SAVE+24(r1)
+	stw	r10,GPR_SAVE+28(r1)
+	stfd	f1,FPR_SAVE+0(r1)
+	stfd	f2,FPR_SAVE+8(r1)
+	stfd	f3,FPR_SAVE+16(r1)
+	stfd	f4,FPR_SAVE+24(r1)
+	stfd	f5,FPR_SAVE+32(r1)
+	stfd	f6,FPR_SAVE+40(r1)
+	stfd	f7,FPR_SAVE+48(r1)
+	stfd	f8,FPR_SAVE+56(r1)
+	stfd	f9,FPR_SAVE+64(r1)
+	stfd	f10,FPR_SAVE+72(r1)
+	stfd	f11,FPR_SAVE+80(r1)
+	stfd	f12,FPR_SAVE+88(r1)
+	stfd	f13,FPR_SAVE+96(r1)
+	mr	r3,r12
+	mr	r4,r11
+	bl	__ZN4dyld14bindLazySymbolEPK11mach_headerPm
+	mtctr	r3
+	lwz	r3,GPR_SAVE+0(r1)
+	lwz	r4,GPR_SAVE+4(r1)
+	lwz	r5,GPR_SAVE+8(r1)
+	lwz	r6,GPR_SAVE+12(r1)
+	lwz	r7,GPR_SAVE+16(r1)
+	lwz	r8,GPR_SAVE+20(r1)
+	lwz	r9,GPR_SAVE+24(r1)
+	lwz	r10,GPR_SAVE+28(r1)
+	lfd	f1,FPR_SAVE+0(r1)
+	lfd	f2,FPR_SAVE+8(r1)
+	lfd	f3,FPR_SAVE+16(r1)
+	lfd	f4,FPR_SAVE+24(r1)
+	lfd	f5,FPR_SAVE+32(r1)
+	lfd	f6,FPR_SAVE+40(r1)
+	lfd	f7,FPR_SAVE+48(r1)
+	lfd	f8,FPR_SAVE+56(r1)
+	lfd	f9,FPR_SAVE+64(r1)
+	lfd	f10,FPR_SAVE+72(r1)
+	lfd	f11,FPR_SAVE+80(r1)
+	lfd	f12,FPR_SAVE+88(r1)
+	lfd	f13,FPR_SAVE+96(r1)
+	addi	r1,r1,FRAME_SIZE
+	lwz	r0,8(r1)
+	mtlr	r0
+	bctr
+#endif /* __ppc__ */
+
+
 #if __x86_64__
 /*
  * This is the interface for the stub_binding_helper for x86_64:

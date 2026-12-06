@@ -79,6 +79,34 @@ int _dyld_func_lookup(const char* dyld_func_name, void **address)
 	return lookupFn(dyld_func_name, address);
 }
 
+#if __ppc__
+// The lazy binding glue that dylib1.o gives the other ppc images (libdyld is linked without it, as it has the __dyld
+// section above): the lazy pointer to bind is in r11; dyld's binder is entered with the image's mach header in r12.
+__asm__(
+	"	.text\n"
+	"	.align 2\n"
+	"	.private_extern dyld_stub_binding_helper\n"
+	"dyld_stub_binding_helper:\n"
+	"	mflr r0\n"
+	"	bcl 20,31,Ldyld_stub_binding_helper_pic\n"
+	"Ldyld_stub_binding_helper_pic:\n"
+	"	mflr r12\n"
+	"	mtlr r0\n"
+	"	mr r0,r12\n"
+	"	addis r12,r12,ha16(_myDyldSection-Ldyld_stub_binding_helper_pic)\n"
+	"	lwz r12,lo16(_myDyldSection-Ldyld_stub_binding_helper_pic)(r12)\n"
+	"	mtctr r12\n"
+	"	mr r12,r0\n"
+	"	addis r12,r12,ha16(Ldyld_stub_binding_helper_mh-Ldyld_stub_binding_helper_pic)\n"
+	"	lwz r12,lo16(Ldyld_stub_binding_helper_mh-Ldyld_stub_binding_helper_pic)(r12)\n"
+	"	bctr\n"
+	"	.data\n"
+	"	.align 2\n"
+	"Ldyld_stub_binding_helper_mh:\n"
+	"	.long ___dso_handle\n"
+	"	.text\n");
+#endif
+
 #if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
 __attribute__((visibility("hidden")))
 void setLookupFunc(void* ptr) {

@@ -114,6 +114,7 @@ extern void  _dyld_process_info_get_cache(dyld_process_info info, dyld_process_c
 // fill in struct with info about aot cache in use by process
 extern void  _dyld_process_info_get_aot_cache(dyld_process_info info, dyld_process_aot_cache_info* aotCacheInfo);
 
+#ifdef __BLOCKS__
 // iterate all images in process
 extern void _dyld_process_info_for_each_image(dyld_process_info info, void (^callback)(uint64_t machHeaderAddress, const uuid_t uuid, const char* path));
 
@@ -122,6 +123,8 @@ extern void _dyld_process_info_for_each_aot_image(dyld_process_info info, bool (
 
 // iterate all segments in an image
 extern void _dyld_process_info_for_each_segment(dyld_process_info info, uint64_t machHeaderAddress, void (^callback)(uint64_t segmentAddress, uint64_t segmentSize, const char* segmentName));
+
+#endif
 
 // returns 0 if the platform cannot be determined, otherwise returns the platform of the remote process
 extern dyld_platform_t _dyld_process_info_get_platform(dyld_process_info info) SPI_AVAILABLE(macos(10.15), ios(13.0), tvos(13.0), watchos(6.0), bridgeos(4.0));
@@ -135,6 +138,7 @@ typedef const struct dyld_process_info_notify_base* dyld_process_info_notify;
 // The kernelError parameter can be NULL for clients that don't care why it failed.
 // If you want to stop receiving notifications, call _dyld_process_info_notify_release().
 //
+#ifdef __BLOCKS__
 extern dyld_process_info_notify _dyld_process_info_notify(task_t task, dispatch_queue_t queue,
                                                           void (^notify)(bool unload, uint64_t timestamp, uint64_t machHeader, const uuid_t uuid, const char* path),
                                                           void (^notifyExit)(void),
@@ -142,6 +146,7 @@ extern dyld_process_info_notify _dyld_process_info_notify(task_t task, dispatch_
 // add block to call right before main() is entered.
 // does nothing if process is already in main().
 extern void _dyld_process_info_notify_main(dyld_process_info_notify objc, void (^notifyMain)(void));
+#endif
 
 
 // stop notifications and invalid dyld_process_info_notify object

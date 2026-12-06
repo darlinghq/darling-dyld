@@ -123,6 +123,70 @@ Lapple:	movl	(%ebx),%ecx	# look for NULL ending env[] array
 #endif /* __i386__  && !TARGET_OS_SIMULATOR*/
 
 
+#if __ppc__
+	.text
+	.align	2
+__dyld_start:
+	mr	r26,r1		; r26 = the kernel frame (mh, argc, argv[], 0, envp[], 0, apple[])
+	subi	r1,r1,4
+	clrrwi	r1,r1,4		; 16-byte aligned stack
+	li	r0,0
+	stw	r0,0(r1)	; end of the back chain for debuggers
+	stwu	r1,-64(r1)	; linkage area, parameter area and startGlue at 56(r1)
+	stw	r0,56(r1)	; startGlue = 0
+
+	; dyldbootstrap::start(app_mh, argc, argv, dyld_mh, &startGlue)
+	lwz	r3,0(r26)	; param1 = mh of the program
+	lwz	r4,4(r26)	; param2 = argc
+	addi	r5,r26,8	; param3 = argv
+	; param4 = mh of dyld: its link time address plus the slide, which is how far
+	; L__dyld_start_picbase is from its own link time address (dyld is not rebased yet)
+	bcl	20,31,L__dyld_start_picbase
+L__dyld_start_picbase:
+	mflr	r8
+	addis	r9,r8,ha16(L__dyld_start_addrs-L__dyld_start_picbase)
+	addi	r9,r9,lo16(L__dyld_start_addrs-L__dyld_start_picbase)
+	lwz	r6,0(r9)	; link time address of the mach header
+	lwz	r10,4(r9)	; link time address of L__dyld_start_picbase
+	subf	r10,r10,r8	; slide
+	add	r6,r6,r10
+	addi	r7,r1,56	; param5 = &startGlue
+	bl	__ZN13dyldbootstrap5startEPK12macho_headeriPPKcS2_Pm
+	mtctr	r3		; the entry point
+	lwz	r0,56(r1)
+	cmpwi	r0,0
+	bne	L__dyld_start_main
+
+	; LC_UNIXTHREAD: start() of the program gets the kernel frame without the mh
+	addi	r1,r26,4
+	li	r0,0
+	mtlr	r0
+	bctr
+
+	; LC_MAIN: main(argc, argv, envp, apple) returns into the startGlue of libdyld
+L__dyld_start_main:
+	mtlr	r0
+	lwz	r3,4(r26)	; argc
+	addi	r4,r26,8	; argv
+	addi	r5,r3,1
+	slwi	r5,r5,2
+	add	r5,r4,r5	; envp = argv + argc + 1
+	mr	r6,r5
+L__dyld_start_apple:
+	lwz	r0,0(r6)	; apple follows the NULL that ends envp
+	addi	r6,r6,4
+	cmpwi	r0,0
+	bne	L__dyld_start_apple
+	bctr
+
+	.data
+	.align	2
+L__dyld_start_addrs:
+	.long	___dso_handle
+	.long	L__dyld_start_picbase
+#endif /* __ppc__ */
+
+
 
 #if __x86_64__ && !TARGET_OS_SIMULATOR
 	.text

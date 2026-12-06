@@ -29,7 +29,9 @@
 #include <kern/kcdata.h>
 #include <mach-o/dyld_priv.h>
 
+#if !__ppc__ // the ppc dyld (dyld2 alone) has no dyld3 loader, and no syntheticBacktrace()
 #include "Loading.h"
+#endif
 #include "Tracing.h"
 
 #ifdef DARLING
@@ -144,6 +146,7 @@ void ScopedTimer::endTimer() {
     kdebug_trace_dyld_duration_end(current_trace_id, code, data4, data5, data6);
 }
 
+#if !__ppc__
 void syntheticBacktrace(const char *reason, bool enableExternally) {
     if (!enableExternally && !internalInstall()) { return; }
 
@@ -159,5 +162,6 @@ void syntheticBacktrace(const char *reason, bool enableExternally) {
     strlcpy(truncMessage, reason, EXIT_REASON_USER_DESC_MAX_LEN);
     os_fault_with_payload(OS_REASON_DYLD, DYLD_EXIT_REASON_OTHER, payloadBuffer, payloadSize, truncMessage, 0);
 }
+#endif
 
 };

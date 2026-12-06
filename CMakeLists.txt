@@ -43,6 +43,8 @@ set(dyld_ppc_options
 	-I${CMAKE_CURRENT_SOURCE_DIR}/include -I${CMAKE_CURRENT_SOURCE_DIR}/include/mach-o
 	-I${CMAKE_CURRENT_SOURCE_DIR}/dyld3/shared-cache -I${CMAKE_CURRENT_SOURCE_DIR}/dyld3
 	-I${CMAKE_CURRENT_SOURCE_DIR}/src -I${CMAKE_SOURCE_DIR}/src/external/darlingserver/include)
+# libdyld has its own __dyld section and _dyld_func_lookup (dyldLibSystemGlue.c), and so no dylib1.o
+set(DARLING_PPC_NO_START_FILE TRUE)
 add_circular(system_dyld FAT PPC PPC_STRICT
 	PPC_SOURCES ${dyld_ppc_sources}
 	PPC_OPTIONS ${dyld_ppc_options}
@@ -93,6 +95,7 @@ add_circular(system_dyld FAT PPC PPC_STRICT
 		platform
 		launch
 )
+unset(DARLING_PPC_NO_START_FILE)
 set_target_properties(system_dyld PROPERTIES
 	OUTPUT_NAME "dyld")
 set_property(TARGET system_dyld_obj APPEND_STRING PROPERTY
@@ -185,6 +188,55 @@ if (BUILD_TARGET_64BIT)
 endif (BUILD_TARGET_64BIT)
 
 make_fat(system_loader)
+
+# The ppc slice (opt-in, see cmake/darling_ppc.cmake): dyld2 alone (src/dyld2ppc.h), built by GCC and linked with the
+# static ppc libraries and the C++ runtime of the toolchain, at the address of the dyld of Mac OS X on PowerPC
+if (DARLING_PPC)
+	set(system_loader_ppc_sources
+		src/dyldStartup.S
+		src/dyld2.cpp
+		src/dyld2ppc.cpp
+		src/dyldAPIs.cpp
+		src/dyld_debugger.cpp
+		src/dyldInitialization.cpp
+		src/dyldLock.cpp
+		src/dyldNew.cpp
+		src/ImageLoader.cpp
+		src/ImageLoaderMachOClassic.cpp
+		src/ImageLoaderMachO.cpp
+		src/dyldExceptions.c
+		src/glue.c
+		src/stub_binding_helper.S
+		src/start_glue.S
+		dyld3/BootArgs.cpp
+		dyld3/Tracing.cpp
+		dyld3/DarlingCollectMissing.cpp
+		darling/src/hell.c
+		darling/src/sandbox-dummy.c
+		version.c
+	)
+	foreach (source IN LISTS system_loader_ppc_sources)
+		if (source MATCHES "\\.cpp$")
+			set_property(SOURCE ${source} APPEND_STRING PROPERTY PPC_COMPILE_FLAGS
+				" -std=gnu++17 -fexceptions -fno-use-cxa-atexit -include ${CMAKE_SOURCE_DIR}/src/duct/include/CrashReporterClient.h")
+		endif ()
+	endforeach ()
+	set(system_loader_ppc_runtime "")
+	foreach (archive libstdc++.a libsupc++.a libgcc_eh.a)
+		execute_process(COMMAND "${DARLING_PPC_GXX}" -print-file-name=${archive}
+			OUTPUT_VARIABLE archive_path OUTPUT_STRIP_TRAILING_WHITESPACE)
+		list(APPEND system_loader_ppc_runtime "${archive_path}")
+	endforeach ()
+	darling_ppc_executable(system_loader
+		SOURCES ${system_loader_ppc_sources}
+		DEFINITIONS -DBUILDING_DYLD=1 -DPRIVATE=1 -D__block=
+		LINK_OPTIONS -dylinker -dylinker_install_name /usr/lib/dyld -dead_strip -e __dyld_start
+			-image_base 0x8fe00000 -exported_symbols_list ${CMAKE_CURRENT_SOURCE_DIR}/src/dyld.exp
+		STATIC_LIBRARIES libc_static system_kernel_static platform_static pthread_static keymgr_static macho_static
+		LINK_INPUTS ${system_loader_ppc_runtime}
+		OUTPUT_NAME dyld)
+	darling_ppc_merge(system_loader system_loader)
+endif ()
 
 install(TARGETS system_dyld DESTINATION libexec/darling/usr/lib/system)
 install(TARGETS system_loader DESTINATION libexec/darling/usr/lib)

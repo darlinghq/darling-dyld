@@ -113,6 +113,41 @@ extern void*  textEnd   __asm("section$end$__TEXT$__text");
 
 extern void* __dso_handle;
 
+#if __ppc__
+// The ppc dyld unwinds with GCC's libgcc_eh. Its unwinder finds frame descriptions in the images that keymgr lists
+// under KEYMGR_GCC3_LIVE_IMAGE_LIST, which libSystem's keymgr fills from dyld's add-image notifications. dyld has its own
+// (static) keymgr and is never announced to itself, so it lists its own image there.
+#define KEYMGR_GCC3_LIVE_IMAGE_LIST 301
+
+// keymgr's record of a loaded image, shared with the unwinder
+struct __live_images {
+	unsigned long this_size;
+	const struct mach_header* mh;
+	intptr_t vm_slide;
+	void (*destructor)(struct __live_images*);
+	struct __live_images* next;
+	unsigned long examined_p;
+	void* fde;
+	void* object_info;
+	unsigned long info[2];
+};
+
+extern int _keymgr_get_and_lock_processwide_ptr_2(unsigned int key, void** result);
+extern int _keymgr_set_and_unlock_processwide_ptr(unsigned int key, void* ptr);
+
+static struct __live_images sDyldImage;
+
+__attribute__((visibility("hidden")))
+void dyld_register_frames(const struct mach_header* dyldMH, intptr_t slide)
+{
+	sDyldImage.this_size = sizeof(sDyldImage);
+	sDyldImage.mh = dyldMH;
+	sDyldImage.vm_slide = slide;
+	if ( _keymgr_get_and_lock_processwide_ptr_2(KEYMGR_GCC3_LIVE_IMAGE_LIST, (void**)&sDyldImage.next) == 0 )
+		_keymgr_set_and_unlock_processwide_ptr(KEYMGR_GCC3_LIVE_IMAGE_LIST, &sDyldImage);
+}
+#endif
+
 // called by libuwind code to find unwind information sections in dyld
 bool _dyld_find_unwind_sections(void* addr, struct dyld_unwind_sections* info)
 {
