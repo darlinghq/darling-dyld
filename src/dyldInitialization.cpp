@@ -198,6 +198,9 @@ static void rebaseDyld(const dyld3::MachOLoaded* dyldMH)
 }
 #endif // __ppc__
 
+#if __ppc__
+extern "C" void dyld_register_frames(const struct mach_header* dyldMH, intptr_t slide);
+#endif
 #ifdef DARLING
 extern "C" void sigexc_setup(void);
 #endif
@@ -234,6 +237,10 @@ uintptr_t start(const dyld3::MachOLoaded* appsMachHeader, int argc, const char* 
 
 #ifdef DARLING
     rebaseDyld(dyldsMachHeader, apple);
+#endif
+#if __ppc__
+	// before anything in dyld throws
+	dyld_register_frames((const struct mach_header*)dyldsMachHeader, imageSlide(dyldsMachHeader));
 #endif
 
 	// set up random value for stack canary
