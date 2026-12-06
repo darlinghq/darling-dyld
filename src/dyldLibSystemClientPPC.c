@@ -320,3 +320,32 @@ bool dyld_program_sdk_at_least(dyld_build_version_t version)
 {
 	return dyld_sdk_at_least(_dyld_get_image_header(0), version);
 }
+
+uint32_t dyld_get_program_sdk_version(void)
+{
+	return sdk_version(_dyld_get_image_header(0));
+}
+
+/*
+ * The parts of libSystem's initialization and fork sequence that are libdyld's. This client keeps no state and no lock
+ * of its own: dyld2 locks itself. The forked child tells dyld, which resets its state for the new process.
+ */
+void _dyld_initializer(void)
+{
+}
+
+void _dyld_atfork_prepare(void)
+{
+}
+
+void _dyld_atfork_parent(void)
+{
+}
+
+void _dyld_fork_child(void)
+{
+	static void *cache;
+	void (*fork_child)(void) = (void (*)(void))dyld_function("__dyld_fork_child", &cache);
+	if (fork_child != NULL)
+		fork_child();
+}
