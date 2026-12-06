@@ -1412,6 +1412,16 @@ void* ImageLoaderMachO::getEntryFromLC_UNIXTHREAD() const
 			// <rdar://problem/8543820&9228031> verify entry point is in image
 			if ( this->containsAddress(entry) )
 				return entry;
+	#elif __ppc__
+			// the program counter of a PPC_THREAD_STATE is srr0
+			const ppc_thread_state_t* registers = (ppc_thread_state_t*)(((char*)cmd) + 16);
+		#if __DARWIN_UNIX03
+			void* entry = (void*)(registers->__srr0 + fSlide);
+		#else
+			void* entry = (void*)(registers->srr0 + fSlide);
+		#endif
+			if ( this->containsAddress(entry) )
+				return entry;
 	#endif
 		}
 		cmd = (const struct load_command*)(((char*)cmd)+cmd->cmdsize);
