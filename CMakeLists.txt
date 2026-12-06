@@ -43,6 +43,8 @@ set(dyld_ppc_options
 	-I${CMAKE_CURRENT_SOURCE_DIR}/include -I${CMAKE_CURRENT_SOURCE_DIR}/include/mach-o
 	-I${CMAKE_CURRENT_SOURCE_DIR}/dyld3/shared-cache -I${CMAKE_CURRENT_SOURCE_DIR}/dyld3
 	-I${CMAKE_CURRENT_SOURCE_DIR}/src -I${CMAKE_SOURCE_DIR}/src/external/darlingserver/include)
+# libdyld has its own __dyld section and _dyld_func_lookup (dyldLibSystemGlue.c), and so no dylib1.o
+set(DARLING_PPC_NO_START_FILE TRUE)
 add_circular(system_dyld FAT PPC PPC_STRICT
 	PPC_SOURCES ${dyld_ppc_sources}
 	PPC_OPTIONS ${dyld_ppc_options}
@@ -93,6 +95,7 @@ add_circular(system_dyld FAT PPC PPC_STRICT
 		platform
 		launch
 )
+unset(DARLING_PPC_NO_START_FILE)
 set_target_properties(system_dyld PROPERTIES
 	OUTPUT_NAME "dyld")
 set_property(TARGET system_dyld_obj APPEND_STRING PROPERTY
@@ -185,6 +188,7 @@ if (BUILD_TARGET_64BIT)
 endif (BUILD_TARGET_64BIT)
 
 make_fat(system_loader)
+
 
 install(TARGETS system_dyld DESTINATION libexec/darling/usr/lib/system)
 install(TARGETS system_loader DESTINATION libexec/darling/usr/lib)
