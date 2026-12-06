@@ -275,7 +275,12 @@ public:
         nodeBuffer.reserve(1024);
     }
     
+#if __ppc__ // GCC, which builds the ppc slice, has no blocks: the handler is any callable
+    template <typename Handler>
+    void forEachEntry(Handler handler) const {
+#else
     void forEachEntry(void (^handler)(const KeyT& key, const ValueT** values, uint64_t valuesCount)) const {
+#endif
         // Walk the top level nodes, skipping dupes
         for (const NodeEntryT& headNode : nodeBuffer) {
             NextNode nextNode = std::get<2>(headNode);

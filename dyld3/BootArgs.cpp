@@ -25,7 +25,11 @@
 #include <sys/sysctl.h>
 #include <TargetConditionals.h>
 
+#if __ppc__
+#include "dyld2ppc.h" // For internalInstall()
+#else
 #include "Loading.h" // For internalInstall()
+#endif
 #include "BootArgs.h"
 
 namespace dyld {

@@ -50,7 +50,23 @@
   #define CRSetCrashLogMessage2(x)
 #endif
 
+#if __ppc__
+// The 32-bit PowerPC dyld is dyld2 alone, built by GCC (no blocks): there is no shared cache, and the
+// writers that open its read-only data for patching have nothing to do.
+class DyldSharedCache {
+public:
+    typedef void (*DataConstLogFunc)(const char* format, ...) __attribute__((format(printf, 1, 2)));
+    struct DataConstLazyScopedWriter {
+        DataConstLazyScopedWriter(const DyldSharedCache*, mach_port_t, DataConstLogFunc) { }
+        void makeWriteable() { }
+    };
+    struct DataConstScopedWriter {
+        DataConstScopedWriter(const DyldSharedCache*, mach_port_t, DataConstLogFunc) { }
+    };
+};
+#else
 #include "DyldSharedCache.h"
+#endif
 #include "Map.h"
 #include "PointerAuth.h"
 
@@ -240,7 +256,11 @@ public:
 		void addTime(const char* name, uint64_t time);
 	};
 
+#if __ppc__
+	typedef void (*CoalesceNotifier)(const Symbol* implSym, const ImageLoader* implIn, const mach_header* implMh);
+#else
 	typedef void (^CoalesceNotifier)(const Symbol* implSym, const ImageLoader* implIn, const mach_header* implMh);
+#endif
 
     struct HashCString {
         static size_t hash(const char* v);
@@ -652,7 +672,9 @@ public:
 	void								setNeverUnload() { fNeverUnload = true; fLeaveMapped = true; }
 	void								setNeverUnloadRecursive();
 	
+#if !__ppc__
 	void								forEachReExportDependent( void (^callback)(const ImageLoader*, bool& stop)) const;
+#endif
 
 	bool								isReferencedDownward() { return fIsReferencedDownward; }
 

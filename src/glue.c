@@ -44,9 +44,11 @@
 #include <libkern/OSAtomic.h>
 #include <errno.h>
 #include <pthread.h>
+#if !__ppc__ // corecrypto has no ppc build
 #include <corecrypto/ccdigest.h>
 #include <corecrypto/ccsha1.h>
 #include <corecrypto/ccsha2.h>
+#endif
 
 #if TARGET_OS_SIMULATOR
 	#include "dyldSyscallInterface.h"

@@ -32,7 +32,12 @@
 
 #include "dyld2.h"
 #include "dyldSyscallInterface.h"
+#if __ppc__
+#include <mach-o/loader.h>
+#include <mach-o/reloc.h>
+#else
 #include "MachOAnalyzer.h"
+#endif
 #include "Tracing.h"
 
 // from libc.a
@@ -84,6 +89,79 @@ static void runDyldInitializers(int argc, const char* argv[], const char* envp[]
 #endif // DYLD_INITIALIZER_SUPPORT
 
 
+#if __ppc__
+//
+// The ppc dyld is dyld2 alone, linked in the classic format: no chained fixups, and the pointers that must move with
+// it are listed by its local relocations.
+//
+// the segment named `name`, or the first segment when it is NULL
+static const struct segment_command* findSegment(const macho_header* mh, const char* name)
+{
+	const struct load_command* cmd = (const struct load_command*)((const char*)mh + sizeof(macho_header));
+	for (uint32_t i = 0; i < mh->ncmds; ++i) {
+		if ( cmd->cmd == LC_SEGMENT ) {
+			const struct segment_command* seg = (const struct segment_command*)cmd;
+			if ( (name == NULL) || (strcmp(seg->segname, name) == 0) )
+				return seg;
+		}
+		cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
+	}
+	return NULL;
+}
+
+// how far the image is from the address it was linked at
+static uintptr_t imageSlide(const macho_header* mh)
+{
+	const struct segment_command* text = findSegment(mh, SEG_TEXT);
+	return (text != NULL) ? (uintptr_t)mh - text->vmaddr : 0;
+}
+
+static void rebaseDyld(const macho_header* dyldMH, const char* apple[])
+{
+	const uintptr_t slide = imageSlide(dyldMH);
+	if ( slide != 0 ) {
+		const struct segment_command* linkedit = findSegment(dyldMH, SEG_LINKEDIT);
+		const struct dysymtab_command* dysymtab = NULL;
+		const struct load_command* cmd = (const struct load_command*)((const char*)dyldMH + sizeof(macho_header));
+		for (uint32_t i = 0; i < dyldMH->ncmds; ++i) {
+			if ( cmd->cmd == LC_DYSYMTAB )
+				dysymtab = (const struct dysymtab_command*)cmd;
+			cmd = (const struct load_command*)((const char*)cmd + cmd->cmdsize);
+		}
+		if ( (linkedit != NULL) && (dysymtab != NULL) ) {
+			// relocation addresses are offsets from the first segment (the classic format of 32-bit images)
+			const struct segment_command* first = findSegment(dyldMH, NULL);
+			const uintptr_t relocBase = first->vmaddr + slide;
+			const struct relocation_info* relocs = (const struct relocation_info*)(linkedit->vmaddr + slide
+				+ dysymtab->locreloff - linkedit->fileoff);
+			for (uint32_t i = 0; i < dysymtab->nlocrel; ++i) {
+				uint32_t address;
+				uint32_t length;
+				uint32_t type;
+				if ( relocs[i].r_address & R_SCATTERED ) {
+					const struct scattered_relocation_info* sreloc = (const struct scattered_relocation_info*)&relocs[i];
+					address = sreloc->r_address;
+					length = sreloc->r_length;
+					type = sreloc->r_type;
+				}
+				else {
+					address = relocs[i].r_address;
+					length = relocs[i].r_length;
+					type = relocs[i].r_type;
+				}
+				// a pointer (length 2: four bytes); dyld's code is position independent and has no other kind
+				if ( (length == 2) && (type == GENERIC_RELOC_VANILLA) )
+					*(uintptr_t*)(relocBase + address) += slide;
+				else
+					__builtin_trap();
+			}
+		}
+	}
+
+	// now that rebasing done, initialize mach/syscall layer
+	mach_init(apple);
+}
+#else
 //
 // On disk, all pointers in dyld's DATA segment are chained together.
 // They need to be fixed up to be real pointers to run.
@@ -118,6 +196,7 @@ static void rebaseDyld(const dyld3::MachOLoaded* dyldMH)
         }
     });
 }
+#endif // __ppc__
 
 #ifdef DARLING
 extern "C" void sigexc_setup(void);
@@ -127,8 +206,13 @@ extern "C" void sigexc_setup(void);
 //  This is code to bootstrap dyld.  This work in normally done for a program by dyld and crt.
 //  In dyld we have to do this manually.
 //
+#if __ppc__
+uintptr_t start(const macho_header* appsMachHeader, int argc, const char* argv[],
+				const macho_header* dyldsMachHeader, uintptr_t* startGlue)
+#else
 uintptr_t start(const dyld3::MachOLoaded* appsMachHeader, int argc, const char* argv[],
 				const dyld3::MachOLoaded* dyldsMachHeader, uintptr_t* startGlue)
+#endif
 {
 
     // Emit kdebug tracepoint to indicate dyld bootstrap has started <rdar://46878536>
@@ -166,7 +250,11 @@ uintptr_t start(const dyld3::MachOLoaded* appsMachHeader, int argc, const char* 
 	_subsystem_init(apple);
 
 	// now that we are done bootstrapping dyld, call dyld's main
+#if __ppc__
+	uintptr_t appsSlide = imageSlide(appsMachHeader);
+#else
 	uintptr_t appsSlide = appsMachHeader->getSlide();
+#endif
 	return dyld::_main((macho_header*)appsMachHeader, appsSlide, argc, argv, envp, apple, startGlue);
 }
 

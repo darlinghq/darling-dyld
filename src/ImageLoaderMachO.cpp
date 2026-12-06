@@ -62,7 +62,11 @@ extern "C" void __darling_maxprot_record(unsigned long addr, unsigned long len, 
 #endif
 
 #include "ImageLoaderMachO.h"
+#if __ppc__
+#include "dyld2ppc.h"
+#else
 #include "ImageLoaderMachOCompressed.h"
+#endif
 #if SUPPORT_CLASSIC_MACHO
 #include "ImageLoaderMachOClassic.h"
 #endif
@@ -588,7 +592,11 @@ ImageLoader* ImageLoaderMachO::instantiateMainExecutable(const macho_header* mh,
 	sniffLoadCommands(mh, path, false, &compressed, &segCount, &libCount, context, &codeSigCmd, &encryptCmd);
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
+#if __ppc__
+		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+#else
 		return ImageLoaderMachOCompressed::instantiateMainExecutable(mh, slide, path, segCount, libCount, context);
+#endif
 	else
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateMainExecutable(mh, slide, path, segCount, libCount, context);
@@ -610,7 +618,11 @@ ImageLoader* ImageLoaderMachO::instantiateFromFile(const char* path, int fd, con
 	sniffLoadCommands((const macho_header*)firstPages, path, false, &compressed, &segCount, &libCount, context, &codeSigCmd, &encryptCmd);
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
+#if __ppc__
+		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+#else
 		return ImageLoaderMachOCompressed::instantiateFromFile(path, fd, firstPages, firstPagesSize, offsetInFat, lenInFat, info, segCount, libCount, codeSigCmd, encryptCmd, context);
+#endif
 	else
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromFile(path, fd, firstPages, firstPagesSize, offsetInFat, lenInFat, info, segCount, libCount, codeSigCmd, context);
@@ -631,7 +643,11 @@ ImageLoader* ImageLoaderMachO::instantiateFromCache(const macho_header* mh, cons
 	sniffLoadCommands(mh, path, true, &compressed, &segCount, &libCount, context, &codeSigCmd, &encryptCmd);
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
+#if __ppc__
+		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+#else
 		return ImageLoaderMachOCompressed::instantiateFromCache(mh, path, slide, info, segCount, libCount, context);
+#endif
 	else
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromCache(mh, path, slide, info, segCount, libCount, context);
@@ -651,7 +667,11 @@ ImageLoader* ImageLoaderMachO::instantiateFromMemory(const char* moduleName, con
 	sniffLoadCommands(mh, moduleName, false, &compressed, &segCount, &libCount, context, &sigcmd, &encryptCmd);
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
+#if __ppc__
+		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+#else
 		return ImageLoaderMachOCompressed::instantiateFromMemory(moduleName, mh, len, segCount, libCount, context);
+#endif
 	else
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromMemory(moduleName, mh, len, segCount, libCount, context);
@@ -2242,7 +2262,11 @@ bool ImageLoaderMachO::usablePrebinding(const LinkContext& context) const
 {
 	// dylibs in dyld cache do not need to be rebased or bound
 	// for chained fixups always pretend dylib is up to date, patch tables will be used later
+#if __ppc__ // there is no shared cache
+	if ( fInSharedCache && this->allDependentLibrariesAsWhenPreBound() ) {
+#else
 	if ( fInSharedCache && (this->allDependentLibrariesAsWhenPreBound() || context.dyldCache->header.builtFromChainedFixups) ) {
+#endif
 		// allow environment variables to disable prebinding
 		if ( context.bindFlat )
 			return false;

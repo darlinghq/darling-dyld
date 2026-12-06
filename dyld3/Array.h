@@ -87,6 +87,7 @@ protected:
 // If an Array<>.setInitialStorage() is used, the array may out live the stack space of the storage.
 // To allow cleanup to be done to array elements when the stack goes away, you can make a local
 // variable of ArrayFinalizer<>.
+#if !__ppc__ // GCC, which builds the ppc slice, has no blocks
 template <typename T>
 class VIS_HIDDEN ArrayFinalizer
 {
@@ -98,6 +99,7 @@ private:
     Array<T>&   _array;
     CleanUp     _handler;
 };
+#endif
 
 
 

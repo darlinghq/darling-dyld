@@ -184,6 +184,7 @@ void setNotifyMonitoringDyld(void (*func)(bool unloading, unsigned imageCount,
                                           const struct mach_header* loadAddresses[],
                                           const char* imagePaths[])) VIS_HIDDEN;
 
+#if !__ppc__ // GCC, which builds the ppc slice, has no blocks
 void withRemoteBuffer(task_t task, mach_vm_address_t remote_address, size_t remote_size, bool allow_truncation, kern_return_t *kr, void (^block)(void *buffer, size_t size)) __attribute__((visibility("hidden")));
 
 template<typename T>
@@ -193,6 +194,7 @@ VIS_HIDDEN void withRemoteObject(task_t task, mach_vm_address_t remote_address, 
         block(*reinterpret_cast<T *>(buffer));
     });
 }
+#endif
 
 
 #endif // _DYLD_PROCESS_INFO_INTERNAL_H_

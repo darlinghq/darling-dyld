@@ -407,6 +407,7 @@ uintptr_t ImageLoader::interposedAddress(const LinkContext& context, uintptr_t a
 }
 
 void ImageLoader::applyInterposingToDyldCache(const LinkContext& context) {
+#if !__ppc__ // the ppc dyld has no shared cache
 	if (!context.dyldCache)
 		return;
 	if (!context.dyldCache->header.builtFromChainedFixups)
@@ -461,6 +462,7 @@ void ImageLoader::applyInterposingToDyldCache(const LinkContext& context) {
 			});
 		});
 	}
+#endif
 }
 
 void ImageLoader::addDynamicInterposingTuples(const struct dyld_interpose_tuple array[], size_t count)
@@ -778,7 +780,10 @@ void ImageLoader::recursiveLoadLibraries(const LinkContext& context, bool prefli
 				// check found library version is compatible
 				// <rdar://problem/89200806> 0xFFFFFFFF is wildcard that matches any version
 				if ( (requiredLibInfo.info.minVersion != 0xFFFFFFFF) && (actualInfo.minVersion < requiredLibInfo.info.minVersion)
-						&& ((dyld3::MachOFile*)(dependentLib->machHeader()))->enforceCompatVersion() ) {
+#if !__ppc__ // ppc images are for Mac OS X 10.5 and earlier, which always check the version
+						&& ((dyld3::MachOFile*)(dependentLib->machHeader()))->enforceCompatVersion()
+#endif
+						) {
 					// record values for possible use by CrashReporter or Finder
 					dyld::throwf("Incompatible library version: %s requires version %d.%d.%d or later, but %s provides version %d.%d.%d",
 							this->getShortName(), requiredLibInfo.info.minVersion >> 16, (requiredLibInfo.info.minVersion >> 8) & 0xff, requiredLibInfo.info.minVersion & 0xff,
@@ -1054,7 +1059,7 @@ void ImageLoader::weakBind(const LinkContext& context)
 		// patcher when needed.
 		DyldSharedCache::DataConstLazyScopedWriter patcher(context.dyldCache, mach_task_self(), context.verboseMapping ? &dyld::log : nullptr);
 
-#if TARGET_OS_OSX
+#if TARGET_OS_OSX && !__ppc__ // ppc: the traditional algorithm, which needs no MachOAnalyzer
 	  // only do alternate algorithm for dlopen(). Use traditional algorithm for launch
 	  if ( !context.linkingMainExecutable ) {
 		  // Don't take the memory hit of weak defs on the launch path until we hit a dlopen with more weak symbols to bind
@@ -1955,6 +1960,7 @@ intptr_t ImageLoader::read_sleb128(const uint8_t*& p, const uint8_t* end)
 	return (intptr_t)result;
 }
 
+#if !__ppc__
 void ImageLoader::forEachReExportDependent( void (^callback)(const ImageLoader*, bool& stop)) const
 {
 	bool stop = false;
@@ -1968,6 +1974,7 @@ void ImageLoader::forEachReExportDependent( void (^callback)(const ImageLoader*,
 			break;
 	}
 }
+#endif
 
 
 VECTOR_NEVER_DESTRUCTED_IMPL(ImageLoader::InterposeTuple);
