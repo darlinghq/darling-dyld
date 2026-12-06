@@ -794,7 +794,7 @@ void ImageLoaderMachO::parseLoadCmds(const LinkContext& context)
 				{
 					const struct macho_segment_command* seg = (struct macho_segment_command*)cmd;
 					const bool isTextSeg = (strcmp(seg->segname, "__TEXT") == 0);
-		#if __i386__ && TARGET_OS_OSX
+		#if (__i386__ || __ppc__) && TARGET_OS_OSX // the Objective-C runtime of the old ABI
 					const bool isObjCSeg = (strcmp(seg->segname, "__OBJC") == 0);
 					if ( isObjCSeg )
 						fNotifyObjC = true;
@@ -818,7 +818,7 @@ void ImageLoaderMachO::parseLoadCmds(const LinkContext& context)
 						else if ( isTextSeg && (strcmp(sect->sectname, "__unwind_info") == 0) )
 							fUnwindInfoSectionOffset = (uint32_t)((uint8_t*)sect - fMachOData);
 
-		#if __i386__ && TARGET_OS_OSX
+		#if (__i386__ || __ppc__) && TARGET_OS_OSX // the Objective-C runtime of the old ABI
 						else if ( isObjCSeg ) {
 							if ( strcmp(sect->sectname, "__image_info") == 0 ) {
 								const uint32_t* imageInfo = (uint32_t*)(sect->addr + fSlide);
