@@ -15,6 +15,17 @@
 #include <mach-o/dyld_priv.h>
 #include <string.h>
 #include <uuid/uuid.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <malloc/malloc.h>
+#include <mach/mach.h>
+
+#include "dyldLibSystemInterface.h"
+
+extern int __cxa_atexit(void (*func)(void *), void *arg, void *dso);
+extern void __cxa_finalize(const void *dso);
+extern void __cxa_finalize_ranges(const struct __cxa_range_t ranges[], int count);
 
 extern int _dyld_func_lookup(const char *dyld_func_name, void **address);
 
@@ -327,11 +338,104 @@ uint32_t dyld_get_program_sdk_version(void)
 }
 
 /*
- * The parts of libSystem's initialization and fork sequence that are libdyld's. This client keeps no state and no lock
- * of its own: dyld2 locks itself. The forked child tells dyld, which resets its state for the new process.
+ * The helpers libSystem gives dyld (dyldLibSystemInterface.h) once it is initialized: dyld runs the initializers of other
+ * images only after it has them, and takes its global lock, the dlerror() buffers, malloc and the termination routines
+ * from them.
+ */
+static pthread_mutex_t global_dyld_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+
+static void acquire_global_dyld_lock(void)
+{
+	pthread_mutex_lock(&global_dyld_lock);
+}
+
+static void release_global_dyld_lock(void)
+{
+	pthread_mutex_unlock(&global_dyld_lock);
+}
+
+// dlerror()'s message, one per thread, freed when the thread ends
+struct dlerror_buffer {
+	size_t size;
+	char message[];
+};
+static pthread_key_t dlerror_key;
+static bool dlerror_key_created;
+
+// called with the global dyld lock held, so the key is created once
+static char *thread_buffer_for_dlerror(size_t size_required)
+{
+	if (!dlerror_key_created) {
+		pthread_key_create(&dlerror_key, free);
+		dlerror_key_created = true;
+	}
+	const size_t size = size_required < 256 ? 256 : size_required;
+	struct dlerror_buffer *buffer = pthread_getspecific(dlerror_key);
+	if (buffer != NULL && buffer->size < size_required) {
+		free(buffer);
+		buffer = NULL;
+	}
+	if (buffer == NULL) {
+		buffer = malloc(sizeof(*buffer) + size);
+		if (buffer == NULL)
+			return NULL;
+		buffer->size = size;
+		pthread_setspecific(dlerror_key, buffer);
+	}
+	return buffer->message;
+}
+
+static bool has_thread_buffer_for_dlerror(void)
+{
+	return dlerror_key_created && pthread_getspecific(dlerror_key) != NULL;
+}
+
+// whether launchd manages the process: the ppc slice of liblaunch has no vproc interface to ask, so no (as for DriverKit)
+static bool is_launchd_owned(void)
+{
+	return false;
+}
+
+static void no_shared_cache(void)
+{
+	// there is no shared cache on ppc
+}
+
+static struct LibSystemHelpers helpers = {
+	.version = 13,
+	.acquireGlobalDyldLock = acquire_global_dyld_lock,
+	.releaseGlobalDyldLock = release_global_dyld_lock,
+	.getThreadBufferFor_dlerror = thread_buffer_for_dlerror,
+	.malloc = malloc,
+	.free = free,
+	.cxa_atexit = __cxa_atexit,
+	.dyld_shared_cache_missing = no_shared_cache,
+	.dyld_shared_cache_out_of_date = no_shared_cache,
+	.pthread_key_create = pthread_key_create,
+	.pthread_setspecific = pthread_setspecific,
+	.malloc_size = malloc_size,
+	.pthread_getspecific = pthread_getspecific,
+	.cxa_finalize = __cxa_finalize,
+	// ppc programs start with LC_UNIXTHREAD: dyld jumps to their start, which calls exit() itself
+	.startGlueToCallExit = NULL,
+	.hasPerThreadBufferFor_dlerror = has_thread_buffer_for_dlerror,
+	.isLaunchdOwned = is_launchd_owned,
+	.vm_alloc = vm_allocate,
+	.mmap = mmap,
+	.cxa_finalize_ranges = __cxa_finalize_ranges,
+};
+
+/*
+ * The parts of libSystem's initialization and fork sequence that are libdyld's: the initializer hands dyld the helpers
+ * above. The forked child tells dyld, which resets its state for the new process.
  */
 void _dyld_initializer(void)
 {
+	static void *cache;
+	void (*register_helpers)(struct LibSystemHelpers *) =
+		(void (*)(struct LibSystemHelpers *))dyld_function("__dyld_register_thread_helpers", &cache);
+	if (register_helpers != NULL)
+		register_helpers(&helpers);
 }
 
 void _dyld_atfork_prepare(void)
