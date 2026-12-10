@@ -49,10 +49,35 @@ static std::vector<uint8_t> slideInfo(const std::vector<uint16_t>& starts, uint6
 static uint64_t at(const std::vector<uint8_t>& content, uint64_t offset) { uint64_t v; memcpy(&v, content.data() + offset, 8); return v; }
 static void put(std::vector<uint8_t>& content, uint64_t offset, uint64_t v) { memcpy(content.data() + offset, &v, 8); }
 
-static const char* rebase(std::vector<uint8_t>& content, const std::vector<uint8_t>& info, dyld_split_rebase_stats* stats)
+static const char* rebase(std::vector<uint8_t>& content, const std::vector<uint8_t>& info, dyld_split_rebase_stats* stats,
+                          const dyld_split_signer* signer = nullptr)
 {
     memset(stats, 0, sizeof *stats);
-    return dyld_split_rebase_v5(content.data(), content.size(), kRegion, kRegionSize, info.data(), info.size(), stats);
+    return dyld_split_rebase_v5(content.data(), content.size(), kRegion, kRegionSize, info.data(), info.size(), signer, stats);
+}
+
+// Not a signature: it records what the helper asked to have signed and returns a value that carries every argument, so
+// the result of each call can be told apart from the others. Only a real PAC instruction signs, see tests/split-cache-mapper.py.
+struct Call { uint64_t target; void* location; bool addrDiv; uint16_t diversity; uint8_t key; };
+struct Recorder { std::vector<Call> calls; uint64_t failAtCall = ~0ULL; };
+static uint64_t modelSigned(const Call& c)
+{
+    return c.target ^ ((uint64_t)c.key << 60) ^ ((uint64_t)c.addrDiv << 59) ^ ((uint64_t)c.diversity << 40) ^ (uint64_t)(uintptr_t)c.location;
+}
+static const char* record(void* context, uint64_t target, void* location, bool addrDiv, uint16_t diversity, uint8_t key, uint64_t* result)
+{
+    Recorder* r = (Recorder*)context;
+    if ( r->calls.size() == r->failAtCall )
+        return "recorder refused";
+    r->calls.push_back({ target, location, addrDiv, diversity, key });
+    *result = modelSigned(r->calls.back());
+    return nullptr;
+}
+
+// raw authenticated entry with every field spelled out
+static uint64_t authEntry(uint64_t runtimeOffset, uint64_t diversity, uint64_t addrDiv, uint64_t keyIsData, uint64_t next)
+{
+    return runtimeOffset | (diversity << 34) | (addrDiv << 50) | (keyIsData << 51) | (next << 52) | (1ULL << 63);
 }
 
 int main()
@@ -134,7 +159,7 @@ int main()
         std::vector<uint8_t> info = slideInfo({ 0x10, DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE, (uint16_t)(kPage - 8) }, valueAdd);
         CHECK(rebase(content, info, &stats) == nullptr);
         CHECK(at(content, 0x10) == ((valueAdd + 0x5000) | (0x12ULL << 56)));
-        CHECK(at(content, 0x20) == at(before, 0x20));                // authenticated: untouched
+        CHECK(at(content, 0x20) == at(before, 0x20));                // authenticated, no signer: untouched
         CHECK(at(content, 0x28) == valueAdd + 0x7000);
         CHECK(at(content, 2 * kPage + (kPage - 8)) == ((valueAdd + 0x1000) | (0xFFULL << 56)));
         CHECK(stats.pagesWithChains == 2 && stats.plainRebased == 3 && stats.authLeftAlone == 1);
@@ -191,12 +216,103 @@ int main()
         put(content, 0, plain(0x1000, 0, 0));                        // value_add below the region
         CHECK_ERROR(rebase(content, slideInfo({ 0 }, kRegion - 0x2000), &stats), "split cache slide info target lies outside the cache region");
     }
-    // an authenticated entry is never range-checked or changed here, and ends the walk like any other
+    // without a signer an authenticated entry is never range-checked or changed, and ends the walk like any other
     {
         std::vector<uint8_t> content(kPage, 0);
         put(content, 0, auth(0x3FFFFFFFFULL, 0, 0));
         const uint64_t before = at(content, 0);
         CHECK(rebase(content, slideInfo({ 0 }, valueAdd), &stats) == nullptr && at(content, 0) == before && stats.authLeftAlone == 1);
+    }
+
+    // ---- signing: a recording signer stands in for the PAC instructions
+    {
+        // all four combinations of key and address diversity, with the two extreme diversities, chained in one page
+        struct Want { uint64_t diversity, addrDiv, keyIsData; uint8_t key; };
+        const Want wants[8] = { { 0, 0, 0, 0 }, { 0xFFFF, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0xFFFF, 1, 0, 0 },
+                                { 0, 0, 1, 2 }, { 0xFFFF, 0, 1, 2 }, { 0, 1, 1, 2 }, { 0xFFFF, 1, 1, 2 } };
+        std::vector<uint8_t> content(kPage, 0xEE);
+        for (uint64_t i = 0; i != 8; ++i)
+            put(content, 0x40 + 8 * i, authEntry(0x1000 * (i + 1), wants[i].diversity, wants[i].addrDiv, wants[i].keyIsData, i == 7 ? 0 : 1));
+        Recorder r;
+        const dyld_split_signer signer = { record, &r };
+        CHECK(rebase(content, slideInfo({ 0x40 }, valueAdd), &stats, &signer) == nullptr);
+        CHECK(r.calls.size() == 8 && stats.authSigned == 8 && stats.authLeftAlone == 0 && stats.plainRebased == 0 && stats.pagesWithChains == 1);
+        for (uint64_t i = 0; i != r.calls.size(); ++i) {
+            const Call& c = r.calls[i];
+            CHECK(c.target == valueAdd + 0x1000 * (i + 1));                      // value_add + runtimeOffset
+            CHECK(c.location == content.data() + 0x40 + 8 * i);                  // the slot itself, for the address blend
+            CHECK(c.addrDiv == (wants[i].addrDiv != 0) && c.diversity == wants[i].diversity && c.key == wants[i].key);
+            CHECK(at(content, 0x40 + 8 * i) == modelSigned(c));                  // what the signer returned is what is stored
+        }
+        CHECK(at(content, 0x38) == 0xEEEEEEEEEEEEEEEEULL && at(content, 0x80) == 0xEEEEEEEEEEEEEEEEULL);
+    }
+    // plain and authenticated entries mixed: each takes its own path and the chain continues past both; the fields of
+    // an authenticated entry that sit where a plain one has high8 never reach a plain pointer or the key
+    {
+        std::vector<uint8_t> content(kPage, 0);
+        put(content, 0x10, plain(0x5000, 0x12, 1));
+        put(content, 0x18, authEntry(0x6000, 0xFFFF, 1, 1, 1));              // bits 34..51 all set: not a high8, not a next
+        put(content, 0x20, plain(0x7000, 0xFF, 0));
+        Recorder r;
+        const dyld_split_signer signer = { record, &r };
+        CHECK(rebase(content, slideInfo({ 0x10 }, valueAdd), &stats, &signer) == nullptr);
+        CHECK(at(content, 0x10) == ((valueAdd + 0x5000) | (0x12ULL << 56)) && at(content, 0x20) == ((valueAdd + 0x7000) | (0xFFULL << 56)));
+        CHECK(r.calls.size() == 1 && r.calls[0].target == valueAdd + 0x6000 && r.calls[0].key == 2 && r.calls[0].diversity == 0xFFFF && r.calls[0].addrDiv);
+        CHECK(stats.plainRebased == 2 && stats.authSigned == 1);
+    }
+    // the largest runtimeOffset that still lies in the region, and the first one that does not: the signer is not asked
+    {
+        std::vector<uint8_t> content(kPage, 0);
+        Recorder r;
+        const dyld_split_signer signer = { record, &r };
+        put(content, 0, authEntry(kRegionSize, 0, 0, 0, 0));                 // one past the end is allowed, like for a plain entry
+        CHECK(rebase(content, slideInfo({ 0 }, kRegion), &stats, &signer) == nullptr && r.calls.size() == 1 && r.calls[0].target == kRegion + kRegionSize);
+        r.calls.clear();
+        put(content, 0, authEntry(kRegionSize + 1, 0, 0, 0, 0));
+        CHECK_ERROR(rebase(content, slideInfo({ 0 }, kRegion), &stats, &signer), "split cache slide info target lies outside the cache region");
+        CHECK(r.calls.empty() && at(content, 0) == authEntry(kRegionSize + 1, 0, 0, 0, 0));
+        put(content, 0, authEntry(0x3FFFFFFFFULL, 0, 0, 0, 0));              // all 34 bits
+        CHECK_ERROR(rebase(content, slideInfo({ 0 }, valueAdd), &stats, &signer), "split cache slide info target lies outside the cache region");
+        put(content, 0, authEntry(0x10, 0, 0, 0, 0));
+        CHECK_ERROR(rebase(content, slideInfo({ 0 }, 0xFFFFFFFFFFFFFFF8ULL), &stats, &signer), "split cache slide info target overflows");
+        CHECK(r.calls.empty());
+    }
+    // a signer that refuses stops the walk at that entry: nothing after it is touched, the error is the signer's own
+    {
+        std::vector<uint8_t> content(kPage, 0);
+        put(content, 0, authEntry(0x1000, 1, 0, 0, 1));
+        put(content, 8, authEntry(0x2000, 2, 0, 0, 1));
+        put(content, 16, plain(0x3000, 0, 0));
+        Recorder r;
+        r.failAtCall = 1;
+        const dyld_split_signer signer = { record, &r };
+        CHECK_ERROR(rebase(content, slideInfo({ 0 }, valueAdd), &stats, &signer), "recorder refused");
+        CHECK(r.calls.size() == 1 && stats.authSigned == 1 && at(content, 8) == authEntry(0x2000, 2, 0, 0, 1) && at(content, 16) == plain(0x3000, 0, 0));
+    }
+    // without authenticated entries the signer is never called, and a null signer still counts them
+    {
+        std::vector<uint8_t> content(kPage, 0);
+        put(content, 0, plain(0x1000, 0, 0));
+        Recorder r;
+        const dyld_split_signer signer = { record, &r };
+        CHECK(rebase(content, slideInfo({ 0 }, valueAdd), &stats, &signer) == nullptr && r.calls.empty() && stats.authSigned == 0);
+    }
+
+    // ---- the host check on an auxiliary vector (AT_HWCAP = 16, HWCAP_PACA = bit 30)
+    {
+        const char* none = "split cache has authenticated pointers but the host has no pointer authentication (HWCAP_PACA is not set)";
+        const char* missing = "split cache has authenticated pointers but the host auxiliary vector has no AT_HWCAP";
+        const uint64_t paca[] = { 33, 0x1000, 16, 1ULL << 30, 0, 0 };
+        const uint64_t others[] = { 16, ~(1ULL << 30), 0, 0 };
+        const uint64_t bit29[] = { 16, 1ULL << 29, 0, 0 };
+        const uint64_t late[] = { 0, 0, 16, 1ULL << 30 };                    // AT_NULL ends the vector before the entry
+        const uint64_t beyond[] = { 33, 1, 16, 1ULL << 30 };                 // an entry past entryCount is never read
+        CHECK(dyld_split_auxv_pointer_auth_error(paca, 3) == nullptr);
+        CHECK_ERROR(dyld_split_auxv_pointer_auth_error(others, 2), none);
+        CHECK_ERROR(dyld_split_auxv_pointer_auth_error(bit29, 2), none);
+        CHECK_ERROR(dyld_split_auxv_pointer_auth_error(late, 2), missing);
+        CHECK_ERROR(dyld_split_auxv_pointer_auth_error(beyond, 1), missing);
+        CHECK_ERROR(dyld_split_auxv_pointer_auth_error(paca, 0), missing);
     }
 
     if ( failures == 0 )

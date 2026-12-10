@@ -8,6 +8,12 @@ the counts, every slot value and the protections the generator's manifest lists,
 malformed one must be refused with the expected message; so must a region that is already occupied. The cache maps at its
 own address (0x180000000), which must be free in the test process, and the host page size must be at most 16 KiB.
 
+Authenticated entries are tested in both modes. Left alone (kSplitCacheAuthLeaveAlone) they must keep their on-disk word. Signed
+(the default) every authenticated slot is checked by a forked child that authenticates it with the PAC instructions (autia/autda,
+with a modifier built here from the manifest, not by the code under test) and must get back exactly the target; wrong modifiers and
+wrong keys must be rejected. That part runs only on an arm64 host whose CPU has pointer authentication, and says SKIP otherwise.
+The host check of the auxiliary vector is run on fabricated vectors. No key is ever set or changed.
+
 Usage: python3 -I tests/split-cache-mapper.py [checkout]
 """
 import os
@@ -23,10 +29,11 @@ src = open(f"{root}/dyld3/SharedCacheRuntime.cpp").read()
 generator = open(f"{root}/tests/gen-split-cache-fixture.py").read()
 reservation = re.search(r"^class DarlingCacheReservation \{.*?^\};", src, re.S | re.M)
 mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif // DARLING$)", src, re.S | re.M)
-stats = re.search(r"^struct SplitCacheMapStats \{.*?^\};", open(f"{root}/dyld3/SharedCacheRuntime.h").read(), re.S | re.M)
+stats = re.search(r"^enum SplitCacheAuthMode \{.*?^struct SplitCacheMapStats \{.*?^\};", open(f"{root}/dyld3/SharedCacheRuntime.h").read(), re.S | re.M)
+sign_pointer = re.search(r"^#if !__has_feature\(ptrauth_calls\).*?^uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}", open(f"{root}/dyld3/MachOLoaded.cpp").read(), re.S | re.M)
 variants = re.search(r"^VARIANTS = \[(.*?)\]", generator, re.S | re.M)
-if not (reservation and mapper and stats and variants):
-    sys.exit("FAIL: the code to test was not found in dyld3/SharedCacheRuntime.cpp or tests/gen-split-cache-fixture.py")
+if not (reservation and mapper and stats and variants and sign_pointer):
+    sys.exit("FAIL: the code to test was not found in dyld3/SharedCacheRuntime.cpp, dyld3/MachOLoaded.cpp or tests/gen-split-cache-fixture.py")
 
 # What a variant of the generator must do: None = map, else a part of the error message. The variants that only break what
 # the legacy preflight checks (the code signature) are not looked at by this function and map.
@@ -59,6 +66,9 @@ EXPECT = {
     "target_outside_region": "target lies outside the cache region",
     "bad_page_size": "invalid page size",
 }
+# Refused only when authenticated entries are signed: leaving them alone never computes their target.
+EXPECT_SIGNING = {"auth_target_outside_region": "target lies outside the cache region"}
+EXPECT["auth_target_outside_region"] = None
 if set(EXPECT) != set(re.findall(r'"([a-z_0-9]+)"', variants.group(1))):
     sys.exit("FAIL: EXPECT and the generator's VARIANTS differ")
 
@@ -97,7 +107,15 @@ harness = r'''
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
+#include <assert.h>
 #include "dyld_cache_split.h"
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
 #define VM_PROT_READ 1
 #define VM_PROT_WRITE 2
 #define VM_PROT_EXECUTE 4
@@ -106,25 +124,68 @@ struct DyldSharedCache { dyld_cache_header header; };
 namespace dyld { void log(const char* format, ...) __attribute__((format(printf, 1, 2))); void log(const char* format, ...) { va_list a; va_start(a, format); vprintf(format, a); va_end(a); } }
 namespace dyld3 {
 struct SharedCacheLoadInfo { const DyldSharedCache* loadAddress; long slide; const char* errorMessage; char path[256]; };
-static inline int open(const char* p, int f, int m) { return ::open(p, f, m); }
+// SPLIT_TEST_AUXV stands in for the host's auxiliary vector, so that hosts with and without pointer authentication can be simulated.
+static inline int open(const char* p, int f, int m) { const char* fake = getenv("SPLIT_TEST_AUXV"); return ::open((fake != nullptr && strcmp(p, "/proc/self/auxv") == 0) ? fake : p, f, m); }
 static inline bool cacheRangeContains(uint64_t s, uint64_t l, uint64_t a, uint64_t z) { return dyld_cache_range_contains(s, l, a, z); }
+struct MachOLoaded { struct ChainedFixupPointerOnDisk { struct Arm64e { static uint64_t signPointer(uint64_t, void*, bool, uint16_t, uint8_t); }; }; };
+''' + sign_pointer.group(0) + r'''
 ''' + stats.group(0) + "\n" + reservation.group(0) + "\n" + mapper.group(0) + r'''
-bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*);
+bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode);
 }
-// argv: cache path, manifest path, optional "occupy" (something already lives in the region). Prints "error=<message>", or the
-// counts, the load address and path, the permissions of the mappings in the region and the number of words checked and wrong.
+
+#if defined(__aarch64__)
+// AUTIA / AUTDA x0, x1 as raw words, written here and not taken from the code under test. Without FPAC a wrong signature
+// gives a poisoned pointer, with FPAC the instruction traps: the child process turns both into "rejected".
+static bool authenticates(uint64_t value, uint64_t modifier, bool data, uint64_t expected)
+{
+    fflush(stdout);
+    const pid_t child = fork();
+    if ( child == 0 ) {
+        register uint64_t r0 __asm__("x0") = value;
+        register uint64_t r1 __asm__("x1") = modifier;
+        if ( data )
+            __asm__ volatile(".inst 0xDAC11820" : "+r"(r0) : "r"(r1));
+        else
+            __asm__ volatile(".inst 0xDAC11020" : "+r"(r0) : "r"(r1));
+        _exit(r0 == expected ? 0 : 1);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
+// argv: cache path, manifest path, mode, optional "occupy" (something already lives in the region). The modes: "leave" maps
+// with kSplitCacheAuthLeaveAlone, "sign" with the default, "probe" only prints whether this CPU has pointer authentication
+// (asked of the kernel here, not of the code under test). Prints "error=<message>" and whether the region is still free, or the
+// counts, the load address and path, the permissions of the mappings in the region, the number of words checked and wrong,
+// and, when signing, how many authenticated slots accepted their own modifier and how many wrong ones were rejected.
 int main(int argc, char** argv)
 {
-    if ( argc > 3 && mmap((void*)0x180000000ULL, 0x4000, PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED )
+    if ( strcmp(argv[3], "probe") == 0 ) {
+#if defined(__aarch64__)
+        printf("pac=%d\n", (getauxval(AT_HWCAP) & (1UL << 30)) != 0);
+#else
+        printf("pac=0\n");
+#endif
+        return 0;
+    }
+    const bool signing = strcmp(argv[3], "sign") == 0;
+    if ( argc > 4 && mmap((void*)0x180000000ULL, 0x4000, PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED )
         return 2;
     dyld3::SharedCacheLoadInfo info;
     dyld3::SplitCacheMapStats stats;
-    if ( !dyld3::mapSplitCachePrivate(argv[1], true, &info, &stats) ) {
+    if ( !dyld3::mapSplitCachePrivate(argv[1], true, &info, &stats, signing ? dyld3::kSplitCacheAuthSign : dyld3::kSplitCacheAuthLeaveAlone) ) {
         printf("error=%s\n", info.errorMessage ? info.errorMessage : "(none)");
+        if ( signing ) {
+            void* probe = mmap((void*)0x180000000ULL, 0x4000, PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
+            printf("region_free=%d\n", probe != MAP_FAILED);
+        }
         return 1;
     }
     printf("stats files=%u mappings=%u pages=%llu plain=%llu auth=%llu\n", stats.files, stats.mappings, (unsigned long long)stats.rebase.pagesWithChains,
-           (unsigned long long)stats.rebase.plainRebased, (unsigned long long)stats.rebase.authLeftAlone);
+           (unsigned long long)stats.rebase.plainRebased, (unsigned long long)(stats.rebase.authLeftAlone + stats.rebase.authSigned));
+    printf("auth signed=%llu left=%llu\n", (unsigned long long)stats.rebase.authSigned, (unsigned long long)stats.rebase.authLeftAlone);
     printf("load=%p path=%s\n", (const void*)info.loadAddress, info.path);
     FILE* maps = fopen("/proc/self/maps", "r");
     char line[512];
@@ -136,15 +197,48 @@ int main(int argc, char** argv)
     }
     FILE* f = fopen(argv[2], "r");
     char kind[16];
-    unsigned long long address, value;
-    unsigned wrong = 0, checked = 0;
+    unsigned long long address, value, target;
+    unsigned addrDiv, keyIsData, diversity;
+    unsigned wrong = 0, checked = 0, accepted = 0, own = 0, rejected = 0, wrongTrials = 0;
     while ( fgets(line, sizeof line, f) ) {
         if ( sscanf(line, "%15s %llx %llx", kind, &address, &value) == 3 && (strcmp(kind, "expect") == 0 || strcmp(kind, "untouched") == 0) ) {
             ++checked;
             wrong += *(const uint64_t*)address != value;
         }
+        else if ( sscanf(line, "auth %llx %llx %llx %u %u %x", &address, &value, &target, &addrDiv, &keyIsData, &diversity) == 6 ) {
+            ++checked;
+            if ( !signing ) {
+                wrong += *(const uint64_t*)address != value;
+                continue;
+            }
+#if defined(__aarch64__)
+            const uint64_t signedValue = *(const uint64_t*)address;
+            // the modifier, built here: the diversity, with the slot address below it when address diversity is on
+            const uint64_t slot = (address & 0x0000FFFFFFFFFFFFULL) | ((uint64_t)diversity << 48);
+            const uint64_t modifier = addrDiv ? slot : diversity;
+            ++own;
+            if ( authenticates(signedValue, modifier, keyIsData, target) )
+                ++accepted;
+            else
+                ++wrong;
+            // each of these must be refused: another diversity, the blend the entry did not ask for or the one it asked
+            // for left out, the slot's neighbour, the other key
+            const uint64_t blendedWrong = addrDiv ? (uint64_t)diversity : slot;
+            const uint64_t trials[4][2] = { { modifier ^ 0x5A5A, keyIsData }, { blendedWrong, keyIsData },
+                                            { addrDiv ? (((address + 8) & 0x0000FFFFFFFFFFFFULL) | ((uint64_t)diversity << 48)) : modifier ^ 1, keyIsData },
+                                            { modifier, !keyIsData } };
+            for (const auto& trial : trials) {
+                ++wrongTrials;
+                rejected += !authenticates(signedValue, trial[0], trial[1] != 0, target);
+            }
+#else
+            ++wrong;
+#endif
+        }
     }
     printf("words checked=%u wrong=%u\n", checked, wrong);
+    if ( signing )
+        printf("pac own accepted=%u/%u wrong rejected=%u/%u\n", accepted, own, rejected, wrongTrials);
     return wrong != 0;
 }
 '''
@@ -162,8 +256,9 @@ def generate(directory, *args):
     subprocess.run([sys.executable, "-I", f"{root}/tests/gen-split-cache-fixture.py", directory, *args], check=True, capture_output=True)
 
 
-def run(tmp, fixture, *extra):
-    return subprocess.run([f"{tmp}/harness", f"{fixture}/cache", f"{fixture}/manifest.txt", *extra], capture_output=True, text=True)
+def run(tmp, fixture, *extra, mode="leave", env=None):
+    return subprocess.run([f"{tmp}/harness", f"{fixture}/cache", f"{fixture}/manifest.txt", mode, *extra], capture_output=True, text=True,
+                          env={**os.environ, **(env or {})})
 
 
 # The protections the valid variants must end up with, by mapping start (the generator's pages are 16 KiB): the main
@@ -189,7 +284,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         if message is not None:
             check(out.returncode == 1 and "error=split cache" in out.stdout and message in out.stdout, f"{variant}: refused with '{message}' ({out.stdout.strip()})")
             continue
-        expected_words = len(re.findall(r"^(?:expect|untouched) ", manifest, re.M))
+        expected_words = len(re.findall(r"^(?:expect|untouched|auth) ", manifest, re.M))
         expected_stats = re.search(r"^stats (.*)$", manifest, re.M).group(1)
         maps = dict((int(a, 16), p) for a, p in re.findall(r"^maps ([0-9a-f]+) (\S+)$", out.stdout, re.M))
         ok = (out.returncode == 0 and f"stats {expected_stats}\n" in out.stdout and f"words checked={expected_words} wrong=0\n" in out.stdout and expected_words > 0
@@ -235,7 +330,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         os.makedirs(long_dir)
         for f in os.listdir(fixture):
             shutil.copy(f"{fixture}/{f}", long_dir)
-        out = subprocess.run([f"{tmp}/harness", f"{long_dir}/cache", f"{fixture}/manifest.txt"], capture_output=True, text=True)
+        out = subprocess.run([f"{tmp}/harness", f"{long_dir}/cache", f"{fixture}/manifest.txt", "leave"], capture_output=True, text=True)
         check(out.returncode == 1 and message in out.stdout, f"{name} ({length} characters) is refused ({out.stdout.strip()})")
 
     fixture = f"{tmp}/sub_missing"
@@ -248,6 +343,65 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     generate(fixture)
     out = run(tmp, fixture, "occupy")
     check(out.returncode == 1 and "could not reserve unoccupied private shared cache region" in out.stdout, f"an occupied region is refused ({out.stdout.strip()})")
+
+    # ---- signing the authenticated entries with this process's own keys
+    pac = "pac=1" in subprocess.run([f"{tmp}/harness", "-", "-", "probe"], capture_output=True, text=True).stdout
+    arm64 = os.uname().machine in ("aarch64", "arm64")
+    print(f"host: {os.uname().machine}, pointer authentication {'present' if pac else 'absent'}")
+
+    # a target outside the region is refused before anything is signed, on every host
+    for variant, message in EXPECT_SIGNING.items():
+        fixture = f"{tmp}/sign_{variant}"
+        generate(fixture, "--variant", variant)
+        out = run(tmp, fixture, mode="sign")
+        check(out.returncode == 1 and message in out.stdout and "region_free=1" in out.stdout, f"signing {variant}: refused with '{message}', region released ({out.stdout.strip()})")
+
+    # the host check, on fabricated auxiliary vectors (AT_HWCAP is 16, HWCAP_PACA bit 30); arm64 hosts only, as elsewhere signing is refused outright
+    def auxv(name, *words):
+        path = f"{tmp}/{name}.auxv"
+        open(path, "wb").write(struct.pack(f"<{len(words)}Q", *words))
+        return path
+    fixture = f"{tmp}/sign_valid"
+    generate(fixture)
+    if arm64:
+        no_pac = "host has no pointer authentication (HWCAP_PACA is not set)"
+        for name, env, message in (
+            ("auxv without PACA", {"SPLIT_TEST_AUXV": auxv("nopac", 33, 0x1000, 16, 0xFF | (1 << 29), 0, 0)}, no_pac),
+            ("auxv without AT_HWCAP", {"SPLIT_TEST_AUXV": auxv("nohwcap", 33, 0x1000, 0, 0)}, "host auxiliary vector has no AT_HWCAP"),
+            ("empty auxv", {"SPLIT_TEST_AUXV": auxv("empty")}, "host auxiliary vector has no AT_HWCAP"),
+            ("auxv cut inside an entry", {"SPLIT_TEST_AUXV": auxv("cut", 33, 0x1000, 16)}, "host auxiliary vector has no AT_HWCAP"),
+            ("missing auxv", {"SPLIT_TEST_AUXV": f"{tmp}/nonexistent.auxv"}, "host auxiliary vector cannot be opened"),
+        ):
+            out = run(tmp, fixture, mode="sign", env=env)
+            check(out.returncode == 1 and f"error=split cache has authenticated pointers but the {message}" in out.stdout and "region_free=1" in out.stdout,
+                  f"{name}: signing is refused and the region released ({out.stdout.strip()})")
+        # leaving them alone needs no pointer authentication, whatever the vector says
+        out = run(tmp, fixture, mode="leave", env={"SPLIT_TEST_AUXV": auxv("nopac2", 16, 0)})
+        check(out.returncode == 0 and "wrong=0" in out.stdout, "leaving authenticated entries alone ignores the host's pointer authentication")
+    else:
+        out = run(tmp, fixture, mode="sign")
+        check(out.returncode == 1 and "pointer authentication needs an arm64 host" in out.stdout and "region_free=1" in out.stdout, f"signing is refused on a host that is not arm64 ({out.stdout.strip()})")
+
+    if not pac:
+        print("SKIP signing tests that execute the PAC instructions: this host has no pointer authentication")
+        if arm64:
+            out = run(tmp, fixture, mode="sign")
+            check(out.returncode == 1 and "HWCAP_PACA is not set" in out.stdout, f"signing is refused on this arm64 host without pointer authentication ({out.stdout.strip()})")
+    for variant in ("valid", "data_second_mapping") if pac else ():
+        fixture = f"{tmp}/sign_{variant}"
+        generate(fixture, "--variant", variant)
+        manifest = open(f"{fixture}/manifest.txt").read()
+        expected_words = len(re.findall(r"^(?:expect|untouched|auth) ", manifest, re.M))
+        expected_auth = len(re.findall(r"^auth ", manifest, re.M))
+        out = run(tmp, fixture, mode="sign")
+        stats_ok = re.search(r"^stats (.*)$", manifest, re.M).group(1) + "\n" in out.stdout and f"auth signed={expected_auth} left=0\n" in out.stdout
+        check(out.returncode == 0 and stats_ok and f"words checked={expected_words} wrong=0\n" in out.stdout,
+              f"signing {variant}: maps, every plain word is as expected and all {expected_auth} authenticated slots authenticate to their target ({out.stdout.strip().splitlines()[-2:]})")
+        own = re.search(r"own accepted=(\d+)/(\d+) wrong rejected=(\d+)/(\d+)", out.stdout)
+        # a PAC is a truncated MAC, so a wrong modifier or key is accepted with a small probability (about 1 in 128 for a data key
+        # with top-byte tagging): the wrong trials are pooled and need a clear majority, the right ones must all pass
+        check(own is not None and own.group(1) == own.group(2) == str(expected_auth) and int(own.group(4)) == 4 * expected_auth and int(own.group(3)) >= 0.9 * int(own.group(4)),
+              f"signing {variant}: every authenticated slot accepts its own modifier and key, and wrong ones are rejected ({own.group(0) if own else out.stdout})")
 
 if failures:
     print(f"FAILED: {failures}")

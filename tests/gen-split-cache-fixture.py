@@ -33,7 +33,7 @@ VARIANTS = [
     "sub_first_mapping_offset", "bad_alignment", "sub_bad_magic", "sub_bad_platform", "sub_wx_prot", "sub_bad_prot_bits",
     "main_wx", "slide_outside_file", "sub_outside_region", "chain_start_unaligned", "main_count_mismatch", "page_starts_range",
     "page_starts_truncated", "chain_leaves_page", "chain_start_outside", "unknown_slide_version",
-    "target_outside_region", "bad_page_size", "data_second_mapping",
+    "target_outside_region", "bad_page_size", "data_second_mapping", "auth_target_outside_region",
 ]
 
 
@@ -113,11 +113,17 @@ def build(base, variant):
         PAGE + 0x28: plain(rt(0x10040), 0x80, 4),
         PAGE + 0x48: auth(rt(0xC100), 0x0042, 0, 0, 0),
     }
+    # page 3: every key by address diversity by diversity, so each combination is signed once; its first slot stays untouched
+    combos = [(div, addr_div, key) for div in (0, 0xFFFF) for addr_div in (0, 1) for key in (0, 1)]
+    for i, (div, addr_div, key) in enumerate(combos):
+        chain[3 * PAGE + 0x40 + 8 * i] = auth(rt(0x8040 + 0x40 * i), div, addr_div, key, 0 if i == len(combos) - 1 else 1)
     last = {2 * PAGE + 0x3FF8: plain(rt(0x4010), 0, 0)}  # page 2: a one-entry chain in the last slot
     if v == "chain_leaves_page":
         last[2 * PAGE + 0x3FF8] = plain(rt(0x4010), 0, 1)
     if v == "target_outside_region":
         chain[PAGE + 0x10] = plain(rt(REGION_SIZE + 0x4000), 0, 2)
+    if v == "auth_target_outside_region":   # only signing computes the target of an authenticated entry
+        chain[PAGE + 0x20] = auth(rt(REGION_SIZE + 0x4000), 0x1234, 1, 1, 1)
     data = bytearray(npages * PAGE)
     for slot in range(PAGE // 8, len(data) // 8):
         struct.pack_into("<Q", data, slot * 8, 0x1111111100000000 + slot)
@@ -127,7 +133,7 @@ def build(base, variant):
     for off in (PAGE + 0x18, 3 * PAGE):
         slots[data_addr + off] = struct.unpack_from("<Q", data, off)[0]
 
-    starts = [0xFFFF, 0x10, 0x3FF8, 0xFFFF]
+    starts = [0xFFFF, 0x10, 0x3FF8, 0x40]
     count = npages
     version = 5
     page_size = PAGE
@@ -217,18 +223,22 @@ def build(base, variant):
     # ---- values the tests expect after mapping
     expect = []
     plain_n = auth_n = 0
+    auth_lines = []
     for off, raw in sorted(list(chain.items()) + list(last.items())):
         if raw >> 63:
             auth_n += 1
-            expect.append((data_addr + off, raw))
+            # address, on-disk word, target, address diversity, key is data, diversity: decoded here from the layout of
+            # dyld_cache_slide_pointer5 written down in auth() above, not by the header
+            auth_lines.append("auth 0x%x 0x%x 0x%x %d %d 0x%x" % (data_addr + off, raw, value_add + (raw & (2 ** 34 - 1)),
+                              (raw >> 50) & 1, (raw >> 51) & 1, (raw >> 34) & 0xFFFF))
         else:
             plain_n += 1
             expect.append((data_addr + off, (value_add + (raw & (2 ** 34 - 1))) | (((raw >> 34) & 0xFF) << 56)))
     manifest = ["base 0x%x" % base,
                 "image 0x%x %s" % (image_addr, INSTALL_NAME.decode()),
-                "stats files=3 mappings=%d pages=2 plain=%d auth=%d" % (4 if v == "data_second_mapping" else 3, plain_n, auth_n),
+                "stats files=3 mappings=%d pages=3 plain=%d auth=%d" % (4 if v == "data_second_mapping" else 3, plain_n, auth_n),
                 "region 0x%x 0x%x" % (base, REGION_SIZE)]
-    manifest += ["expect 0x%x 0x%x" % (a, val) for a, val in expect]
+    manifest += ["expect 0x%x 0x%x" % (a, val) for a, val in expect] + auth_lines
     manifest += ["untouched 0x%x 0x%x" % (a, val) for a, val in sorted(slots.items())]
     return files, "\n".join(manifest) + "\n"
 

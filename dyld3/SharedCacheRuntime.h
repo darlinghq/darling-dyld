@@ -63,6 +63,12 @@ extern const char* gDarlingRseqCpuOffset;
 #endif
 
 #if defined(DARLING)
+// What mapSplitCachePrivate() does with authenticated slide-info entries.
+enum SplitCacheAuthMode {
+    kSplitCacheAuthSign,        // sign them with this process's own keys; fails when the host has no pointer authentication
+    kSplitCacheAuthLeaveAlone,  // keep them in their on-disk form (host tests on machines without pointer authentication)
+};
+
 // What mapSplitCachePrivate() did.
 struct SplitCacheMapStats {
     uint32_t                    files;
@@ -70,9 +76,12 @@ struct SplitCacheMapStats {
     dyld_split_rebase_stats     rebase;
 };
 
-// Maps a split cache (main file + sub-caches) privately at its preferred address. Authenticated pointers are
-// left unsigned (counted in rebase.authLeftAlone), so code must not run from a cache that has any.
-bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats);
+// Maps a split cache (main file + sub-caches) privately at its preferred address. By default authenticated pointers
+// are signed with the keys the running process already has: only the PAC instructions run, no key is set, reset or
+// disabled. kSplitCacheAuthLeaveAlone leaves them unsigned (counted in rebase.authLeftAlone), so code must not run
+// from a cache that has any.
+bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
+                          SplitCacheAuthMode authMode = kSplitCacheAuthSign);
 #endif
 
 
