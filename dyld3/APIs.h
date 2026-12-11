@@ -126,8 +126,6 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
 
 void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks* callbacks) TEMP_HIDDEN;
 
-const mach_header* _dyld_get_dlopen_image_header(void* handle) TEMP_HIDDEN;
-
 const mach_header* dyld_image_header_containing_address(const void* addr) TEMP_HIDDEN;
 
 const mach_header* _dyld_get_dlopen_image_header(void* handle) TEMP_HIDDEN;
