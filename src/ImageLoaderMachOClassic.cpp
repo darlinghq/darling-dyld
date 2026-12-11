@@ -51,6 +51,9 @@
 #if __arm__
 	#include <mach-o/arm/reloc.h>
 #endif
+#if __ppc__
+	#include <mach-o/ppc/reloc.h>
+#endif
 
 #include "ImageLoaderMachOClassic.h"
 
@@ -705,6 +708,11 @@ void ImageLoaderMachOClassic::resetPreboundLazyPointers(const LinkContext& conte
 				switch(sreloc->r_type) {
 		#if __i386__
 					case GENERIC_RELOC_PB_LA_PTR:
+						*locationToFix = sreloc->r_value + slide;
+						break;
+		#endif
+		#if __ppc__
+					case PPC_RELOC_PB_LA_PTR:
 						*locationToFix = sreloc->r_value + slide;
 						break;
 		#endif
