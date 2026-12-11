@@ -69,7 +69,7 @@ PATCH_IMAGES = [            # index 1.. (index 0 is libmini); each header sits i
 ]
 # Exports per exporter image index: (name, implementation offset from the exporter's header, kind)
 PATCH_EXPORTS = {
-    1: [("_alpha", 0x1000, 0), ("_beta", 0x1040, 8), ("_gamma", 0x1080, 0), ("_delta_data", 0x2000, 0), ("_plain_only", 0x1100, 0)],
+    1: [("_alpha", 0x1000, 0), ("_OBJC_CLASS_$_beta", 0x1040, 8), ("_gamma", 0x1080, 0), ("_delta_data", 0x2000, 0), ("_plain_only", 0x1100, 0)],
     2: [("_bravo", 0x1000, 0), ("_charlie", 0x1010, 0), ("_unexplained", 0x1020, 0)],
 }
 
@@ -87,7 +87,7 @@ def flags_word(auth_, high7=0, bit8=0, addend=0, addr_div=0, key_data=0, disc=0)
 # GOT locations in table order: (slot index in the GOT page, exporter, symbol, flags fields)
 PATCH_GOT = [
     (0, 1, "_alpha", dict(auth_=1, addr_div=1)),
-    (1, 1, "_beta", dict(auth_=1, key_data=1, disc=1)),
+    (1, 1, "_OBJC_CLASS_$_beta", dict(auth_=1, key_data=1, disc=1)),
     (2, 1, "_gamma", dict(auth_=1, addr_div=1, disc=0xFFFF)),
     (3, 1, "_gamma", dict(auth_=1, addr_div=1, key_data=1, addend=3)),
     (4, 1, "_gamma", dict(auth_=1, bit8=1, disc=0x1234)),

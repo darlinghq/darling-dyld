@@ -1405,19 +1405,34 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         // objcClass 8). CoreFoundation's constant objects (___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct) are
         // cfObj2 exports; Apple's dyld patches them like regular ones when the root has no eligible __const_cfobj2 object
         // (JustInTimeLoader.cpp, Loader.cpp), so they are overridden here too. Left on the cache's objects, Xcode on Darling aborted with
-        // -[__NSArray0 encodeWithCoder:]: unrecognized selector. The other kinds are left alone.
-        enum : uint32_t { kPatchKindRegular = 0, kPatchKindCfObj2 = 1 };
+        // -[__NSArray0 encodeWithCoder:]: unrecognized selector. objcClass exports (the class and metaclass symbols) are patched like
+        // regular ones by Apple's dyld when its objc patching does not apply, and the GOT locations are only the code's __got, __auth_got
+        // and __auth_ptr slots (SectionCoalescer.cpp), never the superclass or isa fields of a class, which are plain locations.
+        // A class the process's image lacks would stay the cache's class, in an image that is never loaded and whose classes are never
+        // registered with objc: the first message aborts with "no class for metaclass" (darlinghq/darling#3437). Those slots become
+        // nil (Apple's dyld writes its bad-root marker there instead). A fail-loud stub, which a missing disk import binds to,
+        // cannot stand in for a class object, and messaging nil is a no-op. The price is that nil fails silently (isKindOfClass:nil is
+        // NO, +alloc returns nil). Only the objc class and metaclass symbols are nilled; other kind 8 exports (Swift metadata,
+        // __NSConcrete*Block, __xpc_type_*) the process lacks keep the cache's pointer like a missing regular export.
+        enum : uint32_t { kPatchKindRegular = 0, kPatchKindCfObj2 = 1, kPatchKindObjcClass = 8 };
         const uint32_t kind = t.exports[e.imageExportIndex].nameKind >> 28;
-        if ( (kind != kPatchKindRegular) && (kind != kPatchKindCfObj2) ) {
+        if ( (kind != kPatchKindRegular) && (kind != kPatchKindCfObj2) && (kind != kPatchKindObjcClass) ) {
             stats->unexplained += e.locationsCount;
             if ( logFunc != nullptr )
                 logFunc("dyld: GOT slots of '%s' have an export kind (%u) that is not understood, left as the cache's pointers\n", symbol, kind);
             continue;
         }
+        bool nilClass = false;
         if ( !resolve(symbol, &address) ) {
-            ++stats->missingExports;
-            stats->missingSlots += e.locationsCount;
-            continue;
+            if ( (kind != kPatchKindObjcClass) || ((strncmp(symbol, "_OBJC_CLASS_$_", 14) != 0) && (strncmp(symbol, "_OBJC_METACLASS_$_", 18) != 0)) ) {
+                ++stats->missingExports;
+                stats->missingSlots += e.locationsCount;
+                continue;
+            }
+            nilClass = true;
+            ++stats->nilClasses;
+            if ( logFunc != nullptr )
+                logFunc("dyld: GOT slots of objc class '%s' are set to nil: the image that stands in for the cache's does not define it\n", symbol);
         }
         for (uint64_t k = e.locationsStartIndex; k != (uint64_t)e.locationsStartIndex + e.locationsCount; ++k) {
             const dyld_cache_patchable_got_location_v4& l = t.gotLocations[k];
@@ -1432,14 +1447,17 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
             // the signer only has the 48-bit pointer field of an authenticated pointer, and an unauthenticated one keeps its top byte for high7
             if ( (address >> (loc.encoding.authenticated ? 48 : 56)) != 0 )
                 return kPatchErrSign;
-            const uint64_t target = address + loc.encoding.addend;
+            const uint64_t target = nilClass ? 0 : address + loc.encoding.addend;
             const PatchMapping* mapping = patchMappingContaining(maps, slotUnslid, sizeof(uint64_t), true);
             if ( (slotUnslid % sizeof(uint64_t) != 0) || (mapping == nullptr)
               || (((mapping->flags & DYLD_CACHE_MAPPING_CONST_DATA) == 0) && ((mapping->initProt & VM_PROT_WRITE) == 0)) )
                 return kPatchErrSlot;
             if ( !writer.prepare(mapping) )
                 return kPatchErrProtect;
-            if ( loc.encoding.authenticated ) {
+            if ( nilClass ) {
+                *loc.slot = 0;      // nil is a raw 0 whatever the encoding: there is no target to sign or add an addend to
+            }
+            else if ( loc.encoding.authenticated ) {
                 // signPointer() numbers the keys IA, IB, DA, DB
                 *loc.slot = dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, loc.slot, loc.encoding.usesAddressDiversity,
                                 loc.encoding.discriminator, loc.encoding.keyIsData ? 2 : 0);

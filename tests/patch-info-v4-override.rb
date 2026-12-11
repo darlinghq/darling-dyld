@@ -45,10 +45,19 @@ OVERRIDE_MAIN = <<~CPP
   }
   static uint64_t stubAddress(const std::string &symbol) {
     static const std::map<std::string, uint64_t> stubs = {{"_alpha", 0x111100001000ull}, {"_gamma", 0x111100002000ull}, {"_delta_data", 0x111100003000ull},
-      {"_bravo", 0x111100004000ull}, {"_unexplained", 0x111100006000ull}, {"_beta", 0x111100005000ull}};   // _charlie has none: missing; _beta is of an export kind that is not understood (8), or kind 1 in mainKind1
+      {"_bravo", 0x111100004000ull}, {"_unexplained", 0x111100006000ull}, {"_OBJC_CLASS_$_beta", 0x111100005000ull}};   // _charlie has none: missing; _beta is of an export kind that is not understood (2 in the modes that need it), or kind 1 / 8 in mainKind1 / mainKind8
     auto it = stubs.find(symbol); return it == stubs.end() ? 0 : it->second;
   }
   struct Snapshot { std::vector<uint64_t> words; };
+  static void poke(uint64_t address, unsigned bytes, uint64_t value);
+  // Sets the export kind (bits 28-31 of the name word) of a fixture export; returns the kind it had.
+  static uint32_t setKind(const Fixture &f, const char *name, uint32_t kind) {
+    size_t i = 0; while (f.exports[i].name != name) ++i;
+    const uint64_t nameWord = f.arrays.at("imageExports").first + 8 * i + 4;
+    uint32_t nameKind; memcpy(&nameKind, (void *)nameWord, 4);
+    poke(nameWord, 4, (nameKind & 0x0fffffffu) | (kind << 28));
+    return nameKind >> 28;
+  }
   static Snapshot snapshot(const Fixture &f) {
     Snapshot s; const uint64_t *p = (const uint64_t *)f.gotMapAddr;
     for (uint64_t i = 0; i < f.gotMapSize / 8; ++i) s.words.push_back(p[i]);
@@ -67,6 +76,7 @@ OVERRIDE_MAIN = <<~CPP
   static int mainOverride(const std::string &dir) {
     const Fixture f = loadManifest(dir);
     const DyldSharedCache *cache = mapFixture(dir);
+    CHECK(setKind(f, "_OBJC_CLASS_$_beta", 2) == 8);                          // kind 8 is understood (objcClass): _beta gets a kind that is not
     CHECK(permissions(f.gotMapAddr) == "r--p");                 // the mapper left the DATA_CONST mapping read-only
     // a second DATA_CONST mapping that no slot is written into: it must never be made writable
     const uint64_t otherData = 0x180000000ull + 0x10000;
@@ -75,7 +85,7 @@ OVERRIDE_MAIN = <<~CPP
     CHECK(permissions(otherData) == "r--p");
     const Snapshot before = snapshot(f);
 
-    // --- exporter 1 (libexpa): _beta has an export kind that is not understood, everything else is provided ---
+    // --- exporter 1 (libexpa): _beta has an export kind that is not understood (2), everything else is provided ---
     __block unsigned calls = 0; __block std::vector<std::string> seenSymbols; __block std::vector<std::string> permsAtResolve, otherAtResolve;
     auto resolver = ^bool(const char *symbol, uint64_t *address) {
       ++calls; seenSymbols.push_back(symbol); permsAtResolve.push_back(permissions(f.gotMapAddr)); otherAtResolve.push_back(permissions(otherData));
@@ -107,7 +117,7 @@ OVERRIDE_MAIN = <<~CPP
     for (uint64_t slot = f.gotMapAddr; slot < f.gotMapAddr + f.gotMapSize; slot += 8) {
       const uint64_t was = word(before, f, slot), now = word(after, f, slot);
       auto it = listed.find(slot);
-      const bool shouldPatch = it != listed.end() && it->second->explained && it->second->symbol != "_beta" && it->second->symbol != "_charlie";
+      const bool shouldPatch = it != listed.end() && it->second->explained && it->second->symbol != "_OBJC_CLASS_$_beta" && it->second->symbol != "_charlie";
       if (!shouldPatch) { CHECK(now == was); ++untouchedSeen; continue; }
       const Got &g = *it->second; const uint64_t target = stubAddress(g.symbol) + g.addend; ++patchedSeen;
       if (g.auth) {
@@ -123,7 +133,7 @@ OVERRIDE_MAIN = <<~CPP
     printf("rejected with a wrong modifier: %u of %u\\n", wrongModifier.rejected, wrongModifier.trials);
     CHECK(wrongModifier.trials >= 4 && wrongModifier.rejected * 2 > wrongModifier.trials);
     // the missing and the unexplained slot keep the cache's own pointer, and so do the client (plain table) slots and the control slots
-    for (const Got &g : f.got) if (g.symbol == "_beta" || g.symbol == "_charlie" || !g.explained) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
+    for (const Got &g : f.got) if (g.symbol == "_OBJC_CLASS_$_beta" || g.symbol == "_charlie" || !g.explained) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
     for (const Plain &p : f.plain) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
     for (uint64_t c : f.control) CHECK(word(after, f, c) == word(before, f, c));
 
@@ -150,6 +160,7 @@ OVERRIDE_MAIN = <<~CPP
   static int mainErrors(const std::string &dir) {
     const Fixture f = loadManifest(dir);
     const DyldSharedCache *cache = mapFixture(dir);
+    CHECK(setKind(f, "_OBJC_CLASS_$_beta", 2) == 8);
     const Snapshot before = snapshot(f);
     DyldSharedCache::PatchOverrideStats stats;
     auto good = ^bool(const char *symbol, uint64_t *address) { *address = stubAddress(symbol); return *address != 0; };
@@ -198,38 +209,92 @@ OVERRIDE_MAIN = <<~CPP
     printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
     return failures != 0;
   }
-  // Export kind 1 (cfObj2 in dyld's PatchKind: CoreFoundation's constant objects) is overridden like kind 0. The fixture's _beta (kind 8,
-  // not understood here) is turned into kind 1, so its authenticated data-key GOT slot must now be
+  // Export kind 1 (cfObj2 in dyld's PatchKind: CoreFoundation's constant objects) is overridden like kind 0. The fixture's _beta (kind 8)
+  // is turned into kind 1, so its authenticated data-key GOT slot must now be
   // written with the stub's address, and nothing may be logged as not understood.
   static unsigned gLogged;
   static void captureLog(const char *, ...) { ++gLogged; }
   static int mainKind1(const std::string &dir) {
     const Fixture f = loadManifest(dir);
     const DyldSharedCache *cache = mapFixture(dir);
-    size_t beta = 0; while (f.exports[beta].name != "_beta") ++beta;
-    const uint64_t nameWord = f.arrays.at("imageExports").first + 8 * beta + 4;
-    uint32_t nameKind; memcpy(&nameKind, (void *)nameWord, 4);
-    CHECK((nameKind >> 28) == 8);
-    poke(nameWord, 4, (nameKind & 0x0fffffffu) | (1u << 28));
+    CHECK(setKind(f, "_OBJC_CLASS_$_beta", 1) == 8);
     const Snapshot before = snapshot(f);
     __block std::vector<std::string> seenSymbols;
     auto resolver = ^bool(const char *symbol, uint64_t *address) { seenSymbols.push_back(symbol); *address = stubAddress(symbol); return *address != 0; };
     DyldSharedCache::PatchOverrideStats stats;
     CHECK(cache->overridePatchGotSlots(1, resolver, captureLog, &stats) == nullptr);
     CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 7 && stats.unexplained == 0 && gLogged == 0);
-    CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_beta", "_gamma", "_delta_data"}));
+    CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_OBJC_CLASS_$_beta", "_gamma", "_delta_data"}));
     const Snapshot after = snapshot(f);
     unsigned betaSlots = 0;
     for (const Got &g : f.got) {
-      if ( g.symbol != "_beta" ) continue;
+      if ( g.symbol != "_OBJC_CLASS_$_beta" ) continue;
       ++betaSlots;
-      CHECK(g.auth && g.keyData && !g.addrDiv && authenticates(1, word(after, f, g.slot), g.disc, stubAddress("_beta") + g.addend));
+      CHECK(g.auth && g.keyData && !g.addrDiv && authenticates(1, word(after, f, g.slot), g.disc, stubAddress("_OBJC_CLASS_$_beta") + g.addend));
     }
     CHECK(betaSlots == 1);
     // everything else is untouched: the other exporter's slots, the client (plain table) slots and the control words
     for (const Got &g : f.got) if (g.exporter != 1) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
     for (const Plain &p : f.plain) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
     for (uint64_t c : f.control) CHECK(word(after, f, c) == word(before, f, c));
+    printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
+    return failures != 0;
+  }
+  // Export kind 8 (objcClass): the fixture's _beta is one as generated. A class the stand-in defines gets its address like a regular export;
+  // one it lacks (nilClass) gets nil in every slot, unsigned, with one log line naming the class; a missing regular export still keeps
+  // the cache's pointer, and a kind that is not understood still is logged and left.
+  static std::vector<std::string> gLines;
+  static void captureLines(const char *format, ...) { char b[512]; va_list a; va_start(a, format); vsnprintf(b, sizeof b, format, a); va_end(a); gLines.push_back(b); }
+  static int mainKind8(const std::string &dir, bool nilClass, bool quiet = false) {
+    const Fixture f = loadManifest(dir);
+    const DyldSharedCache *cache = mapFixture(dir);
+    CHECK(setKind(f, "_OBJC_CLASS_$_beta", 8) == 8);
+    const Snapshot before = snapshot(f);
+    auto resolver = ^bool(const char *symbol, uint64_t *address) {
+      if (nilClass && std::string(symbol) == "_OBJC_CLASS_$_beta") return false;
+      *address = stubAddress(symbol); return *address != 0; };
+    DyldSharedCache::PatchOverrideStats stats;
+    CHECK(cache->overridePatchGotSlots(1, resolver, quiet ? nullptr : captureLines, &stats) == nullptr);
+    CHECK(stats.nilClasses == (nilClass ? 1u : 0u));
+    CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 7 && stats.unexplained == 0 && stats.missingExports == 0 && stats.missingSlots == 0);
+    const Snapshot after = snapshot(f);
+    unsigned betaSlots = 0;
+    for (const Got &g : f.got) {
+      if ( g.symbol != "_OBJC_CLASS_$_beta" ) continue;
+      ++betaSlots;
+      if (nilClass) CHECK(word(after, f, g.slot) == 0);
+      else CHECK(g.auth && g.keyData && !g.addrDiv && authenticates(1, word(after, f, g.slot), g.disc, stubAddress("_OBJC_CLASS_$_beta") + g.addend));
+    }
+    CHECK(betaSlots == 1);
+    if (quiet) CHECK(gLines.empty());   // without a logger (dyld without the verbose mapping option) the per-class line is not produced
+    else if (nilClass) CHECK(gLines.size() == 1 && gLines[0].find("_OBJC_CLASS_$_beta") != std::string::npos && gLines[0].find("nil") != std::string::npos);
+    else CHECK(gLines.empty());
+    for (const Got &g : f.got) if (g.exporter != 1) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
+    for (const Plain &p : f.plain) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
+    for (uint64_t c : f.control) CHECK(word(after, f, c) == word(before, f, c));
+    // a missing export of a regular kind still keeps the cache's pointer, with no line about it
+    DyldSharedCache::PatchOverrideStats stats2;
+    gLines.clear();
+    CHECK(cache->overridePatchGotSlots(2, resolver, captureLines, &stats2) == nullptr);
+    CHECK(stats2.missingExports == 1 && stats2.missingSlots == 1);
+    for (const std::string &l : gLines) CHECK(l.find("_charlie") == std::string::npos);
+    printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
+    return failures != 0;
+  }
+  // A kind 8 export that is not an objc class or metaclass (Swift metadata, a block isa, an xpc type) that the process lacks keeps the cache's pointer.
+  static int mainKind8Other(const std::string &dir) {
+    const Fixture f = loadManifest(dir);
+    const DyldSharedCache *cache = mapFixture(dir);
+    CHECK(setKind(f, "_gamma", 8) == 0);
+    const Snapshot before = snapshot(f);
+    auto resolver = ^bool(const char *symbol, uint64_t *address) {
+      if (std::string(symbol) == "_gamma") return false;
+      *address = stubAddress(symbol); return *address != 0; };
+    DyldSharedCache::PatchOverrideStats stats;
+    CHECK(cache->overridePatchGotSlots(1, resolver, nullptr, &stats) == nullptr);
+    CHECK(stats.nilClasses == 0 && stats.missingExports == 1 && stats.missingSlots >= 1);
+    const Snapshot after = snapshot(f);
+    for (const Got &g : f.got) if (g.symbol == "_gamma") CHECK(word(after, f, g.slot) == word(before, f, g.slot));
     printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
     return failures != 0;
   }
@@ -248,7 +313,7 @@ OVERRIDE_MAIN = <<~CPP
   int main(int argc, char **argv) {
     assert(argc >= 3);
     const std::string mode = argv[2];
-    return mode == "errors" ? mainErrors(argv[1]) : mode == "nopatch" ? mainNoPatchInfo(argv[1]) : mode == "kind1" ? mainKind1(argv[1]) : mainOverride(argv[1]);
+    return mode == "errors" ? mainErrors(argv[1]) : mode == "nopatch" ? mainNoPatchInfo(argv[1]) : mode == "kind1" ? mainKind1(argv[1]) : mode == "kind8" ? mainKind8(argv[1], false) : mode == "kind8nil" ? mainKind8(argv[1], true) : mode == "kind8other" ? mainKind8Other(argv[1]) : mode == "kind8quiet" ? mainKind8(argv[1], true, true) : mainOverride(argv[1]);
   }
 CPP
 
@@ -261,7 +326,7 @@ Dir.mktmpdir('patch-info-v4-override-') do |dir|
   # patch_high puts the GOT 4 GiB above the cache base, so the high word of every GOT offset is used
   out, st = Open3.capture2e('python3', '-I', "#{root}/tests/gen-split-cache-fixture.py", "#{dir}/fxh", '--variant', 'patch_high', '--base', base)
   abort out unless st.success?
-  [%w[fx override], %w[fx errors], %w[fxh override], %w[fx kind1]].each do |fixture, mode|
+  [%w[fx override], %w[fx errors], %w[fxh override], %w[fx kind1], %w[fx kind8], %w[fx kind8nil], %w[fx kind8quiet], %w[fx kind8other]].each do |fixture, mode|
     out, st = Open3.capture2e("#{dir}/test", "#{dir}/#{fixture}", mode)
     puts out
     abort "patch info v4 override test (#{fixture} #{mode}) failed" unless st.success? && out.include?('RESULT ok')

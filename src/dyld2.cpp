@@ -1903,7 +1903,40 @@ static void runAllStaticTerminators(void* extra)
 
 #ifdef DARLING
 // What the GOT override has done so far in this process.
-static struct { uint64_t patched, missing, unexplained; } sSplitCachePatchTotals;
+static struct { uint64_t patched, missing, unexplained, nilClasses; } sSplitCachePatchTotals;
+
+// An objc class can sit in another library of the family than in the cache, or in another stand-in: Darling defines some classes in
+// another framework than Apple does (UIFont is in the AppKit stand-in here, in UIFoundation there). The cache's copy of such a class
+// stays in its replaced, never loaded image, and objc aborts on the first message that reaches it ("no class for metaclass"), so
+// before the class is set to nil it is looked up in the other re-exports of every loaded disk image that re-exports the stand-in, and
+// in every other loaded disk image but the main program (on the Darling images of the 227 classes a run left to nil, 8 were
+// defined by an image that is not a stand-in, e.g. libdispatch). The first definer in load order wins. A Darling rule with no Apple counterpart.
+static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
+{
+	for (const ImageLoader* umbrella : sAllImages) {
+		if ( umbrella->inSharedCache() )
+			continue;
+		__block bool reExportsStandIn = false;
+		__block std::vector<const ImageLoader*> siblings;
+		umbrella->forEachReExportDependent(^(const ImageLoader* dependent, bool&) {
+			if ( dependent == standIn )
+				reExportsStandIn = true;
+			else
+				siblings.push_back(dependent);
+		});
+		if ( !reExportsStandIn )
+			continue;
+		for (const ImageLoader* sibling : siblings) {
+			if ( !sibling->inSharedCache() && sibling->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
+				return true;
+		}
+	}
+	for (const ImageLoader* other : sAllImages) {
+		if ( (other != standIn) && (other != sMainExecutable) && !other->inSharedCache() && other->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
+			return true;
+	}
+	return false;
+}
 
 // The images of a split cache import through its coalesced GOT, whose slots the mapper has signed to the cache's own
 // exporters. For every cache exporter that this process provides from disk (the records loadPhase5 keeps of a disk
@@ -1911,7 +1944,8 @@ static struct { uint64_t patched, missing, unexplained; } sSplitCachePatchTotals
 // Runs at the end of link(), which holds dyld's lock (dlopen takes it explicitly, the other APIs through their glue, and
 // the launch is single threaded) and, for the main program, only returns when every dependent is loaded; so no cache
 // image runs before its imports are fixed. Idempotent, and a no-op without version 4 patch info or a cache image in
-// the process. A symbol the loaded image does not export keeps the cache's pointer and is counted.
+// the process. A symbol the loaded image does not export keeps the cache's pointer and is counted; an objc class that no Darling
+// stand-in defines is set to nil and counted (one line per class only with the verbose mapping option).
 static void overrideSplitCacheGotSlots()
 {
 	const DyldSharedCache* cache = sSharedCacheLoadInfo.loadAddress;
@@ -1933,7 +1967,11 @@ static void overrideSplitCacheGotSlots()
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, uint64_t* address) {
 			const ImageLoader* foundIn;
 			uintptr_t found;
-			if ( image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) ) {
+			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found);
+			// only until objc has registered: later the other class may be realized already, and a cache image's uses must not move under it
+			if ( !resolved && (sNotifyObjCMapped == nullptr) && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) )
+				resolved = findClassInOtherImages(image, symbol, &foundIn, &found);
+			if ( resolved ) {
 				*address = found;
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
@@ -1953,14 +1991,15 @@ static void overrideSplitCacheGotSlots()
 		sSplitCachePatchTotals.patched += stats.patched;
 		sSplitCachePatchTotals.missing += stats.missingSlots;
 		sSplitCachePatchTotals.unexplained += stats.unexplained;
+		sSplitCachePatchTotals.nilClasses += stats.nilClasses;
 		newUnexplained += stats.unexplained;
 	}
 	// one line per pass: with the verbose mapping option, and without it only for an anomaly (an encoding or an export kind
 	// that was refused). Missing symbols are normal (Darling lacks some of the exports), so they are only in the verbose line.
 	if ( (newUnexplained != 0) || ((exporters != 0) && verbose) )
-		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu (slots, all exporters so far)\n",
+		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu nilClasses=%llu (slots, but classes for nilClasses; all exporters so far)\n",
 				  (unsigned long long)sSplitCachePatchTotals.patched, (unsigned long long)sSplitCachePatchTotals.missing,
-				  (unsigned long long)sSplitCachePatchTotals.unexplained);
+				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)sSplitCachePatchTotals.nilClasses);
 }
 #endif
 
