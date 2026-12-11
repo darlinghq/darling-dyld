@@ -482,7 +482,7 @@ public:
 
     // slots counts every GOT location of the exporter, so patched + unexplained + missingSlots == slots.
     struct PatchOverrideStats {
-        uint64_t    exports, slots, patched, unexplained, missingExports, missingSlots;
+        uint64_t    exports, slots, patched, unexplained, missingExports, missingSlots, nilClasses;
         bool        alreadyApplied;
     };
 

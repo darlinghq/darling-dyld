@@ -15,7 +15,7 @@ dyld2 = File.read("#{root}/src/dyld2.cpp")
 dyld2_h = File.read("#{root}/src/dyld2.h")
 runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
 runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
-override_fn = dyld2[/^static struct \{ uint64_t patched, missing, unexplained; \} sSplitCachePatchTotals;.*?^static void overrideSplitCacheGotSlots\(\).*?^\}/m] or abort 'overrideSplitCacheGotSlots missing'
+override_fn = dyld2[/^static struct \{ uint64_t patched, missing, unexplained, nilClasses; \} sSplitCachePatchTotals;.*?^static void overrideSplitCacheGotSlots\(\).*?^\}/m] or abort 'overrideSplitCacheGotSlots missing'
 record_struct = dyld2_h[/^\tstruct DiskOverrideOfCacheImage \{.*?^\t\};/m] or abort 'DiskOverrideOfCacheImage missing'
 allow_list = runtime[/^static const char\* const kSharedCacheServedOverDisk\[\].*?^bool sharedCachePathIsAllowListed\(.*?^\}/m] or abort 'allow-list code missing'
 allow_decl = runtime_h[/^struct SharedCacheAllowList \{.*?^\};/m] or abort 'SharedCacheAllowList missing'
@@ -59,7 +59,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // The cache: which images it has, whether it has version 4 patch info, and what overridePatchGotSlots does.
     struct DyldSharedCache {
-      struct PatchOverrideStats { uint64_t exports, slots, patched, unexplained, missingExports, missingSlots; bool alreadyApplied; };
+      struct PatchOverrideStats { uint64_t exports, slots, patched, unexplained, missingExports, missingSlots, nilClasses; bool alreadyApplied; };
       typedef void (*DataConstLogFunc)(const char*, ...);
       bool patchInfo = true;
       std::vector<std::string> images = {"/usr/lib/libSystem.B.dylib", "/usr/lib/system/libsystem_kernel.dylib", "/usr/lib/system/libsystem_c.dylib", "/usr/lib/libz.1.dylib", "/usr/lib/system/libsystem_malloc.dylib"};
@@ -87,6 +87,8 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       struct LinkContext { bool verboseMapping = false; };
       std::string install, path; bool inCache = false; bool neverUnload = false; std::map<std::string, uintptr_t> exports;
       void setNeverUnload() { neverUnload = true; }
+      std::vector<const ImageLoader*> reExports;
+      void forEachReExportDependent(void (^callback)(const ImageLoader*, bool&)) const { bool stop = false; for (const ImageLoader* d : reExports) { callback(d, stop); if (stop) break; } }
       const char *getInstallPath() const { return install.c_str(); }
       const char *getPath() const { return path.c_str(); }
       bool inSharedCache() const { return inCache; }
@@ -102,6 +104,8 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       ImageLoader::LinkContext gLinkContext;
       dyld3::SharedCacheLoadInfo sSharedCacheLoadInfo = {nullptr};
       std::vector<ImageLoader*> sAllImages;
+      void* sNotifyObjCMapped = nullptr;
+      ImageLoader* sMainExecutable = nullptr;
       std::vector<DiskOverrideOfCacheImage> sDiskOverridesOfCacheImages;
       std::vector<std::string> logged;
       void log(const char *format, ...) { char buffer[512]; va_list a; va_start(a, format); vsnprintf(buffer, sizeof buffer, format, a); va_end(a); logged.push_back(buffer); }
