@@ -28,6 +28,7 @@ names = [
     r"std::pair<const void\*, uint64_t> DyldSharedCache::getObjCConstantRange\(",
     r"void DyldSharedCache::changeDataConstPermissions\(",
     r"\s*const char\* DyldSharedCache::getIndexedImagePath\(",
+    r"const mach_header\* DyldSharedCache::getIndexedImageEntry\(",
 ]
 members = []
 for name in names:
@@ -51,6 +52,7 @@ typedef uintptr_t vm_address_t;
 typedef uintptr_t vm_size_t;
 typedef int kern_return_t;
 #define KERN_SUCCESS 0
+struct mach_header { uint32_t magic; };
 typedef void (*DataConstLogFunc)(const char* format, ...);
 static int gProtectCalls;
 static kern_return_t vm_protect(mach_port_t, vm_address_t, vm_size_t, bool, uint32_t) { ++gProtectCalls; return 0; }
@@ -92,6 +94,7 @@ public:
     std::pair<const void*, uint64_t> getObjCConstantRange() const;
     void changeDataConstPermissions(mach_port_t machTask, uint32_t permissions, DataConstLogFunc logFunc) const;
     const char* getIndexedImagePath(uint32_t index) const;
+    const mach_header* getIndexedImageEntry(uint32_t index, uint64_t& mTime, uint64_t& inode) const;
     bool hasImagePath(const char*, uint32_t& index) const { index = 0; return true; }   // the trie names every path image 0
     void forEachRegion(void (^handler)(const void*, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t)) const {
         ++gRegionWalks;
@@ -117,8 +120,13 @@ int main()
         dyld_cache_header& h = f.cache()->header;
         h.mappingOffset = 0x1c8; h.imagesOffsetSplit = 0x400; h.imagesCountSplit = 2; h.dylibsImageArrayAddr = 0;
         CHECK(f.cache()->isSplitCache() && f.cache()->cachedDylibsImageArray() == nullptr);
+        // libobjc is found through the image table (the image array is never read), and an index the table does not hold is refused
+        CHECK(f.cache()->objcOpt() == &gOptContent);
+        CHECK(f.cache()->objcOptPtrs() == gPointerSection);
+        h.imagesCountSplit = 0;
         CHECK(f.cache()->objcOpt() == nullptr);
         CHECK(f.cache()->objcOptPtrs() == nullptr);
+        h.imagesCountSplit = 2;
         std::pair<const void*, uint64_t> r = f.cache()->getObjCConstantRange();
         CHECK(r.first == nullptr && r.second == 0);
         gRegionWalks = gProtectCalls = 0;
