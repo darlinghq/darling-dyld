@@ -109,6 +109,8 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       const void* mh = nullptr;
       uint32_t overrides = 0;
       const void* machHeader() const { return mh; }
+      const char* getInstallPath() const { return nullptr; }     // no install name: the substitution-by-install-name lookup records nothing
+      bool inSharedCache() const { return tag == 1; }
       void setOverridesCachedDylib(uint32_t n) { overrides = n; }
     };
     static ImageLoader gPool[64]; static int gPoolUsed = 0;
