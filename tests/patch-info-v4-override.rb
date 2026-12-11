@@ -45,7 +45,7 @@ OVERRIDE_MAIN = <<~CPP
   }
   static uint64_t stubAddress(const std::string &symbol) {
     static const std::map<std::string, uint64_t> stubs = {{"_alpha", 0x111100001000ull}, {"_gamma", 0x111100002000ull}, {"_delta_data", 0x111100003000ull},
-      {"_bravo", 0x111100004000ull}, {"_unexplained", 0x111100006000ull}};   // _charlie has none: missing; _beta is of an export kind that is not understood
+      {"_bravo", 0x111100004000ull}, {"_unexplained", 0x111100006000ull}, {"_beta", 0x111100005000ull}};   // _charlie has none: missing; _beta is of an export kind that is not understood (8), or kind 1 in mainKind1
     auto it = stubs.find(symbol); return it == stubs.end() ? 0 : it->second;
   }
   struct Snapshot { std::vector<uint64_t> words; };
@@ -198,6 +198,41 @@ OVERRIDE_MAIN = <<~CPP
     printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
     return failures != 0;
   }
+  // Export kind 1 (cfObj2 in dyld's PatchKind: CoreFoundation's constant objects) is overridden like kind 0. The fixture's _beta (kind 8,
+  // not understood here) is turned into kind 1, so its authenticated data-key GOT slot must now be
+  // written with the stub's address, and nothing may be logged as not understood.
+  static unsigned gLogged;
+  static void captureLog(const char *, ...) { ++gLogged; }
+  static int mainKind1(const std::string &dir) {
+    const Fixture f = loadManifest(dir);
+    const DyldSharedCache *cache = mapFixture(dir);
+    size_t beta = 0; while (f.exports[beta].name != "_beta") ++beta;
+    const uint64_t nameWord = f.arrays.at("imageExports").first + 8 * beta + 4;
+    uint32_t nameKind; memcpy(&nameKind, (void *)nameWord, 4);
+    CHECK((nameKind >> 28) == 8);
+    poke(nameWord, 4, (nameKind & 0x0fffffffu) | (1u << 28));
+    const Snapshot before = snapshot(f);
+    __block std::vector<std::string> seenSymbols;
+    auto resolver = ^bool(const char *symbol, uint64_t *address) { seenSymbols.push_back(symbol); *address = stubAddress(symbol); return *address != 0; };
+    DyldSharedCache::PatchOverrideStats stats;
+    CHECK(cache->overridePatchGotSlots(1, resolver, captureLog, &stats) == nullptr);
+    CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 7 && stats.unexplained == 0 && gLogged == 0);
+    CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_beta", "_gamma", "_delta_data"}));
+    const Snapshot after = snapshot(f);
+    unsigned betaSlots = 0;
+    for (const Got &g : f.got) {
+      if ( g.symbol != "_beta" ) continue;
+      ++betaSlots;
+      CHECK(g.auth && g.keyData && !g.addrDiv && authenticates(1, word(after, f, g.slot), g.disc, stubAddress("_beta") + g.addend));
+    }
+    CHECK(betaSlots == 1);
+    // everything else is untouched: the other exporter's slots, the client (plain table) slots and the control words
+    for (const Got &g : f.got) if (g.exporter != 1) CHECK(word(after, f, g.slot) == word(before, f, g.slot));
+    for (const Plain &p : f.plain) CHECK(word(after, f, p.slot) == word(before, f, p.slot));
+    for (uint64_t c : f.control) CHECK(word(after, f, c) == word(before, f, c));
+    printf(failures ? "RESULT failed (%d)\\n" : "RESULT ok\\n", failures);
+    return failures != 0;
+  }
   // A cache without patch info: the override is refused and not one word of any mapping changes.
   static int mainNoPatchInfo(const std::string &dir) {
     const DyldSharedCache *cache = mapFixture(dir);
@@ -213,7 +248,7 @@ OVERRIDE_MAIN = <<~CPP
   int main(int argc, char **argv) {
     assert(argc >= 3);
     const std::string mode = argv[2];
-    return mode == "errors" ? mainErrors(argv[1]) : mode == "nopatch" ? mainNoPatchInfo(argv[1]) : mainOverride(argv[1]);
+    return mode == "errors" ? mainErrors(argv[1]) : mode == "nopatch" ? mainNoPatchInfo(argv[1]) : mode == "kind1" ? mainKind1(argv[1]) : mainOverride(argv[1]);
   }
 CPP
 
@@ -226,7 +261,7 @@ Dir.mktmpdir('patch-info-v4-override-') do |dir|
   # patch_high puts the GOT 4 GiB above the cache base, so the high word of every GOT offset is used
   out, st = Open3.capture2e('python3', '-I', "#{root}/tests/gen-split-cache-fixture.py", "#{dir}/fxh", '--variant', 'patch_high', '--base', base)
   abort out unless st.success?
-  [%w[fx override], %w[fx errors], %w[fxh override]].each do |fixture, mode|
+  [%w[fx override], %w[fx errors], %w[fxh override], %w[fx kind1]].each do |fixture, mode|
     out, st = Open3.capture2e("#{dir}/test", "#{dir}/#{fixture}", mode)
     puts out
     abort "patch info v4 override test (#{fixture} #{mode}) failed" unless st.success? && out.include?('RESULT ok')
