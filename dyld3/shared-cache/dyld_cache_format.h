@@ -663,7 +663,7 @@ struct dyld_cache_image_patches_v4              // slices tile their arrays in i
 struct dyld_cache_patchable_export_v4
 {
     uint32_t    dylibOffsetOfImpl;          // from the exporting image's mach header
-    uint32_t    nameKind;                   // bits 0-27 offset into the names, bits 28-31 kind (not interpreted)
+    uint32_t    nameKind;                   // bits 0-27 offset into the names, bits 28-31 kind (0 regular, 1 cfObj2, 8 objcClass: PatchKind of apple-oss-distributions/dyld common/CachePatching.h)
 };
 
 struct dyld_cache_patch_client_v4

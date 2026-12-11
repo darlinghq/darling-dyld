@@ -1401,11 +1401,17 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         uint64_t address = 0;
         ++stats->exports;
         stats->slots += e.locationsCount;
-        // the kind bits of the name word are not understood (the cache's other images treat some exports specially): leave those alone
-        if ( (t.exports[e.imageExportIndex].nameKind >> 28) != 0 ) {
+        // the kind bits of the name word follow apple-oss-distributions/dyld common/CachePatching.h (PatchKind: regular 0, cfObj2 1,
+        // objcClass 8). CoreFoundation's constant objects (___kCFBooleanTrue/False, ___NSArray0__struct, ___NSDictionary0__struct) are
+        // cfObj2 exports; Apple's dyld patches them like regular ones when the root has no eligible __const_cfobj2 object
+        // (JustInTimeLoader.cpp, Loader.cpp), so they are overridden here too. Left on the cache's objects, Xcode on Darling aborted with
+        // -[__NSArray0 encodeWithCoder:]: unrecognized selector. The other kinds are left alone.
+        enum : uint32_t { kPatchKindRegular = 0, kPatchKindCfObj2 = 1 };
+        const uint32_t kind = t.exports[e.imageExportIndex].nameKind >> 28;
+        if ( (kind != kPatchKindRegular) && (kind != kPatchKindCfObj2) ) {
             stats->unexplained += e.locationsCount;
             if ( logFunc != nullptr )
-                logFunc("dyld: GOT slots of '%s' have an export kind that is not understood, left as the cache's pointers\n", symbol);
+                logFunc("dyld: GOT slots of '%s' have an export kind (%u) that is not understood, left as the cache's pointers\n", symbol, kind);
             continue;
         }
         if ( !resolve(symbol, &address) ) {
