@@ -1511,7 +1511,8 @@ static void notifyBatch(dyld_image_states state, bool preflightOnly)
 	// ImageLoader::link() sends this once the images of a dlopen are bound. The add-image callbacks and objc's mapped callback run in it
 	// and read and write the cache images' data (libdyld's tlv_initialize_descriptors sets the thread-local thunks that the override
 	// would otherwise set back), so the override has to be done by then. The links of the launch send no bound notification (the main
-	// executable is still linking): they run the override at the end of link(), and the one that _main's notification enters has no new work.
+	// executable is still linking): they run the override at the end of link(), and the one that _main's notification enters finds every
+	// exporter done and every image seen, so it only looks.
 	if ( (state == dyld_image_state_bound) && !preflightOnly )
 		overrideSplitCacheGotSlots();
 #endif
@@ -1921,7 +1922,7 @@ static struct { uint64_t patched, missing, unexplained, plainPatched, plainMissi
 static std::vector<bool> sCacheImagesSeen, sCacheExportersDone;
 // The first verdict on each objc class of an exporter (address 0: no definer): an exporter is entered again for clients that appear later, and
 // the fallback to another image is gated on objc not having registered, so a second lookup could nil a class that the GOT slots point at.
-// Names point into the cache's string table, which stays mapped.
+// The names point into the cache's string table, which stays mapped and hands out the same pointer for an export every time.
 struct SplitCacheClassVerdict { uint32_t exporter; const char* symbol; uintptr_t address; };
 static std::vector<SplitCacheClassVerdict> sSplitCacheClassVerdicts;
 
@@ -1993,15 +1994,20 @@ static void overrideSplitCacheGotSlots()
 			continue;
 		if ( clientActions.size() <= index )
 			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
-		// nothing has run while the launch links: an image that an earlier launch pass saw is patched again (the same values), so a stand-in
-		// that a later link() of the launch brings in still gets the plain locations of the images of the passes before it
-		const bool seen = !gLinkContext.linkingMainExecutable && (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
+		const bool seen = (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
 		clientActions[index] = seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch;
 		anyNewClient |= !seen;
 	}
+	// Nothing has run while the launch links, so there a stand-in that is new in this pass gets the plain locations of every image in the process,
+	// the ones that an earlier launch pass saw included (a later link() of the launch can bring it in). The exporters that are done only get the new images.
+	std::vector<uint8_t> launchActions(clientActions);
+	for (uint8_t& action : launchActions)
+		action = (action == DyldSharedCache::kPlainClientIgnore) ? action : (uint8_t)DyldSharedCache::kPlainClientPatch;
 	const uint8_t* actions = clientActions.data();
+	const uint8_t* allActions = launchActions.data();
 	const size_t actionCount = clientActions.size();
 	int (^clientAction)(uint32_t) = ^(uint32_t client) { return (client < actionCount) ? (int)actions[client] : (int)DyldSharedCache::kPlainClientIgnore; };
+	int (^launchAction)(uint32_t) = ^(uint32_t client) { return (client < actionCount) ? (int)allActions[client] : (int)DyldSharedCache::kPlainClientIgnore; };
 	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
 		const ImageLoader* image = record.image;
 		const char* installPath = image->getInstallPath();
@@ -2016,7 +2022,7 @@ static void overrideSplitCacheGotSlots()
 			const bool isClass = (strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0);
 			if ( isClass ) {
 				for (const SplitCacheClassVerdict& verdict : sSplitCacheClassVerdicts) {
-					if ( (verdict.exporter == record.cacheImageIndex) && (strcmp(verdict.symbol, symbol) == 0) ) {
+					if ( (verdict.exporter == record.cacheImageIndex) && (verdict.symbol == symbol) ) {
 						*address = verdict.address;
 						return verdict.address != 0;
 					}
@@ -2039,7 +2045,7 @@ static void overrideSplitCacheGotSlots()
 			if ( verbose )
 				dyld::log("dyld: split cache GOT override: %s does not export %s, the cache's pointer stays\n", installPath, symbol);
 			return false;
-		}, (done && !anyNewClient) ? (int (^)(uint32_t))nullptr : clientAction, verbose ? &dyld::log : nullptr, &stats);
+		}, (done && !anyNewClient) ? (int (^)(uint32_t))nullptr : (gLinkContext.linkingMainExecutable && !done) ? launchAction : clientAction, verbose ? &dyld::log : nullptr, &stats);
 		if ( error != nullptr )
 			halt(mkstringf("split cache GOT override of '%s': %s\n", installPath, error));
 		if ( sCacheExportersDone.size() <= record.cacheImageIndex )
