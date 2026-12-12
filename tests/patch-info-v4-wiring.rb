@@ -91,20 +91,22 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         patchedClients.push_back(patchClients);
         if (index == 5) { if (!wasApplied) { s->exports = 1; s->slots = 1; s->patched = 1; } s->plainSlots = 2 * patchClients; s->plainPatched = patchClients; s->plainUnexplained = patchClients; return nullptr; }
         if (index == 4) { if (!wasApplied) { s->exports = 1; s->slots = 2; s->unexplained = 2; } s->plainSlots = patchClients; s->plainUnexplained = patchClients; return nullptr; }
-        for (const char *name : {"_open", "_close", "_nosuchsymbol"}) {
+        std::vector<std::string> names = {"_open", "_close", "_nosuchsymbol"}; names.insert(names.end(), extraNames.begin(), extraNames.end());
+        for (const std::string &nameString : names) {
+          const char *name = nameString.c_str();
           uint64_t address = 0;
           if (wasApplied && patchClients == 0) break;
           const bool found = resolve(name, &address);
-          if (found) lastAddress[name] = address;
+          if (found) lastAddress[name] = address; else failed.push_back(name);
           if (!wasApplied) { ++s->exports; s->slots += 2; if (found) s->patched += 2; else { ++s->missingExports; s->missingSlots += 2; } }
           s->plainSlots += patchClients; (found ? s->plainPatched : s->plainMissing) += patchClients;
         }
         return nullptr;
       }
-      mutable std::map<std::string, uint64_t> lastAddress; mutable std::vector<bool> logOn, actionNull; mutable std::vector<uint64_t> patchedClients;
+      std::vector<std::string> extraNames; mutable std::vector<std::string> failed; bool failedHas(const char *n) const { for (const std::string &f : failed) if (f == n) return true; return false; } mutable std::map<std::string, uint64_t> lastAddress; mutable std::vector<bool> logOn, actionNull; mutable std::vector<uint64_t> patchedClients;
     };
     struct ImageLoader {
-      struct LinkContext { bool verboseMapping = false; };
+      struct LinkContext { bool verboseMapping = false; bool linkingMainExecutable = false; };
       std::string install, path; bool inCache = false; bool neverUnload = false; mach_header header;
       const mach_header *machHeader() const { return &header; }
       std::map<std::string, uintptr_t> exports;
@@ -144,7 +146,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); sSplitCacheClassVerdicts.clear(); gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -210,6 +212,37 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       overrideSplitCacheGotSlots();
       { unsigned running = 0; for (const std::string &l : logged) running += l.find("2 cache image(s) in the process have run already") != std::string::npos; CHECK(running == 1); }
       gLinkContext.verboseMapping = false;
+
+      // --- a launch with an inserted library: nothing has run between its passes, so a stand-in that a later link() brings in patches the
+      // plain locations of the images that an earlier pass saw (after the launch the same pass leaves them alone) ---
+      for (bool launching : {true, false}) {
+        reset(cache); gLinkContext.linkingMainExecutable = launching;
+        sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+        shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+        overrideSplitCacheGotSlots();                                      // link(main): libz is loaded, exporter 1 is new
+        cache.calls.clear(); cache.patchedClients.clear();
+        shadow("/usr/lib/system/libsystem_c.dylib", 2);
+        overrideSplitCacheGotSlots();                                      // link(inserted library) brings in exporter 2
+        CHECK(cache.calls == (std::vector<uint32_t>{1, 2}));
+        CHECK(cache.patchedClients == (launching ? std::vector<uint64_t>{1, 1} : std::vector<uint64_t>{0}));
+        gLinkContext.linkingMainExecutable = false;
+      }
+
+      // --- a class that the launch pass found in another image stays there for a client that a dlopen brings in after objc registered ---
+      reset(cache); gLinkContext.linkingMainExecutable = true;
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      ImageLoader *definer = image("/usr/lib/libdefiner.dylib"); definer->exports["_OBJC_CLASS_$_Moved"] = 0x4000; sAllImages.push_back(definer);
+      cache.extraNames = {"_OBJC_CLASS_$_Moved"};
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress.count("_OBJC_CLASS_$_Moved") && !cache.failedHas("_OBJC_CLASS_$_Moved"));
+      gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = (void *)1;
+      sAllImages.push_back(image("/usr/lib/system/libsystem_c.dylib", true));      // the dlopen's new client
+      cache.lastAddress.clear(); cache.patchedClients.clear(); cache.failed.clear();
+      overrideSplitCacheGotSlots();
+      CHECK(cache.patchedClients == (std::vector<uint64_t>{1}));                       // the done exporter is entered for the one new client
+      CHECK(cache.lastAddress.count("_OBJC_CLASS_$_Moved") && !cache.failedHas("_OBJC_CLASS_$_Moved"));
+      sNotifyObjCMapped = nullptr;
 
       // --- the verbose mapping option: one line per patched symbol and the summary; none without it ---
       reset(cache);

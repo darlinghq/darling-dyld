@@ -1549,8 +1549,8 @@ static void notifyBatch(dyld_image_states state, bool preflightOnly)
 #if !__ppc__ // the ppc dyld has no shared cache
 	// ImageLoader::link() sends this once the images of a dlopen are bound. The add-image callbacks and objc's mapped callback run in it
 	// and read and write the cache images' data (libdyld's tlv_initialize_descriptors sets the thread-local thunks that the override
-	// would otherwise set back), so the override has to be done by then. At launch it is a no-op here (the main executable is still
-	// linking) and _main does it after the binds, before any callback is registered.
+	// would otherwise set back), so the override has to be done by then. The links of the launch send no bound notification (the main
+	// executable is still linking): they run the override at the end of link(), and the one that _main's notification enters has no new work.
 	if ( (state == dyld_image_state_bound) && !preflightOnly )
 		overrideSplitCacheGotSlots();
 #endif
@@ -2001,10 +2001,15 @@ static void runRuntimeInitializersFirst(ImageLoader::InitializerTimingList& timi
 #ifdef DARLING
 #if !__ppc__ // the ppc dyld has no shared cache
 // What the GOT override has done so far in this process.
-static struct { uint64_t patched, missing, unexplained, nilClasses, plainPatched, plainMissing, plainUnexplained; } sSplitCachePatchTotals;
+static struct { uint64_t patched, missing, unexplained, plainPatched, plainMissing, plainUnexplained; } sSplitCachePatchTotals;
 // By cache image index: the images an earlier pass has seen in the process (they may have run, so their plain locations are never
 // patched later), and the exporters whose GOT is done.
 static std::vector<bool> sCacheImagesSeen, sCacheExportersDone;
+// The first verdict on each objc class of an exporter (address 0: no definer): an exporter is entered again for clients that appear later, and
+// the fallback to another image is gated on objc not having registered, so a second lookup could nil a class that the GOT slots point at.
+// Names point into the cache's string table, which stays mapped.
+struct SplitCacheClassVerdict { uint32_t exporter; const char* symbol; uintptr_t address; };
+static std::vector<SplitCacheClassVerdict> sSplitCacheClassVerdicts;
 
 // An export can sit in another library of the libSystem family on Darling than in the cache: Apple's libsystem_malloc
 // exports reallocf, Darling's is in libsystem_c. The stand-in's clients reach both through the umbrella that re-exports
@@ -2094,7 +2099,9 @@ static void overrideSplitCacheGotSlots()
 			continue;
 		if ( clientActions.size() <= index )
 			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
-		const bool seen = (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
+		// nothing has run while the launch links: an image that an earlier launch pass saw is patched again (the same values), so a stand-in
+		// that a later link() of the launch brings in still gets the plain locations of the images of the passes before it
+		const bool seen = !gLinkContext.linkingMainExecutable && (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
 		clientActions[index] = seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch;
 		anyNewClient |= !seen;
 	}
@@ -2115,8 +2122,18 @@ static void overrideSplitCacheGotSlots()
 			const ImageLoader* foundIn;
 			uintptr_t found;
 			const bool isClass = (strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0);
+			if ( isClass ) {
+				for (const SplitCacheClassVerdict& verdict : sSplitCacheClassVerdicts) {
+					if ( (verdict.exporter == record.cacheImageIndex) && (strcmp(verdict.symbol, symbol) == 0) ) {
+						*address = verdict.address;
+						return verdict.address != 0;
+					}
+				}
+			}
 			// only until objc has registered: later the other class may be realized already, and a cache image's uses must not move under it
 			const bool mayMoveClass = isClass && (sNotifyObjCMapped == nullptr);
+			// lookups run symbol resolvers before the launch binds: the only resolver exports of the Darling images are the ELF bridge
+			// libraries' (wrapgen), whose arm64 resolvers return a lazy trampoline without reading _elfcalls or any bound slot
 			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found);
 			if ( !resolved && (!isClass || mayMoveClass) ) {
 				if ( !siblingsBuilt ) {
@@ -2127,6 +2144,8 @@ static void overrideSplitCacheGotSlots()
 			}
 			if ( !resolved && mayMoveClass )
 				resolved = findClassInOtherImages(image, symbol, &foundIn, &found);
+			if ( isClass )
+				sSplitCacheClassVerdicts.push_back({ record.cacheImageIndex, symbol, resolved ? found : 0 });
 			if ( resolved ) {
 				*address = found;
 				if ( verbose )
@@ -2159,7 +2178,6 @@ static void overrideSplitCacheGotSlots()
 		sSplitCachePatchTotals.patched += stats.patched;
 		sSplitCachePatchTotals.missing += stats.missingSlots;
 		sSplitCachePatchTotals.unexplained += stats.unexplained;
-		sSplitCachePatchTotals.nilClasses += stats.nilClasses;
 		newUnexplained += stats.unexplained;
 	}
 	for (size_t index = 0; index != clientActions.size(); ++index) {
@@ -2171,12 +2189,17 @@ static void overrideSplitCacheGotSlots()
 	}
 	// one line per pass: with the verbose mapping option, and without it only for an anomaly (an encoding or an export kind
 	// that was refused). Missing symbols are normal (Darling lacks some of the exports), so they are only in the verbose line.
-	if ( (newUnexplained != 0) || (((exporters != 0) || (plainWork != 0)) && verbose) )
+	if ( (newUnexplained != 0) || (((exporters != 0) || (plainWork != 0)) && verbose) ) {
+		// each class once, however many passes and clients hit it: the verdicts are per exporter and symbol
+		uint64_t nilClasses = 0;
+		for (const SplitCacheClassVerdict& verdict : sSplitCacheClassVerdicts)
+			nilClasses += (verdict.address == 0);
 		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu nilClasses=%llu plain-patched=%llu plain-missing=%llu plain-unexplained=%llu (locations, but classes for nilClasses; all exporters so far)\n",
 				  (unsigned long long)sSplitCachePatchTotals.patched, (unsigned long long)sSplitCachePatchTotals.missing,
-				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)sSplitCachePatchTotals.nilClasses,
+				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)nilClasses,
 				  (unsigned long long)sSplitCachePatchTotals.plainPatched, (unsigned long long)sSplitCachePatchTotals.plainMissing,
 				  (unsigned long long)sSplitCachePatchTotals.plainUnexplained);
+	}
 }
 #endif // !__ppc__
 #endif

@@ -108,7 +108,7 @@ PATCH_PLAIN = [
     (0x30, 1, "_alpha", 3, dict(auth_=1, addr_div=1, key_data=1, disc=0xFFFF, addend=31)),
     (0x38, 1, "_alpha", 3, dict(auth_=0, high7=0x2a, addend=100)),
     (0x40, 1, "_gamma", 3, dict(auth_=1, addr_div=1, disc=0x00FF, addend=2)),
-    (0x48, 1, "_OBJC_CLASS_$_beta", 3, dict(auth_=1, key_data=1, disc=1)),   # export kind 8, set to a kind that is not understood in the override test
+    (0x48, 1, "_OBJC_CLASS_$_beta", 3, dict(auth_=1, key_data=1, disc=1, addend=8)),   # export kind 8, set to a kind that is not understood in the override test
     (0x80, 1, "_alpha", 2, dict(auth_=1, addr_div=1, disc=0x0ABC, addend=1)),      # a second client, image 2 (libexpb)
     (0x88, 1, "_gamma", 2, dict(auth_=1, key_data=1, disc=7)),
     (0x50, 2, "_bravo", 3, dict(auth_=1, addr_div=1, key_data=1)),
