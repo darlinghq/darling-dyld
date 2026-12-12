@@ -91,9 +91,9 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         patchedClients.push_back(patchClients);
         if (index == 5) { if (!wasApplied) { s->exports = 1; s->slots = 1; s->patched = 1; } s->plainSlots = 2 * patchClients; s->plainPatched = patchClients; s->plainUnexplained = patchClients; return nullptr; }
         if (index == 4) { if (!wasApplied) { s->exports = 1; s->slots = 2; s->unexplained = 2; } s->plainSlots = patchClients; s->plainUnexplained = patchClients; return nullptr; }
-        std::vector<std::string> names = {"_open", "_close", "_nosuchsymbol"}; names.insert(names.end(), extraNames.begin(), extraNames.end());
-        for (const std::string &nameString : names) {
-          const char *name = nameString.c_str();
+        // the real reader hands out the same pointer into the cache's string table for an export on every call
+        std::vector<const char *> names = {"_open", "_close", "_nosuchsymbol"}; for (const std::string &extra : extraNames) names.push_back(extra.c_str());
+        for (const char *name : names) {
           uint64_t address = 0;
           if (wasApplied && patchClients == 0) break;
           const bool found = resolve(name, &address);
@@ -214,19 +214,32 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       gLinkContext.verboseMapping = false;
 
       // --- a launch with an inserted library: nothing has run between its passes, so a stand-in that a later link() brings in patches the
-      // plain locations of the images that an earlier pass saw (after the launch the same pass leaves them alone) ---
+      // plain locations of the images that an earlier pass saw (after the launch the same pass leaves them alone), and the exporter
+      // that is done is not entered again for them ---
       for (bool launching : {true, false}) {
         reset(cache); gLinkContext.linkingMainExecutable = launching;
         sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
         shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
         overrideSplitCacheGotSlots();                                      // link(main): libz is loaded, exporter 1 is new
-        cache.calls.clear(); cache.patchedClients.clear();
+        cache.calls.clear(); cache.patchedClients.clear(); cache.actionNull.clear();
         shadow("/usr/lib/system/libsystem_c.dylib", 2);
         overrideSplitCacheGotSlots();                                      // link(inserted library) brings in exporter 2
         CHECK(cache.calls == (std::vector<uint32_t>{1, 2}));
-        CHECK(cache.patchedClients == (launching ? std::vector<uint64_t>{1, 1} : std::vector<uint64_t>{0}));
+        CHECK(cache.patchedClients == (launching ? std::vector<uint64_t>{1} : std::vector<uint64_t>{0}));
+        CHECK(cache.actionNull == (std::vector<bool>{true, false}));
         gLinkContext.linkingMainExecutable = false;
       }
+
+      // --- while launching, an exporter that is done is entered only for the images that are new ---
+      reset(cache); gLinkContext.linkingMainExecutable = true;
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      overrideSplitCacheGotSlots();
+      cache.patchedClients.clear();
+      sAllImages.push_back(image("/usr/lib/system/libsystem_c.dylib", true));        // a later link() of the launch loads a second cache image
+      overrideSplitCacheGotSlots();
+      CHECK(cache.patchedClients == (std::vector<uint64_t>{1}));
+      gLinkContext.linkingMainExecutable = false;
 
       // --- a class that the launch pass found in another image stays there for a client that a dlopen brings in after objc registered ---
       reset(cache); gLinkContext.linkingMainExecutable = true;
@@ -243,6 +256,32 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       CHECK(cache.patchedClients == (std::vector<uint64_t>{1}));                       // the done exporter is entered for the one new client
       CHECK(cache.lastAddress.count("_OBJC_CLASS_$_Moved") && !cache.failedHas("_OBJC_CLASS_$_Moved"));
       sNotifyObjCMapped = nullptr;
+
+      // --- the verdict is per exporter: two stand-ins asked for the same class name (the same pointer), one defines it, one does not ---
+      reset(cache); sNotifyObjCMapped = (void *)1;                                    // no fallback to other images: each answer is the stand-in's own
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      ImageLoader *definesIt = image("/usr/lib/system/libsystem_kernel.dylib"); definesIt->exports["_OBJC_CLASS_$_Shared"] = 0x5000;
+      sAllImages.push_back(definesIt); sDiskOverridesOfCacheImages.push_back({definesIt, 1});
+      shadow("/usr/lib/system/libsystem_c.dylib", 2);
+      cache.extraNames = {"_OBJC_CLASS_$_Shared"};
+      overrideSplitCacheGotSlots();
+      { unsigned failures2 = 0; for (const std::string &f : cache.failed) failures2 += f == "_OBJC_CLASS_$_Shared"; CHECK(failures2 == 1 && cache.lastAddress.count("_OBJC_CLASS_$_Shared")); }
+      sNotifyObjCMapped = nullptr;
+
+      // --- the summary counts each class without a definer once, however many passes and clients meet it ---
+      reset(cache); gLinkContext.verboseMapping = true;
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      ImageLoader *definer2 = image("/usr/lib/libdefiner.dylib"); definer2->exports["_OBJC_CLASS_$_Found"] = 0x4000; sAllImages.push_back(definer2);
+      cache.extraNames = {"_OBJC_CLASS_$_Found", "_OBJC_CLASS_$_Gone"};
+      overrideSplitCacheGotSlots();
+      CHECK(summaries() == 1 && logged.back().find("nilClasses=1 ") != std::string::npos);
+      logged.clear();
+      gLinkContext.linkingMainExecutable = false;
+      sAllImages.push_back(image("/usr/lib/system/libsystem_c.dylib", true));
+      overrideSplitCacheGotSlots();
+      CHECK(summaries() == 1 && logged.back().find("nilClasses=1 ") != std::string::npos);
+      gLinkContext.verboseMapping = false;
 
       // --- the verbose mapping option: one line per patched symbol and the summary; none without it ---
       reset(cache);
