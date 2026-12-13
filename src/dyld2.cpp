@@ -2074,8 +2074,8 @@ static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbo
 // keeps the cache's pointer and is counted; an objc class that no Darling stand-in defines is set to nil and counted (one line per
 // class only with the verbose mapping option). The clients' own data pointers to the exporter's symbols
 // (CoreFoundation's static allocator holds _malloc and _free; constant-string isas point at the cache's class) are rewritten too, or
-// cache code would use the cache's uninitialized copy of the library. Only for the cache images in the process (every write copies a
-// page of the cache's data): the pass at the end of the link() of the main program or of an inserted library patches the ones loaded
+// cache code would use the cache's uninitialized copy of the library. Only for the cache images in the process and the ones a disk image replaces
+// (every write copies a page of the cache's data; CoreGraphics: 3144 locations on 18 pages): the pass at the end of the link() of the main program or of an inserted library patches the ones loaded
 // so far, and the pass that ImageLoader::link() starts through the bound notification of a dlopen patches the ones that dlopen
 // loaded, before they run. An image that an earlier pass has seen may have run, so when a stand-in appears later
 // its plain locations stay as they are, and the count of such images is logged under the verbose mapping option.
@@ -2097,6 +2097,18 @@ static void overrideSplitCacheGotSlots()
 	for (const ImageLoader* image : sAllImages) {
 		uint32_t index;
 		if ( !image->inSharedCache() || !cache->findMachHeaderImageIndex(image->machHeader(), index) )
+			continue;
+		if ( clientActions.size() <= index )
+			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
+		const bool seen = (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
+		clientActions[index] = seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch;
+		anyNewClient |= !seen;
+	}
+	// A replaced cache image is never loaded, but its code and data still run through the exports the stand-in lacks (they keep the cache's
+	// definition), so its own pointers to replaced exporters (a __cfstring isa) must be Darling's too: it is a client like a loaded cache image.
+	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
+		const uint32_t index = record.cacheImageIndex;
+		if ( dyld3::sharedCachePathIsAllowListed(cache->getIndexedImagePath(index), dyld3::sharedCacheAllowList()) )
 			continue;
 		if ( clientActions.size() <= index )
 			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
