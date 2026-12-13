@@ -111,6 +111,7 @@ PATCH_PLAIN = [
     (0x48, 1, "_OBJC_CLASS_$_beta", 3, dict(auth_=1, key_data=1, disc=1, addend=8)),   # export kind 8, set to a kind that is not understood in the override test
     (0x80, 1, "_alpha", 2, dict(auth_=1, addr_div=1, disc=0x0ABC, addend=1)),      # a second client, image 2 (libexpb)
     (0x88, 1, "_gamma", 2, dict(auth_=1, key_data=1, disc=7)),
+    (0xa0, 1, "_alpha", 1, dict(auth_=1, disc=0x0BCD, addend=2)),      # a third client of exporter 1, image 1: with the clients 3 and 2 before it, two Patch clients that are not adjacent
     (0x50, 2, "_bravo", 3, dict(auth_=1, addr_div=1, key_data=1)),
     (0x58, 2, "_bravo", 3, dict(auth_=1, disc=0x0042, addend=4)),
     (0x60, 2, "_charlie", 3, dict(auth_=1, disc=5)),                      # the resolver has no address for _charlie

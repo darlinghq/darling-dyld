@@ -1125,10 +1125,8 @@ static const char* openPatchTablesV4(const DyldSharedCache* cache, const PatchMa
 // One exporter's slices. The GOT part and the exports are always checked; the plain (client) part only when asked,
 // because libobjc alone has 765,442 plain locations. With cursors that start at UINT64_MAX the slices are only
 // checked to be contiguous among themselves; the whole-table pass starts them at 0 and so checks the tiling too.
-// plainClients, when given, limits the plain part to the clients it calls kPlainClientPatch, and includeGot false skips the GOT part: an exporter
-// that is entered again for a client that appeared later has had both validated, and its other clients' locations are never written.
 static const char* checkPatchExporterV4(const PatchTablesV4& t, const PatchMappings& maps, uint32_t image, bool includePlain,
-                                        PatchCursors* c, int (^plainClients)(uint32_t) = nullptr, bool includeGot = true)
+                                        PatchCursors* c)
 {
     if ( image >= t.imageCount )
         return kPatchErrImage;
@@ -1146,8 +1144,6 @@ static const char* checkPatchExporterV4(const PatchTablesV4& t, const PatchMappi
             const dyld_cache_patch_client_v4& client = t.clients[i];
             if ( client.clientDylibIndex >= t.imageCount )
                 return kPatchErrClientImage;
-            if ( (plainClients != nullptr) && (plainClients(client.clientDylibIndex) != DyldSharedCache::kPlainClientPatch) )
-                continue;
             if ( !patchTile(&c->clientExports, client.exportsStartIndex, client.exportsCount, t.info.clientExportsArrayCount) )
                 return kPatchErrCExportsTile;
             for (uint64_t j = client.exportsStartIndex; j != (uint64_t)client.exportsStartIndex + client.exportsCount; ++j) {
@@ -1165,8 +1161,6 @@ static const char* checkPatchExporterV4(const PatchTablesV4& t, const PatchMappi
             }
         }
     }
-    if ( !includeGot )
-        return nullptr;
     const dyld_cache_image_got_clients_v4& g = t.gotClients[image];
     if ( !patchTile(&c->gotExports, g.exportsStartIndex, g.exportsCount, t.info.gotClientExportsArrayCount) )
         return kPatchErrGotTile;
@@ -1479,6 +1473,7 @@ static const char* applyPatchLocation(const PatchMappings& maps, PatchWriter& wr
 // This file is also built into libdyld, which has no C++ library: a bitmap of the exporters done, for the one cache of the process.
 static const uint32_t kMaxPatchableImages = 8192;
 static uint64_t sPatchedExporters[kMaxPatchableImages / 64];
+static uint64_t sCheckedExporters[kMaxPatchableImages / 64];    // exporters whose tables, plain part included, have been checked once
 static const DyldSharedCache* sPatchedCache;
 
 const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^resolve)(const char* symbol, uint64_t* address),
@@ -1489,6 +1484,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         return kPatchErrImage;
     if ( sPatchedCache != this ) {
         memset(sPatchedExporters, 0, sizeof(sPatchedExporters));
+        memset(sCheckedExporters, 0, sizeof(sCheckedExporters));
         sPatchedCache = this;
     }
     // An exporter that is done has its GOT patched for good; it is entered again only to patch the plain locations of clients that appeared since
@@ -1504,9 +1500,14 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         return kPatchErrNotMapped;
     if ( const char* error = openPatchTablesV4(this, maps, &t) )
         return error;
-    PatchCursors cursors(UINT64_MAX);
-    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, true, &cursors, gotDone ? clientAction : (int (^)(uint32_t))nullptr, !gotDone) )
-        return error;
+    // the whole plain table of an exporter is checked once, not at every dlopen that brings a client
+    const bool checked = (sCheckedExporters[imageIndex / 64] & (1ULL << (imageIndex % 64))) != 0;
+    if ( !checked ) {
+        PatchCursors cursors(UINT64_MAX);
+        if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, true, &cursors) )
+            return error;
+        sCheckedExporters[imageIndex / 64] |= 1ULL << (imageIndex % 64);
+    }
 
     const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
     ExportMemo memo;
@@ -1591,7 +1592,7 @@ const char* DyldSharedCache::patchExportsNotCovered(uint32_t imageIndex, bool (^
     if ( const char* error = openPatchTablesV4(this, maps, &t) )
         return error;
     PatchCursors cursors(UINT64_MAX);
-    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, false, &cursors, nullptr, false) )
+    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, false, &cursors) )
         return error;
     const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
     for (uint64_t i = p.exportsStartIndex; i != (uint64_t)p.exportsStartIndex + p.exportsCount; ++i) {

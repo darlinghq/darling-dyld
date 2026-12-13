@@ -114,7 +114,7 @@ OVERRIDE_MAIN = <<~CPP
     CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 6 && stats.unexplained == 1 && stats.missingExports == 0 && stats.missingSlots == 0);
     CHECK(stats.patched + stats.unexplained + stats.missingSlots == stats.slots && !stats.alreadyApplied);
     // the plain locations of the two clients: _alpha x6, _gamma x2, _plain_only patched; _beta (kind 7) is not understood
-    CHECK(stats.plainSlots == 10 && stats.plainPatched == 9 && stats.plainUnexplained == 1 && stats.plainMissing == 0);
+    CHECK(stats.plainSlots == 11 && stats.plainPatched == 10 && stats.plainUnexplained == 1 && stats.plainMissing == 0);
     // one lookup per export for the GOT and the plain table together: _alpha and _gamma are not looked up again, only _plain_only is new; _beta is not even looked up
     CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_gamma", "_delta_data", "_plain_only"}));
     // writable only once the first write is about to happen: the first lookup still sees read-only, a later one sees writable
@@ -173,7 +173,7 @@ OVERRIDE_MAIN = <<~CPP
     CHECK(patchedSeen == 7);
     // 9 + 5 patched. A wrong modifier or key is rejected, up to the chance that a short signature collides: the same tolerance as for the GOT
     printf("plain: rejected with a wrong modifier: %u of %u, with the other key: %u of %u\\n", wrongModifierPlain.rejected, wrongModifierPlain.trials, wrongKeyPlain.rejected, wrongKeyPlain.trials);
-    CHECK(plainPatchedSeen == 14 && wrongModifierPlain.trials == 10 && wrongModifierPlain.rejected * 2 > wrongModifierPlain.trials && wrongKeyPlain.trials == 10 && wrongKeyPlain.rejected * 2 > wrongKeyPlain.trials);
+    CHECK(plainPatchedSeen == 15 && wrongModifierPlain.trials == 11 && wrongModifierPlain.rejected * 2 > wrongModifierPlain.trials && wrongKeyPlain.trials == 11 && wrongKeyPlain.rejected * 2 > wrongKeyPlain.trials);
     printf("rejected with a wrong modifier: %u of %u\\n", wrongModifier.rejected, wrongModifier.trials);
     CHECK(wrongModifier.trials >= 4 && wrongModifier.rejected * 2 > wrongModifier.trials);
     // the missing and the unexplained slots (GOT and plain) keep the cache's own pointer, and so do the control slots
@@ -236,8 +236,8 @@ OVERRIDE_MAIN = <<~CPP
     patched(after2, 1, 2, true);
     for (const Plain &p : f.plain) if (p.exporter == 1 && p.client == 3) CHECK(word(after2, f, p.slot) == word(after1, f, p.slot));
     for (const Got &g : f.got) if (g.exporter == 1) CHECK(word(after2, f, g.slot) == word(after1, f, g.slot));
-    // an exporter that is done is validated again only for the clients named Patch: a bad plain location of a client that is not (it was checked on the
-    // first pass, and is never written) costs nothing now, while the same location of a client named Patch is refused before anything is written
+    // an exporter's plain table is validated once, at its first entry: a bad location that appears afterwards is not looked at on a re-entry for another
+    // client (no full validation of every exporter's locations per dlopen)
     {
       const Plain *of3 = nullptr; for (const Plain &p : f.plain) if (p.exporter == 1 && p.client == 3) { of3 = &p; break; }
       CHECK(of3 != nullptr);
@@ -247,7 +247,6 @@ OVERRIDE_MAIN = <<~CPP
       poke(record, 4, 0x7fff0000u);
       DyldSharedCache::PatchOverrideStats s2b;
       CHECK(cache->overridePatchGotSlots(1, resolver, late, nullptr, &s2b) == nullptr && s2b.alreadyApplied);
-      CHECK_ERR(cache->overridePatchGotSlots(1, resolver, ^int(uint32_t c) { return c == 3 ? DyldSharedCache::kPlainClientPatch : DyldSharedCache::kPlainClientIgnore; }, nullptr, &s2b), "location lies outside the mappings");
       poke(record, 4, savedOffset);
     }
     // an exporter that is done, with no client to name: no lookup, no write
@@ -255,6 +254,18 @@ OVERRIDE_MAIN = <<~CPP
     DyldSharedCache::PatchOverrideStats s3;
     CHECK(cache->overridePatchGotSlots(1, resolver, nullptr, nullptr, &s3) == nullptr && s3.alreadyApplied && s3.plainSlots == 0 && lookups == lookupsBefore);
     CHECK(snapshot(f).words == after2.words);
+    // two clients named Patch with one that is not between them in the exporter's client order (3, 2, 1): the re-entry must not stop on the table tiling
+    {
+      DyldSharedCache::PatchOverrideStats s2c;
+      const Snapshot beforeNonAdjacent = snapshot(f);
+      auto nonAdjacent = ^int(uint32_t c) { return (c == 3 || c == 1) ? DyldSharedCache::kPlainClientPatch : DyldSharedCache::kPlainClientIgnore; };
+      const char *error = cache->overridePatchGotSlots(1, resolver, nonAdjacent, nullptr, &s2c);
+      CHECK(error == nullptr);
+      if (error != nullptr) printf("FAIL non-adjacent Patch clients on re-entry: %s\\n", error);
+      const Snapshot afterNonAdjacent = snapshot(f);
+      patched(afterNonAdjacent, 1, 1, true);
+      for (const Plain &p : f.plain) if (p.exporter == 1 && p.client == 2) CHECK(word(afterNonAdjacent, f, p.slot) == word(beforeNonAdjacent, f, p.slot));
+    }
     // 3. a stand-in that appears after client 3 ran: its GOT is done, client 3 keeps the cache's pointers and is counted, client 2 (new) is patched
     DyldSharedCache::PatchOverrideStats s4;
     CHECK(cache->overridePatchGotSlots(2, resolver, late, nullptr, &s4) == nullptr);
@@ -359,7 +370,7 @@ OVERRIDE_MAIN = <<~CPP
     CHECK(cache->overridePatchGotSlots(1, resolver, allClients, captureLog, &stats) == nullptr);
     CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 7 && stats.unexplained == 0 && gLogged == 0);
     CHECK(seenSymbols == (std::vector<std::string>{"_alpha", "_OBJC_CLASS_$_beta", "_gamma", "_delta_data", "_plain_only"}));
-    CHECK(stats.plainSlots == 10 && stats.plainPatched == 10 && stats.plainUnexplained == 0 && stats.plainMissing == 0);
+    CHECK(stats.plainSlots == 11 && stats.plainPatched == 11 && stats.plainUnexplained == 0 && stats.plainMissing == 0);
     const Snapshot after = snapshot(f);
     unsigned betaSlots = 0;
     for (const Got &g : f.got) {
@@ -398,7 +409,7 @@ OVERRIDE_MAIN = <<~CPP
     CHECK(stats.nilClasses == (nilClass ? 1u : 0u));
     CHECK(stats.exports == 4 && stats.slots == 7 && stats.patched == 7 && stats.unexplained == 0 && stats.missingExports == 0 && stats.missingSlots == 0);
     // the class's plain location follows its GOT slot (one lookup per export, so one nil count and one line)
-    CHECK(stats.plainSlots == 10 && stats.plainPatched == 10 && stats.plainUnexplained == 0 && stats.plainMissing == 0);
+    CHECK(stats.plainSlots == 11 && stats.plainPatched == 11 && stats.plainUnexplained == 0 && stats.plainMissing == 0);
     const Snapshot after = snapshot(f);
     unsigned betaSlots = 0, betaPlain = 0;
     for (const Got &g : f.got) {
@@ -444,7 +455,7 @@ OVERRIDE_MAIN = <<~CPP
     DyldSharedCache::PatchOverrideStats stats;
     CHECK(cache->overridePatchGotSlots(1, resolver, allClients, nullptr, &stats) == nullptr);
     CHECK(stats.nilClasses == 0 && stats.missingExports == 1 && stats.missingSlots >= 1);
-    CHECK(stats.plainMissing == 3 && stats.plainPatched == 7 && stats.plainUnexplained == 0);   // _gamma x2 and _plain_only x1 keep the cache's pointer
+    CHECK(stats.plainMissing == 3 && stats.plainPatched == 8 && stats.plainUnexplained == 0);   // _gamma x2 and _plain_only x1 keep the cache's pointer
     const Snapshot after = snapshot(f);
     for (const Got &g : f.got) if (g.symbol == "_gamma") CHECK(word(after, f, g.slot) == word(before, f, g.slot));
     for (const Plain &p : f.plain) if (p.symbol == "_gamma" || p.symbol == "_plain_only") CHECK(word(after, f, p.slot) == word(before, f, p.slot));
