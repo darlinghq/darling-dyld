@@ -7341,10 +7341,12 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 	}
 
 	// Check if we should force the shared cache __DATA_CONST to read-only or read-write
+	bool dataConstReadOnlyRequested = false;
 	if ( dyld3::BootArgs::forceReadWriteDataConst() ) {
 		gEnableSharedCacheDataConst = false;
 	} else if ( dyld3::BootArgs::forceReadOnlyDataConst() ) {
 		gEnableSharedCacheDataConst = true;
+		dataConstReadOnlyRequested = true;
 	} else {
 		// __DATA_CONST is enabled by default for arm64(e) for now
 #if __arm64__ && __LP64__
@@ -7361,6 +7363,7 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 				gEnableSharedCacheDataConst = false;
 			} else if ( strcmp(dataConst, "RO") == 0 ) {
 				gEnableSharedCacheDataConst = true;
+				dataConstReadOnlyRequested = true;
 			} else {
 				dyld::warn("unknown option to DYLD_SHARED_REGION_DATA_CONST.  Valid options are: RW and RO\n");
 			}
@@ -7463,6 +7466,13 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 			// the cache is private to this process, and addImage only records its dylibs' UUIDs in that mode
 			gLinkContext.sharedRegionMode = ImageLoader::kUsePrivateSharedRegion;
 			sClosureMode = ClosureMode::Off;
+			// mapSplitCachePrivate maps __DATA_CONST read-only. Unless read-only was asked for, make it writable: libobjc writes to a cache
+			// image's __DATA_CONST when it registers the image after launch, if a disk stand-in defined one of its protocols first.
+			if ( !dataConstReadOnlyRequested ) {
+				gEnableSharedCacheDataConst = false;
+				sSharedCacheLoadInfo.loadAddress->changeDataConstPermissions(mach_task_self(), VM_PROT_READ | VM_PROT_WRITE,
+																			 (gLinkContext.verboseMapping ? &dyld::log : nullptr));
+			}
 		}
 	}
 #endif // !__ppc__
