@@ -1125,8 +1125,10 @@ static const char* openPatchTablesV4(const DyldSharedCache* cache, const PatchMa
 // One exporter's slices. The GOT part and the exports are always checked; the plain (client) part only when asked,
 // because libobjc alone has 765,442 plain locations. With cursors that start at UINT64_MAX the slices are only
 // checked to be contiguous among themselves; the whole-table pass starts them at 0 and so checks the tiling too.
+// plainClients, when given, limits the plain part to the clients it calls kPlainClientPatch, and includeGot false skips the GOT part: an exporter
+// that is entered again for a client that appeared later has had both validated, and its other clients' locations are never written.
 static const char* checkPatchExporterV4(const PatchTablesV4& t, const PatchMappings& maps, uint32_t image, bool includePlain,
-                                        PatchCursors* c)
+                                        PatchCursors* c, int (^plainClients)(uint32_t) = nullptr, bool includeGot = true)
 {
     if ( image >= t.imageCount )
         return kPatchErrImage;
@@ -1144,6 +1146,8 @@ static const char* checkPatchExporterV4(const PatchTablesV4& t, const PatchMappi
             const dyld_cache_patch_client_v4& client = t.clients[i];
             if ( client.clientDylibIndex >= t.imageCount )
                 return kPatchErrClientImage;
+            if ( (plainClients != nullptr) && (plainClients(client.clientDylibIndex) != DyldSharedCache::kPlainClientPatch) )
+                continue;
             if ( !patchTile(&c->clientExports, client.exportsStartIndex, client.exportsCount, t.info.clientExportsArrayCount) )
                 return kPatchErrCExportsTile;
             for (uint64_t j = client.exportsStartIndex; j != (uint64_t)client.exportsStartIndex + client.exportsCount; ++j) {
@@ -1161,6 +1165,8 @@ static const char* checkPatchExporterV4(const PatchTablesV4& t, const PatchMappi
             }
         }
     }
+    if ( !includeGot )
+        return nullptr;
     const dyld_cache_image_got_clients_v4& g = t.gotClients[image];
     if ( !patchTile(&c->gotExports, g.exportsStartIndex, g.exportsCount, t.info.gotClientExportsArrayCount) )
         return kPatchErrGotTile;
@@ -1499,7 +1505,7 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
     if ( const char* error = openPatchTablesV4(this, maps, &t) )
         return error;
     PatchCursors cursors(UINT64_MAX);
-    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, true, &cursors) )
+    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, true, &cursors, gotDone ? clientAction : (int (^)(uint32_t))nullptr, !gotDone) )
         return error;
 
     const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
@@ -1570,6 +1576,30 @@ const char* DyldSharedCache::overridePatchGotSlots(uint32_t imageIndex, bool (^r
         return kPatchErrRestore;
     if ( !gotDone )
         sPatchedExporters[imageIndex / 64] |= 1ULL << (imageIndex % 64);
+    return nullptr;
+}
+// Whether the exporter has an export that `covered` does not name: what a disk image standing in for the exporter leaves to the cache's own definition.
+const char* DyldSharedCache::patchExportsNotCovered(uint32_t imageIndex, bool (^covered)(const char* symbol), bool* anyKept) const
+{
+    *anyKept = false;
+    if ( imageIndex >= kMaxPatchableImages )
+        return kPatchErrImage;
+    PatchMappings maps;
+    PatchTablesV4 t;
+    if ( !patchMappings(this, &maps) )
+        return kPatchErrNotMapped;
+    if ( const char* error = openPatchTablesV4(this, maps, &t) )
+        return error;
+    PatchCursors cursors(UINT64_MAX);
+    if ( const char* error = checkPatchExporterV4(t, maps, imageIndex, false, &cursors, nullptr, false) )
+        return error;
+    const dyld_cache_image_patches_v4& p = t.patches[imageIndex];
+    for (uint64_t i = p.exportsStartIndex; i != (uint64_t)p.exportsStartIndex + p.exportsCount; ++i) {
+        if ( !covered(t.names + (t.exports[i].nameKind & 0x0fffffffu)) ) {
+            *anyKept = true;
+            break;
+        }
+    }
     return nullptr;
 }
 // ---- end of the patch info reader and override ----

@@ -236,6 +236,20 @@ OVERRIDE_MAIN = <<~CPP
     patched(after2, 1, 2, true);
     for (const Plain &p : f.plain) if (p.exporter == 1 && p.client == 3) CHECK(word(after2, f, p.slot) == word(after1, f, p.slot));
     for (const Got &g : f.got) if (g.exporter == 1) CHECK(word(after2, f, g.slot) == word(after1, f, g.slot));
+    // an exporter that is done is validated again only for the clients named Patch: a bad plain location of a client that is not (it was checked on the
+    // first pass, and is never written) costs nothing now, while the same location of a client named Patch is refused before anything is written
+    {
+      const Plain *of3 = nullptr; for (const Plain &p : f.plain) if (p.exporter == 1 && p.client == 3) { of3 = &p; break; }
+      CHECK(of3 != nullptr);
+      const uint64_t record = plainLocationRecord(f, *of3);
+      CHECK(record != 0);
+      uint32_t savedOffset; memcpy(&savedOffset, (void *)record, 4);
+      poke(record, 4, 0x7fff0000u);
+      DyldSharedCache::PatchOverrideStats s2b;
+      CHECK(cache->overridePatchGotSlots(1, resolver, late, nullptr, &s2b) == nullptr && s2b.alreadyApplied);
+      CHECK_ERR(cache->overridePatchGotSlots(1, resolver, ^int(uint32_t c) { return c == 3 ? DyldSharedCache::kPlainClientPatch : DyldSharedCache::kPlainClientIgnore; }, nullptr, &s2b), "location lies outside the mappings");
+      poke(record, 4, savedOffset);
+    }
     // an exporter that is done, with no client to name: no lookup, no write
     const unsigned lookupsBefore = lookups;
     DyldSharedCache::PatchOverrideStats s3;

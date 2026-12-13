@@ -104,6 +104,14 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         }
         return nullptr;
       }
+      // what the cache's exports are, for the check whether a stand-in leaves one to the cache (the names overridePatchGotSlots looks up)
+      mutable unsigned coverageChecks = 0;
+      const char *patchExportsNotCovered(uint32_t, bool (^covered)(const char *symbol), bool *anyKept) const {
+        ++coverageChecks; *anyKept = false;
+        std::vector<const char *> names = {"_open", "_close", "_nosuchsymbol", "_OBJC_CLASS_$_Gone"}; for (const std::string &extra : extraNames) names.push_back(extra.c_str());
+        for (const char *name : names) if (!covered(name)) *anyKept = true;
+        return nullptr;
+      }
       mutable std::vector<std::vector<int>> actionsOf;   // per call: the verdict for every image of the cache
       std::vector<std::string> extraNames; mutable std::vector<std::string> failed; bool failedHas(const char *n) const { for (const std::string &f : failed) if (f == n) return true; return false; } mutable std::map<std::string, uint64_t> lastAddress; mutable std::vector<bool> logOn, actionNull; mutable std::vector<uint64_t> patchedClients;
     };
@@ -120,7 +128,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       bool inSharedCache() const { return inCache; }
       // the real lookup is ImageLoader::findExportedSymbolAddress (searchReExports, resolvers run for a GOT pointer)
       bool findExportedSymbolAddress(const LinkContext &, const char *name, const ImageLoader *requestor, int ordinal, bool runResolver, const ImageLoader **foundIn, uintptr_t *address) const {
-        if (requestor != nullptr || ordinal != -1 || !runResolver) return false;
+        if (requestor != nullptr || ordinal != -1) return false;
         auto it = exports.find(name); if (it == exports.end()) return false;
         *foundIn = this; *address = it->second; return true;
       }
@@ -148,7 +156,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); sSplitCacheClassVerdicts.clear(); gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); sSplitCacheClassVerdicts.clear(); gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -212,12 +220,12 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       cache.applied.erase(0);
       sCacheExportersDone[0] = false;
       overrideSplitCacheGotSlots();
-      { unsigned running = 0; for (const std::string &l : logged) running += l.find("5 cache image(s) in the process have run already") != std::string::npos; CHECK(running == 1); }
+      { unsigned running = 0; for (const std::string &l : logged) running += l.find("5 cache image(s) seen by an earlier pass keep the cache's own pointers to its exports (the clients seen earlier: 2 loaded, 3 replaced)") != std::string::npos; CHECK(running == 1); }
       gLinkContext.verboseMapping = false;
 
       // --- a launch with an inserted library: nothing has run between its passes, so a stand-in that a later link() brings in patches the
-      // plain locations of the images that an earlier pass saw (after the launch the same pass leaves them alone), and the exporter
-      // that is done is not entered again for them ---
+      // plain locations of the images that an earlier pass saw (after the launch the same pass leaves them alone); the exporter that is
+      // done is entered again only for the clients that are new, which here is the image the new stand-in replaces ---
       for (bool launching : {true, false}) {
         reset(cache); gLinkContext.linkingMainExecutable = launching;
         sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
@@ -405,6 +413,20 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       overrideSplitCacheGotSlots();
       { const std::vector<int> want = {DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore};
         CHECK(cache.calls == std::vector<uint32_t>{1} && !cache.actionsOf.empty() && cache.actionsOf[0] == want); }
+
+      // --- a replaced image is a client only when its stand-in leaves some export to the cache; the check is made once per record ---
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      ImageLoader *covers = image("/usr/lib/system/libsystem_kernel.dylib"); covers->exports["_nosuchsymbol"] = 0x3000;   // defines everything but the objc class, which does not count
+      sAllImages.push_back(covers); sDiskOverridesOfCacheImages.push_back({covers, 1});
+      overrideSplitCacheGotSlots();
+      { const std::vector<int> want = {DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore};
+        CHECK(!cache.actionsOf.empty() && cache.actionsOf[0] == want); }                // index 1 is covered: not a client
+      shadow("/usr/lib/system/libsystem_c.dylib", 2);                                   // keeps _nosuchsymbol: a client
+      overrideSplitCacheGotSlots();
+      CHECK(cache.coverageChecks == 2);                                                 // each record asked once, however many passes
+      { const std::vector<int> want = {DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientPatch, DyldSharedCache::kPlainClientRunning, DyldSharedCache::kPlainClientIgnore, DyldSharedCache::kPlainClientIgnore};
+        CHECK(cache.actionsOf.back() == want); }                                        // a second pass patches only the new client
 
       // --- a reader error halts, naming the exporter and the reason ---
       reset(cache);

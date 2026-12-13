@@ -2006,6 +2006,8 @@ static struct { uint64_t patched, missing, unexplained, plainPatched, plainMissi
 // By cache image index: the images an earlier pass has seen in the process (they may have run, so their plain locations are never
 // patched later), and the exporters whose GOT is done.
 static std::vector<bool> sCacheImagesSeen, sCacheExportersDone;
+// By cache index of a replaced image: 1 when the stand-in leaves some export to the cache's own definition (decided once, when the record is first seen), 2 when it covers them all.
+static std::vector<uint8_t> sReplacedKeepsExports;
 // The first verdict on each objc class of an exporter (address 0: no definer): an exporter is entered again for clients that appear later, and
 // the fallback to another image is gated on objc not having registered, so a second lookup could nil a class that the GOT slots point at.
 // The names point into the cache's string table, which stays mapped and hands out the same pointer for an export every time.
@@ -2075,7 +2077,7 @@ static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbo
 // class only with the verbose mapping option). The clients' own data pointers to the exporter's symbols
 // (CoreFoundation's static allocator holds _malloc and _free; constant-string isas point at the cache's class) are rewritten too, or
 // cache code would use the cache's uninitialized copy of the library. Only for the cache images in the process and the ones a disk image replaces
-// (every write copies a page of the cache's data; CoreGraphics: 3144 locations on 18 pages): the pass at the end of the link() of the main program or of an inserted library patches the ones loaded
+// (every write copies a 16 KB page of the cache's data; the 193 replaced images of an Xcode run: 588,344 locations on 2,094 pages, 33 MB per process, a replaced image only when its stand-in leaves an export to the cache): the pass at the end of the link() of the main program or of an inserted library patches the ones loaded
 // so far, and the pass that ImageLoader::link() starts through the bound notification of a dlopen patches the ones that dlopen
 // loaded, before they run. An image that an earlier pass has seen may have run, so when a stand-in appears later
 // its plain locations stay as they are, and the count of such images is logged under the verbose mapping option.
@@ -2106,15 +2108,44 @@ static void overrideSplitCacheGotSlots()
 	}
 	// A replaced cache image is never loaded, but its code and data still run through the exports the stand-in lacks (they keep the cache's
 	// definition), so its own pointers to replaced exporters (a __cfstring isa) must be Darling's too: it is a client like a loaded cache image.
+	// One whose stand-in defines every export is unreachable and costs nothing. An objc class the stand-in lacks does not count: it is nil or another image's.
+	std::vector<bool> replacedOnly(clientActions.size(), false);
 	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
 		const uint32_t index = record.cacheImageIndex;
 		if ( dyld3::sharedCachePathIsAllowListed(cache->getIndexedImagePath(index), dyld3::sharedCacheAllowList()) )
 			continue;
+		if ( sReplacedKeepsExports.size() <= index )
+			sReplacedKeepsExports.resize(index + 1, 0);
+		if ( sReplacedKeepsExports[index] == 0 ) {
+			const ImageLoader* standIn = record.image;
+			bool anyKept = false;
+			const char* error = cache->patchExportsNotCovered(index, ^bool(const char* symbol) {
+				const ImageLoader* foundIn;
+				uintptr_t found;
+				return (strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)
+					|| standIn->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, false, &foundIn, &found);   // no resolver runs for a presence check
+			}, &anyKept);
+			if ( error != nullptr )
+				halt(mkstringf("split cache export check of '%s': %s\n", record.image->getInstallPath(), error));
+			sReplacedKeepsExports[index] = anyKept ? 1 : 2;
+		}
+		if ( sReplacedKeepsExports[index] != 1 )
+			continue;
 		if ( clientActions.size() <= index )
 			clientActions.resize(index + 1, DyldSharedCache::kPlainClientIgnore);
+		if ( replacedOnly.size() <= index )
+			replacedOnly.resize(index + 1, false);
+		replacedOnly[index] = replacedOnly[index] || (clientActions[index] == DyldSharedCache::kPlainClientIgnore);
 		const bool seen = (index < sCacheImagesSeen.size()) && sCacheImagesSeen[index];
 		clientActions[index] = seen ? DyldSharedCache::kPlainClientRunning : DyldSharedCache::kPlainClientPatch;
 		anyNewClient |= !seen;
+	}
+	uint64_t runningClients = 0, runningReplaced = 0;
+	for (size_t index = 0; index != clientActions.size(); ++index) {
+		if ( clientActions[index] != DyldSharedCache::kPlainClientRunning )
+			continue;
+		++runningClients;
+		runningReplaced += (index < replacedOnly.size()) && replacedOnly[index];
 	}
 	// Nothing has run while the launch links, so there a stand-in that is new in this pass gets the plain locations of every image in the process,
 	// the ones that an earlier launch pass saw included (a later link() of the launch can bring it in). The exporters that are done only get the new images.
@@ -2186,8 +2217,8 @@ static void overrideSplitCacheGotSlots()
 		plainWork += stats.plainSlots;
 		// dyld::log only, as below
 		if ( (stats.plainClientsRunning != 0) && verbose )
-			dyld::log("dyld: split cache plain override: %s: %llu cache image(s) in the process have run already and keep the cache's own pointers to its exports\n",
-					  installPath, (unsigned long long)stats.plainClientsRunning);
+			dyld::log("dyld: split cache plain override: %s: %llu cache image(s) seen by an earlier pass keep the cache's own pointers to its exports (the clients seen earlier: %llu loaded, %llu replaced)\n",
+					  installPath, (unsigned long long)stats.plainClientsRunning, (unsigned long long)(runningClients - runningReplaced), (unsigned long long)runningReplaced);
 		if ( stats.alreadyApplied )
 			continue;
 		// the cache applies an exporter once: a reloaded copy at another address would find its slots already done
