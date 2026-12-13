@@ -1,32 +1,31 @@
 # split-cache-replaced-cfstring
 
-Guest test for the plain-patch of replaced cache images. In split-cache mode, a cache image replaced
-by a Darling stand-in (CoreGraphics, policy=disk) still runs for the exports the stand-in lacks.
-Its `__cfstring` isa fields point at the cache's `___CFConstantStringClassReference`, which objc never
-realized, unless dyld repoints them as plain patch locations.
+Guest test for the plain-patch of replaced cache images. In a split shared cache run, a cache image
+that a Darling stand-in replaces (CoreGraphics, served from disk) still runs for the exports the
+stand-in does not define. Its constant strings (`__cfstring`) have an isa field that points at the
+cache's own `___CFConstantStringClassReference`, a class the Objective-C runtime never registered,
+unless dyld repoints it as a plain patch location. Messages to such a string recurse in forwarding.
 
-`split-cache-replaced-cfstring.c` loads CoreGraphics, finds the cache copy of CoreGraphics through the
-mapped cache header, and checks that every `__cfstring` isa is Darling's `__NSCFConstantString`. It
-then sends `length` to a sample of the strings, each in a forked child with `alarm(20)`, so a stack
-overflow in forwarding shows as a signal. It prints `PASS` or `FAIL`.
+`split-cache-replaced-cfstring.c` does the following:
 
-Build as an arm64 Darwin executable (`-target aarch64-apple-darwin20`, link libSystem and libobjc),
-then run in a guest with the split-cache environment of the slot:
+1. It loads CoreGraphics and proves it is the stand-in: the address of a public CoreGraphics function
+   (`dladdr`) must lie outside the mapped cache range. If CoreGraphics is served from the cache, the
+   old dyld already patches it, so the test prints `SKIP` instead of passing.
+2. It finds the cache copy of CoreGraphics through the cache header (`_dyld_get_shared_cache_range`,
+   `imagesOffsetSplit`/`imagesCountSplit`), applying the slide of the mapped cache.
+3. It counts the cache copy's exports that the stand-in does not define (export trie). With none, the
+   cache copy never runs and the test prints `SKIP`.
+4. It checks that every `__cfstring` isa is Darling's `__NSCFConstantString`, then sends `length` to a
+   sample of the strings, each in a forked child with `alarm(20)`, so a stack overflow shows as a signal.
 
-    DARLING_DISABLE_PTRAUTH=1 DARLING_DYLD_POLICY_LOG=1 \
-    DYLD_SHARED_CACHE_SPLIT_DIR=<cache dir> DYLD_SHARED_CACHE_SPLIT_POLICY=<policy leaving CoreGraphics on disk> \
+The kept exports are bound only from cache images, so a disk program cannot call them; the test reads
+the cache copy's strings directly instead.
+
+Exit codes and last line: `PASS` 0, `FAIL` 1 (the bug), `ERROR` 2 (setup problem: no cache, not a split
+cache, CoreGraphics did not load), `SKIP` 77.
+
+Build for the guest (`-target aarch64-apple-darwin20`, link libSystem and libobjc) and run it with the
+split-cache environment, with CoreGraphics left on disk by the policy file:
+
+    DYLD_SHARED_CACHE_SPLIT_DIR=<split cache dir> DYLD_SHARED_CACHE_SPLIT_POLICY=<policy file> \
     ./split-cache-replaced-cfstring
-
-Results in the xui-rmin slot (CoreGraphics on disk), same environment for both:
-
-    dyld before the fix (dyld.pre-it54):
-      cache CoreGraphics __cfstring: 1586 strings at 0x1eed1cd20, want isa 0x305b4daa0
-      1586 of 1586 isa fields are not Darling's __NSCFConstantString (first isa 0x1ecf5e6f8)
-      FAIL
-    dyld with the fix (de43d40c):
-      0 of 1586 isa fields are not Darling's __NSCFConstantString (first isa 0x305b4daa0)
-      PASS
-
-The kept exports cannot be called from a disk program (they are bound only from cache images), so the
-test reads the cache copy's strings directly. With the old dyld the sampled `length` sends still
-succeeded in this minimal process; the isa check is what fails.
