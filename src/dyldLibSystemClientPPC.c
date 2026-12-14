@@ -338,6 +338,38 @@ uint32_t dyld_get_program_sdk_version(void)
 }
 
 /*
+ * The minimum OS version an image records in its LC_VERSION_MIN_MACOSX command. An image without one (built by the
+ * tools of Mac OS X 10.4 and earlier) is taken to need 10.4, as sdk_version() takes it to be built with the 10.4 SDK.
+ */
+static uint32_t min_os_version(const struct mach_header *mh)
+{
+	uint32_t index = 0;
+
+	for (const struct load_command *lc = first_command(mh); lc != NULL; lc = next_command(mh, lc, &index)) {
+		if (lc->cmd == LC_VERSION_MIN_MACOSX) {
+			return ((const struct version_min_command *)lc)->version;
+		}
+	}
+	return 0x000A0400;
+}
+
+uint32_t dyld_get_program_min_os_version(void)
+{
+	return min_os_version(_dyld_get_image_header(0));
+}
+
+/* dyld2 runs on the stack of the process and does not allocate a protected stack of its own: the range is empty */
+void _dyld_stack_range(const void **stackBottom, const void **stackTop)
+{
+	if (stackBottom != NULL) {
+		*stackBottom = NULL;
+	}
+	if (stackTop != NULL) {
+		*stackTop = NULL;
+	}
+}
+
+/*
  * The helpers libSystem gives dyld (dyldLibSystemInterface.h) once it is initialized: dyld runs the initializers of other
  * images only after it has them, and takes its global lock, the dlerror() buffers, malloc and the termination routines
  * from them.
