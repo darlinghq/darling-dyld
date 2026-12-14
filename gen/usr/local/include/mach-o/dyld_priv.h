@@ -421,6 +421,12 @@ extern void dyld_get_image_versions(const struct mach_header* mh, void (^callbac
 // dyld_spring_2021_os_versions => bridgeos 5.3 / ios 14.5 / macos 11.3 / tvos 14.5 / watchos 7.4
 #define dyld_spring_2021_os_versions                    ({ (dyld_build_version_t){0xffffffff, 0x007e50301}; })
 
+// dyld_fall_2022_os_versions => bridgeos 7.0 / driverkit 22.0 / ios 16.0 / macos 13.0 / tvos 16.0 / watchos 9.0
+#define dyld_fall_2022_os_versions                      ({ (dyld_build_version_t){0xffffffff, 0x007e60901}; })
+
+// dyld_fall_2023_os_versions => bridgeos 8.0 / driverkit 23.0 / ios 17.0 / macos 14.0 / tvos 17.0 / watchos 10.0
+#define dyld_fall_2023_os_versions                      ({ (dyld_build_version_t){0xffffffff, 0x007e70901}; })
+
 
 #define dyld_platform_version_macOS_10_0                ({ (dyld_build_version_t){PLATFORM_MACOS, DYLD_MACOSX_VERSION_10_0}; })
 #define dyld_platform_version_macOS_10_1                ({ (dyld_build_version_t){PLATFORM_MACOS, DYLD_MACOSX_VERSION_10_1}; })
