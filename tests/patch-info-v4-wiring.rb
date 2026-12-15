@@ -228,6 +228,40 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       familyCase(true, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
       CHECK(cache.lastAddress.count("_close") == 0);
 
+      // --- one pass, two stand-ins: the siblings found for the first are not the second's (it has no umbrella) ---
+      { reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+        ImageLoader *standA = image("/usr/lib/system/libsystem_malloc.dylib"); standA->exports.erase("_close");
+        ImageLoader *standB = image("/usr/lib/system/libsystem_c.dylib"); standB->exports.erase("_close");
+        ImageLoader *sib = sibling("/usr/lib/system/libsystem_info.dylib", 0x5000);
+        ImageLoader *umbrella = image("/usr/lib/libSystem.B.dylib"); umbrella->reExports = {standA, sib};
+        for (ImageLoader *i : {sib, umbrella, standA, standB}) sAllImages.push_back(i);
+        sDiskOverridesOfCacheImages.push_back({standA, 1}); sDiskOverridesOfCacheImages.push_back({standB, 2});
+        gLinkContext.verboseMapping = true;
+        overrideSplitCacheGotSlots();
+        gLinkContext.verboseMapping = false;
+        bool aGotClose = false, bGotClose = false;
+        for (const std::string &l : logged) { aGotClose |= l.find("libsystem_malloc.dylib _close ->") != std::string::npos; bGotClose |= l.find("libsystem_c.dylib _close ->") != std::string::npos; }
+        CHECK(aGotClose && !bGotClose); }
+
+      // --- two umbrellas re-export the same stand-in: the siblings of the one that comes first in sAllImages win ---
+      auto twoUmbrellas = [&](bool firstUmbrellaFirst, uintptr_t closeOfS1, uintptr_t closeOfS2) {
+        reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+        ImageLoader *standIn = image("/usr/lib/system/libsystem_malloc.dylib"); standIn->exports.erase("_close");
+        ImageLoader *s1 = sibling("/usr/lib/system/libsystem_info.dylib", closeOfS1), *s2 = sibling("/usr/lib/system/libsystem_c.dylib", closeOfS2);
+        if (closeOfS1 == 0) s1->exports.clear();
+        if (closeOfS2 == 0) s2->exports.clear();
+        ImageLoader *u1 = image("/usr/lib/libSystem.B.dylib"), *u2 = image("/usr/lib/libSystem.C.dylib");
+        u1->reExports = {standIn, s1}; u2->reExports = {standIn, s2};
+        for (ImageLoader *i : {s1, s2}) sAllImages.push_back(i);
+        if (firstUmbrellaFirst) { sAllImages.push_back(u1); sAllImages.push_back(u2); } else { sAllImages.push_back(u2); sAllImages.push_back(u1); }
+        sAllImages.push_back(standIn); sDiskOverridesOfCacheImages.push_back({standIn, 1});
+        overrideSplitCacheGotSlots();
+      };
+      twoUmbrellas(true, 0x5000, 0x7000);  CHECK(cache.lastAddress["_close"] == 0x5000);
+      twoUmbrellas(false, 0x5000, 0x7000); CHECK(cache.lastAddress["_close"] == 0x7000);
+      twoUmbrellas(true, 0, 0x7000);       CHECK(cache.lastAddress["_close"] == 0x7000);   // only the later umbrella's sibling defines it
+      twoUmbrellas(true, 0x5000, 0);       CHECK(cache.lastAddress["_close"] == 0x5000);   // only the earlier umbrella's sibling defines it
+
       // --- a reader error halts, naming the exporter and the reason ---
       reset(cache);
       cache.error = "patch info is damaged";
