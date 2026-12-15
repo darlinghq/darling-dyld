@@ -9,9 +9,11 @@
 #include <mach-o/loader.h>
 
 // The section each kind names, in _dyld_section_location_kind order. Darwin fills SectionLocations from the
-// same image sections; matching by section name is enough because these occur at most once per image.
+// same image sections (dyld-1231.3 JustInTimeLoader.cpp:1090-1135): the Swift kinds name __TEXT sections, the objc
+// kinds sections of a __DATA* segment. A section name is 16 bytes, so the Swift names are spelled __swift5_replac2
+// and __swift5_acfuncs, as Swift's ImageInspectionCommon.h does.
 static const char* const kObjCSectionNames[] = {
-    "__swift5_protos", "__swift5_proto", "__swift5_types", "__swift5_replace", "__swift5_replace2", "__swift5_ac_funcs",
+    "__swift5_protos", "__swift5_proto", "__swift5_types", "__swift5_replace", "__swift5_replac2", "__swift5_acfuncs",
     "__objc_imageinfo", "__objc_selrefs", "__objc_msgrefs", "__objc_classrefs", "__objc_superrefs",
     "__objc_protorefs", "__objc_classlist", "__objc_nlclslist", "__objc_stublist", "__objc_catlist",
     "__objc_catlist2", "__objc_nlcatlist", "__objc_protolist", "__objc_fork_ok", "__objc_rawisa",
@@ -48,6 +50,8 @@ static inline struct _dyld_section_info_result lookupObjCSectionInfo(const struc
     if ( (unsigned)kind >= (unsigned)_dyld_section_location_count )
         return { nullptr, (size_t)-1 };
     const mach_header_64* hdr = (const mach_header_64*)mh;
+    if ( hdr->magic != MH_MAGIC_64 )
+        return { nullptr, 0 };
     uint64_t imageVMBase = 0;
     bool haveVMBase = false;
     forEachSegmentCommand(hdr, [&](const segment_command_64* seg) {
@@ -61,13 +65,18 @@ static inline struct _dyld_section_info_result lookupObjCSectionInfo(const struc
     if ( !haveVMBase )
         return { nullptr, 0 };
     const char* name = kObjCSectionNames[kind];
+    const bool isSwiftKind = (kind <= _dyld_section_location_text_swift5_ac_funcs);
     struct _dyld_section_info_result found = { nullptr, 0 };
     forEachSegmentCommand(hdr, [&](const segment_command_64* seg) {
         if ( seg->nsects > (seg->cmdsize - sizeof(segment_command_64))/sizeof(section_64) )
             return true;
         const section_64* sect = (const section_64*)((const uint8_t*)seg + sizeof(segment_command_64));
+        const bool segmentMatches = isSwiftKind ? (strncmp(seg->segname, "__TEXT", sizeof(seg->segname)) == 0)
+                                                : (strncmp(seg->segname, "__DATA", 6) == 0);
         for (uint32_t s = 0; s != seg->nsects; ++s) {
             // A 16-byte sectname has no terminator; compare within the field, not past it.
+            if ( !segmentMatches )
+                break;
             if ( strncmp(sect[s].sectname, name, sizeof(sect[s].sectname)) == 0 ) {
                 found = { (uint8_t*)mh + (sect[s].addr - imageVMBase), (size_t)sect[s].size };
                 return false;

@@ -243,7 +243,9 @@ static const struct dyld_func dyld_funcs[] = {
     {"__dyld_get_dlopen_image_header",					(void*)_dyld_get_dlopen_image_header },
     {"__dyld_is_memory_immutable",						(void*)_dyld_is_memory_immutable },
     {"__dyld_objc_notify_register",						(void*)_dyld_objc_notify_register },
+#if !__ppc__
     {"__dyld_lookup_section_info",						(void*)_dyld_lookup_section_info },
+#endif
     {"__dyld_get_shared_cache_uuid",					(void*)_dyld_get_shared_cache_uuid },
     {"__dyld_is_preoptimized_objc_image_loaded",		(void*)_dyld_is_preoptimized_objc_image_loaded },
     {"__dyld_objc_class_count",							(void*)_dyld_objc_class_count },
@@ -2290,6 +2292,7 @@ bool _dyld_get_shared_cache_uuid(uuid_t uuid)
 	return dyld::sharedCacheUUID(uuid);
 }
 
+#if !__ppc__
 // The dyld executable has no dyld3/APIs.cpp, so it needs its own copy; libdyld's lives there.
 struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
 														   _dyld_section_location_info_t locationHandle,
@@ -2300,6 +2303,7 @@ struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_hea
 	(void)locationHandle;
 	return lookupObjCSectionInfo(mh, kind);
 }
+#endif
 
 const void* _dyld_get_shared_cache_range(size_t* length)
 {

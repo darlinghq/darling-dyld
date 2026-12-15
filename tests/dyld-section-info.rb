@@ -1,7 +1,7 @@
 # _dyld_lookup_section_info (Apple's dyld-1231.3 DyldAPIs.cpp:2981-3016, which Swift's runtime and the cache's
 # libobjc import): its row in dyldAPIs.cpp's lookup table, its declarations, the section-kind enum in dyld's order,
 # libdyld's wrapper, and the section lookup itself, whose text is cut out of dyld3/ObjCSectionInfo.h and replayed
-# against hand-built mach headers (a NULL handle reads the image's own sections). Two mutants of the lookup must
+# against hand-built mach headers (a NULL handle reads the image's own sections). Five mutants of the lookup must
 # each fail.
 # Usage: ruby tests/dyld-section-info.rb [checkout]
 require 'tmpdir'
@@ -101,7 +101,7 @@ PRELUDE = <<~'CPP'
   #include <stdio.h>
   #include <stdlib.h>
 
-  enum { LC_SEGMENT_64 = 0x19 };
+  enum { LC_SEGMENT_64 = 0x19, MH_MAGIC_64 = 0xfeedfacf };
 
   struct mach_header {
     uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags;
@@ -288,6 +288,41 @@ DRIVER = <<~'CPP'
     expect("ncmds larger than the command area", lookupObjCSectionInfo((const struct mach_header*)lh, _dyld_section_location_data_class_list),
            NULL, 0);
 
+
+    // Swift sections (names are 16 bytes: __swift5_replac2 and __swift5_acfuncs) live in __TEXT.
+    static uint8_t swiftImage[0x600];
+    struct mach_header_64* sw = (struct mach_header_64*)swiftImage;
+    sw->magic = 0xfeedfacf; sw->ncmds = 2;
+    struct segment_command_64* swText = (struct segment_command_64*)(swiftImage + sizeof(*sw));
+    swText->cmd = 0x19; swText->cmdsize = sizeof(*swText) + 5 * sizeof(struct section_64);
+    setName(swText->segname, "__TEXT"); swText->vmaddr = base; swText->fileoff = 0; swText->nsects = 5;
+    struct section_64* swSects = (struct section_64*)(swText + 1);
+    const char* swNames[5] = { "__swift5_types", "__swift5_replace", "__swift5_replac2", "__swift5_acfuncs", "__swift5_protos" };
+    for (int i = 0; i < 5; i++) {
+      setName(swSects[i].sectname, swNames[i]); setName(swSects[i].segname, "__TEXT");
+      swSects[i].addr = base + 0x200 + 0x10 * i; swSects[i].size = 0x10 + i;
+    }
+    struct segment_command_64* swData = (struct segment_command_64*)((uint8_t*)swText + swText->cmdsize);
+    swData->cmd = 0x19; swData->cmdsize = sizeof(*swData) + 2 * sizeof(struct section_64);
+    setName(swData->segname, "__DATA"); swData->vmaddr = base + 0x300; swData->fileoff = 0x300; swData->nsects = 2;
+    struct section_64* swDataSects = (struct section_64*)(swData + 1);
+    setName(swDataSects[0].sectname, "__swift5_proto"); swDataSects[0].addr = base + 0x310; swDataSects[0].size = 8;
+    setName(swDataSects[1].sectname, "__objc_classlist"); swDataSects[1].addr = base + 0x320; swDataSects[1].size = 0x18;
+    sw->sizeofcmds = swText->cmdsize + swData->cmdsize;
+    const struct mach_header* swh = (const struct mach_header*)sw;
+    expect("swift5_types", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_types), swiftImage + 0x200, 0x10);
+    expect("swift5_replace is not swift5_replac2", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_replace), swiftImage + 0x210, 0x11);
+    expect("swift5_replace2 is __swift5_replac2", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_replace2), swiftImage + 0x220, 0x12);
+    expect("swift5_ac_funcs is __swift5_acfuncs", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_ac_funcs), swiftImage + 0x230, 0x13);
+    expect("swift5_protos", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_protos), swiftImage + 0x240, 0x14);
+    expect("a swift section outside __TEXT is not found", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_proto), NULL, 0);
+    expect("an objc section in a __DATA segment", lookupObjCSectionInfo(swh, _dyld_section_location_data_class_list), swiftImage + 0x320, 0x18);
+    setName(swData->segname, "__TEXT_X");   // an objc section is not found in a segment that is not __DATA*
+    expect("an objc section outside __DATA* is not found", lookupObjCSectionInfo(swh, _dyld_section_location_data_class_list), NULL, 0);
+    setName(swData->segname, "__DATA");
+    sw->magic = 0xfeedface;
+    expect("a header that is not a 64-bit Mach-O", lookupObjCSectionInfo(swh, _dyld_section_location_text_swift5_types), NULL, 0);
+
     if ( failures != 0 )
       return 1;
     printf("all section lookup cases pass\n");
@@ -311,6 +346,9 @@ Dir.mktmpdir do |dir|
   mutants = [
     ['kind bound removed', '(unsigned)kind >= (unsigned)_dyld_section_location_count', 'false'],
     ['section address not made image relative', 'sect[s].addr - imageVMBase', 'sect[s].addr'],
+    ['17-character swift names', '"__swift5_replac2", "__swift5_acfuncs"', '"__swift5_replace2", "__swift5_ac_funcs"'],
+    ['segment not checked', 'if ( !segmentMatches )', 'if ( false )'],
+    ['magic not checked', 'if ( hdr->magic != MH_MAGIC_64 )', 'if ( false )'],
   ]
   mutants.each do |name, from, to|
     src = lookup_source(SECTION_INFO)
