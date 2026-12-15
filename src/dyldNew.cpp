@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef DYLD_NEW_HOST_TEST
 #include <mach/mach.h>
 #include <sys/mman.h>
 
@@ -33,6 +34,7 @@ extern "C" void* __dso_handle;
 
 #include "dyld2.h"
 #include "dyldLibSystemInterface.h"
+#endif
 
 //
 //	 dyld initially allocates all memory from a pool inside dyld.
@@ -61,6 +63,69 @@ struct dyld_static_pool {
 static uint8_t initialPoolContent[DYLD_POOL_CHUNK_SIZE] __attribute__((__aligned__(16)));
 static dyld_static_pool initialPool = { NULL, initialPoolContent, &initialPoolContent[DYLD_POOL_CHUNK_SIZE] };
 static dyld_static_pool* currentPool = &initialPool;
+
+#ifndef DYLD_MAX_TRACKED_POOLS
+#define DYLD_MAX_TRACKED_POOLS 2048
+#endif
+#if DYLD_MAX_TRACKED_POOLS < 1
+#error "DYLD_MAX_TRACKED_POOLS must be at least 1"
+#endif
+
+struct dyld_pool_range {
+	uintptr_t start;
+	uintptr_t end;
+};
+
+// Keep tracked ranges zero-initialized in .bss so libSystem free() avoids walking all pool chunks.
+static dyld_pool_range sDynamicPools[DYLD_MAX_TRACKED_POOLS];
+static size_t sDynamicPoolCount;
+static uintptr_t sDynamicPoolMin;
+static uintptr_t sDynamicPoolMax;
+static dyld_static_pool* sOverflowStopPool;
+
+static void recordDynamicPool(dyld_static_pool* pool)
+{
+	const uintptr_t start = (uintptr_t)pool->pool;
+	const uintptr_t end = (uintptr_t)pool->end;
+	if ( (sDynamicPoolCount == 0) || (start < sDynamicPoolMin) )
+		sDynamicPoolMin = start;
+	if ( end > sDynamicPoolMax )
+		sDynamicPoolMax = end;
+	if ( sDynamicPoolCount < DYLD_MAX_TRACKED_POOLS ) {
+		size_t pos = sDynamicPoolCount;
+		while ( (pos > 0) && (sDynamicPools[pos - 1].start > start) ) {
+			sDynamicPools[pos] = sDynamicPools[pos - 1];
+			--pos;
+		}
+		sDynamicPools[pos] = { start, end };
+		++sDynamicPoolCount;
+	} else if ( sOverflowStopPool == NULL ) {
+		// Pools allocated after sDynamicPools fills lie between currentPool and this marker.
+		sOverflowStopPool = pool->previousPool;
+	}
+}
+
+static bool isInDynamicPool(uintptr_t addr)
+{
+	size_t lo = 0;
+	size_t hi = sDynamicPoolCount;
+	while ( lo < hi ) {
+		size_t mid = lo + (hi - lo) / 2;
+		if ( sDynamicPools[mid].start <= addr )
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if ( (lo > 0) && (addr < sDynamicPools[lo - 1].end) )
+		return true;
+	if ( sOverflowStopPool != NULL ) {
+		for (dyld_static_pool* p = currentPool; (p != sOverflowStopPool) && (p != NULL); p = p->previousPool) {
+			if ( ((uintptr_t)p->pool <= addr) && (addr < (uintptr_t)p->end) )
+				return true;
+		}
+	}
+	return false;
+}
 
 
 void* malloc(size_t size)
@@ -93,6 +158,7 @@ void* malloc(size_t size)
 			newPool->end = (uint8_t*)(addr + DYLD_POOL_CHUNK_SIZE);
 			newPool->previousPool = currentPool;
 			currentPool = newPool;
+			recordDynamicPool(newPool);
 			if ( (currentPool->current + size) > currentPool->end ) {
 				dyld::log("dyld memory pool exhausted: size=%lu\n", size);
 				dyld::halt("dyld memory pool exhausted\n");
@@ -108,13 +174,13 @@ void* malloc(size_t size)
 
 void free(void* ptr)
 {
+	if ( ptr == NULL )
+		return;
 	// ignore any pointer within dyld (i.e. stuff from pool or static strings)
 	if ( (dyld::gLibSystemHelpers != NULL) && ((ptr < &__dso_handle) || (ptr >= &initialPoolContent[DYLD_POOL_CHUNK_SIZE])) ) {
-		// ignore stuff in any dynamically alloated dyld pools
-		for (dyld_static_pool* p = currentPool; p != NULL; p = p->previousPool) {
-			if ( (p->pool <= ptr) && (ptr < p->end) ) {
-				// do nothing, pool entries can't be reclaimed
-				//dyld::log("free(%p) from dynamic pool\n", ptr);
+		if ( sDynamicPoolCount != 0 ) {
+			uintptr_t addr = (uintptr_t)ptr;
+			if ( (addr >= sDynamicPoolMin) && (addr < sDynamicPoolMax) && isInDynamicPool(addr) ) {
 				return;
 			}
 		}
