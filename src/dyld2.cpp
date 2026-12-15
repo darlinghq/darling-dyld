@@ -1987,13 +1987,13 @@ static void runRuntimeInitializersFirst(ImageLoader::InitializerTimingList& timi
 // What the GOT override has done so far in this process.
 static struct { uint64_t patched, missing, unexplained, nilClasses; } sSplitCachePatchTotals;
 
-// An objc class can sit in another library of the family than in the cache, or in another stand-in: Darling defines some classes in
-// another framework than Apple does (UIFont is in the AppKit stand-in here, in UIFoundation there). The cache's copy of such a class
-// stays in its replaced, never loaded image, and objc aborts on the first message that reaches it ("no class for metaclass"), so
-// before the class is set to nil it is looked up in the other re-exports of every loaded disk image that re-exports the stand-in, and
-// in every other loaded disk image but the main program (on the Darling images of the 227 classes a run left to nil, 8 were
-// defined by an image that is not a stand-in, e.g. libdispatch). The first definer in load order wins. A Darling rule with no Apple counterpart.
-static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
+// An export can sit in another library of the libSystem family on Darling than in the cache: Apple's libsystem_malloc
+// exports reallocf, Darling's is in libsystem_c. The stand-in's clients reach both through the umbrella that re-exports
+// them, so look in the other re-exports of every loaded disk image that re-exports the stand-in. Otherwise the cache keeps
+// its own reallocf while malloc, realloc and free are Darling's, and reallocf is handed pointers its allocator never made.
+// The same rule as the override in ImageLoaderMachOCompressed::doBind (<rdar://problem/59196856>). Only siblings: the
+// stand-in's dependencies would let a symbol that Darling's libz lacks resolve to any libSystem function of that name.
+static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
 {
 	for (const ImageLoader* umbrella : sAllImages) {
 		if ( umbrella->inSharedCache() )
@@ -2013,6 +2013,17 @@ static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbo
 				return true;
 		}
 	}
+	return false;
+}
+
+// An objc class can sit in another library of the family than in the cache, or in another stand-in: Darling defines some classes in
+// another framework than Apple does (UIFont is in the AppKit stand-in here, in UIFoundation there). The cache's copy of such a class
+// stays in its replaced, never loaded image, and objc aborts on the first message that reaches it ("no class for metaclass"), so
+// before the class is set to nil it is looked up (after the re-export siblings of the stand-in, findInReExportSiblings) in every
+// other loaded disk image but the main program (on the Darling images of the 227 classes a run left to nil, 8 were
+// defined by an image that is not a stand-in, e.g. libdispatch). The first definer in load order wins. A Darling rule with no Apple counterpart.
+static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
+{
 	for (const ImageLoader* other : sAllImages) {
 		if ( (other != standIn) && (other != sMainExecutable) && !other->inSharedCache() && other->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
 			return true;
@@ -2026,7 +2037,8 @@ static bool findClassInOtherImages(const ImageLoader* standIn, const char* symbo
 // Runs at the end of link(), which holds dyld's lock (dlopen takes it explicitly, the other APIs through their glue, and
 // the launch is single threaded) and, for the main program, only returns when every dependent is loaded; so no cache
 // image runs before its imports are fixed. Idempotent, and a no-op without version 4 patch info or a cache image in
-// the process. A symbol the loaded image does not export keeps the cache's pointer and is counted; an objc class that no Darling
+// the process. A symbol the loaded image does not export is looked up in its re-export siblings (findInReExportSiblings), then
+// keeps the cache's pointer and is counted; an objc class that no Darling
 // stand-in defines is set to nil and counted (one line per class only with the verbose mapping option).
 static void overrideSplitCacheGotSlots()
 {
@@ -2049,9 +2061,13 @@ static void overrideSplitCacheGotSlots()
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, uint64_t* address) {
 			const ImageLoader* foundIn;
 			uintptr_t found;
-			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found);
+			const bool isClass = (strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0);
 			// only until objc has registered: later the other class may be realized already, and a cache image's uses must not move under it
-			if ( !resolved && (sNotifyObjCMapped == nullptr) && ((strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0)) )
+			const bool mayMoveClass = isClass && (sNotifyObjCMapped == nullptr);
+			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found);
+			if ( !resolved && (!isClass || mayMoveClass) )
+				resolved = findInReExportSiblings(image, symbol, &foundIn, &found);
+			if ( !resolved && mayMoveClass )
 				resolved = findClassInOtherImages(image, symbol, &foundIn, &found);
 			if ( resolved ) {
 				*address = found;

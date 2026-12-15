@@ -183,6 +183,51 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       CHECK(sawMissing && patchedLines == 2 && summaries() == 1);
       gLinkContext.verboseMapping = false;
 
+      // --- an export that is not in the stand-in is taken from the siblings that its umbrella re-exports (Darling's reallocf is in libsystem_c, not libsystem_malloc) ---
+      // the stand-in (cache image 1) lacks _close; libSystem.B re-exports it, a sibling defining _close, and a sibling that does not
+      auto familyCase = [&](bool umbrellaInCache, ImageLoader *sibling, ImageLoader *other) {
+        reset(cache);
+        sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+        ImageLoader *standIn = image("/usr/lib/system/libsystem_malloc.dylib"); standIn->exports.erase("_close"); other->exports.clear();
+        ImageLoader *umbrella = image("/usr/lib/libSystem.B.dylib"); umbrella->inCache = umbrellaInCache;
+        umbrella->reExports = {other, standIn, sibling};
+        sAllImages.push_back(sibling); sAllImages.push_back(other); sAllImages.push_back(umbrella); sAllImages.push_back(standIn);
+        sDiskOverridesOfCacheImages.push_back({standIn, 1});
+        overrideSplitCacheGotSlots();
+      };
+      auto sibling = [&](const char *install, uintptr_t close) { ImageLoader *i = image(install); i->exports = {{"_close", close}}; return i; };
+      familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
+      CHECK(cache.lastAddress.size() == 2 && cache.lastAddress["_open"] == 0x1000);
+      CHECK(cache.lastAddress["_close"] == 0x5000);                                           // the sibling's definition
+      CHECK(logged.empty());
+      gLinkContext.verboseMapping = true;
+      familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
+      bool sawSibling = false; for (const std::string &l : logged) sawSibling |= l == "dyld: patched /usr/lib/system/libsystem_malloc.dylib _close -> /prefix/usr/lib/system/libsystem_c.dylib\\n";
+      CHECK(sawSibling);                                                                      // the line names the image that defines it
+      gLinkContext.verboseMapping = false;
+      // the stand-in's own definition wins over a sibling's
+      { familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
+        sAllImages.back()->exports["_close"] = 0x2222; cache.applied.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddress["_close"] == 0x2222); }
+      // two siblings define the symbol: the first in the umbrella's re-export order wins, as in dyld's own override
+      { familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
+        ImageLoader *umbrella = nullptr, *first = nullptr; for (ImageLoader *i : sAllImages) { if (i->install == "/usr/lib/libSystem.B.dylib") umbrella = i; if (i->install == "/usr/lib/system/libsystem_info.dylib") first = i; }
+        first->exports["_close"] = 0x6000; cache.applied.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddress["_close"] == 0x6000);                                         // libsystem_info is listed before libsystem_c
+        std::swap(umbrella->reExports[0], umbrella->reExports[2]); cache.applied.clear(); cache.lastAddress.clear(); overrideSplitCacheGotSlots();
+        CHECK(cache.lastAddress["_close"] == 0x5000); }
+      // only an umbrella that re-exports the stand-in counts: with the umbrella no longer re-exporting it, nothing is borrowed
+      familyCase(false, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
+      cache.applied.clear(); cache.lastAddress.clear();
+      for (ImageLoader *i : sAllImages) if (i->install == "/usr/lib/libSystem.B.dylib") i->reExports.erase(i->reExports.begin() + 1);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress.size() == 1 && cache.lastAddress.count("_close") == 0);         // the cache keeps its pointer
+      // a sibling or an umbrella that is a cache image is never a source (the cache's own definition is what is already there)
+      { ImageLoader *c = sibling("/usr/lib/system/libsystem_c.dylib", 0x5000); c->inCache = true; familyCase(false, c, image("/usr/lib/system/libsystem_info.dylib")); }
+      CHECK(cache.lastAddress.count("_close") == 0);
+      familyCase(true, sibling("/usr/lib/system/libsystem_c.dylib", 0x5000), image("/usr/lib/system/libsystem_info.dylib"));
+      CHECK(cache.lastAddress.count("_close") == 0);
+
       // --- a reader error halts, naming the exporter and the reason ---
       reset(cache);
       cache.error = "patch info is damaged";
