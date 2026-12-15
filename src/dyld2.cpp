@@ -1993,8 +1993,11 @@ static struct { uint64_t patched, missing, unexplained, nilClasses; } sSplitCach
 // its own reallocf while malloc, realloc and free are Darling's, and reallocf is handed pointers its allocator never made.
 // The same rule as the override in ImageLoaderMachOCompressed::doBind (<rdar://problem/59196856>). Only siblings: the
 // stand-in's dependencies would let a symbol that Darling's libz lacks resolve to any libSystem function of that name.
-static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
+// The siblings of a stand-in are the same for every symbol of it, and a GOT override pass misses tens of thousands of
+// symbols: walking every image per miss made one dlopen of Xcode spend seconds here. The caller builds them once per record.
+static std::vector<const ImageLoader*> collectReExportSiblings(const ImageLoader* standIn)
 {
+	std::vector<const ImageLoader*> result;
 	for (const ImageLoader* umbrella : sAllImages) {
 		if ( umbrella->inSharedCache() )
 			continue;
@@ -2003,15 +2006,20 @@ static bool findInReExportSiblings(const ImageLoader* standIn, const char* symbo
 		umbrella->forEachReExportDependent(^(const ImageLoader* dependent, bool&) {
 			if ( dependent == standIn )
 				reExportsStandIn = true;
-			else
+			else if ( !dependent->inSharedCache() )
 				siblings.push_back(dependent);
 		});
-		if ( !reExportsStandIn )
-			continue;
-		for (const ImageLoader* sibling : siblings) {
-			if ( !sibling->inSharedCache() && sibling->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
-				return true;
-		}
+		if ( reExportsStandIn )
+			result.insert(result.end(), siblings.begin(), siblings.end());
+	}
+	return result;
+}
+
+static bool findInReExportSiblings(const std::vector<const ImageLoader*>& siblings, const char* symbol, const ImageLoader** foundIn, uintptr_t* address)
+{
+	for (const ImageLoader* sibling : siblings) {
+		if ( sibling->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, foundIn, address) )
+			return true;
 	}
 	return false;
 }
@@ -2058,6 +2066,8 @@ static void overrideSplitCacheGotSlots()
 		if ( dyld3::sharedCachePathIsAllowListed(cache->getIndexedImagePath(record.cacheImageIndex), dyld3::sharedCacheAllowList()) )
 			continue;
 		DyldSharedCache::PatchOverrideStats stats;
+		__block std::vector<const ImageLoader*> siblings;
+		__block bool siblingsBuilt = false;
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, uint64_t* address) {
 			const ImageLoader* foundIn;
 			uintptr_t found;
@@ -2065,8 +2075,13 @@ static void overrideSplitCacheGotSlots()
 			// only until objc has registered: later the other class may be realized already, and a cache image's uses must not move under it
 			const bool mayMoveClass = isClass && (sNotifyObjCMapped == nullptr);
 			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found);
-			if ( !resolved && (!isClass || mayMoveClass) )
-				resolved = findInReExportSiblings(image, symbol, &foundIn, &found);
+			if ( !resolved && (!isClass || mayMoveClass) ) {
+				if ( !siblingsBuilt ) {
+					siblings = collectReExportSiblings(image);
+					siblingsBuilt = true;
+				}
+				resolved = findInReExportSiblings(siblings, symbol, &foundIn, &found);
+			}
 			if ( !resolved && mayMoveClass )
 				resolved = findClassInOtherImages(image, symbol, &foundIn, &found);
 			if ( resolved ) {
