@@ -9,6 +9,9 @@ require 'tmpdir'
 require 'open3'
 require 'fileutils'
 
+# the sources hold UTF-8 text; do not depend on the caller locale (a POSIX locale reads them as US-ASCII)
+Encoding.default_external = Encoding::UTF_8
+
 root = File.realpath(ARGV.reject { |a| a.start_with?('--') }.fetch(0, File.expand_path('..', __dir__)))
 
 def extract(source, pattern, name)

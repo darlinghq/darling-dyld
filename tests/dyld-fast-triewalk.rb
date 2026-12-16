@@ -4,6 +4,9 @@
 require 'tmpdir'
 require 'fileutils'
 
+# the sources hold UTF-8 text; do not depend on the caller locale (a POSIX locale reads them as US-ASCII)
+Encoding.default_external = Encoding::UTF_8
+
 here = __dir__
 root = File.realpath(ARGV[0] && File.directory?(ARGV[0]) ? ARGV.shift : File.expand_path('..', here))
 
