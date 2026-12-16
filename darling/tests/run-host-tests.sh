@@ -17,3 +17,6 @@ trap 'rm -rf "$tmp"' EXIT
 "$tmp/dyld-free-pool-lookup"
 "$cxx" -O2 -std=c++17 -Wall -Wextra -DDYLD_MAX_TRACKED_POOLS=4 "$root/tests/dyld-free-pool-lookup.cpp" -o "$tmp/dyld-free-pool-lookup-overflow"
 "$tmp/dyld-free-pool-lookup-overflow"
+if command -v ruby >/dev/null 2>&1; then
+	ruby "$root/tests/dyld-fast-triewalk.rb" "$root"
+fi
