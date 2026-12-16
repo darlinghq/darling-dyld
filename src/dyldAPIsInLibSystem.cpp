@@ -2213,6 +2213,13 @@ void dyld_for_each_installed_shared_cache(void (^block)(dyld_shared_cache_t cach
     (void)block;
 }
 
+void dyld_shared_cache_for_each_file(dyld_shared_cache_t cache, void (^block)(const char* filePath))
+{
+    // The introspection API has no cache handle or backing files to report.
+    (void)cache;
+    (void)block;
+}
+
 void dyld_shared_cache_for_each_image(dyld_shared_cache_t cache, void (^block)(dyld_image_t image))
 {
     (void)cache; (void)block;

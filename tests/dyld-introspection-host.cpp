@@ -221,6 +221,7 @@ int main()
   EXPECT(dyld_process_snapshot_get_shared_cache(snap) == NULL);
   int cacheCalls = 0;
   dyld_for_each_installed_shared_cache([&](dyld_shared_cache_t) { ++cacheCalls; });
+  dyld_shared_cache_for_each_file(NULL, [&](const char*) { ++cacheCalls; });
   dyld_shared_cache_for_each_image(NULL, [&](dyld_image_t) { ++cacheCalls; });
   EXPECT(cacheCalls == 0);
   EXPECT(dyld_shared_cache_get_base_address(NULL) == 0);

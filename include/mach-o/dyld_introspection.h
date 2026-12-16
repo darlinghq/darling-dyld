@@ -44,6 +44,7 @@ extern bool                     dyld_image_content_for_segment(dyld_image_t imag
 
 // shared caches
 extern void                     dyld_for_each_installed_shared_cache(void (^block)(dyld_shared_cache_t cache));
+extern void                     dyld_shared_cache_for_each_file(dyld_shared_cache_t cache, void (^block)(const char* filePath));
 extern void                     dyld_shared_cache_for_each_image(dyld_shared_cache_t cache, void (^block)(dyld_image_t image));
 extern uint64_t                 dyld_shared_cache_get_base_address(dyld_shared_cache_t cache);
 extern uint64_t                 dyld_shared_cache_get_mapped_size(dyld_shared_cache_t cache);
