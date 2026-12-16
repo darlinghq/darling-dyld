@@ -3620,36 +3620,50 @@ static bool isSimulatorBinary(const uint8_t* firstPages, const char* path)
 #endif
 
 #ifdef DARLING
-// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), made only when
-// the code signing configuration asks for it. Reading, verifying and mapping
-// the copy ensures the bytes whose signature was checked are the bytes that
-// get mapped, even if the file changes in the meantime. The caller keeps its
-// own descriptor; only the copy's descriptor is owned here.
+// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), optional for
+// regular images and required for the simulator loader. Reading, verifying
+// and mapping the copy ensures that the mapped bytes are the verified bytes.
+// Only the copy's descriptor is owned here.
 class DarlingImageSnapshot {
 public:
+	DarlingImageSnapshot() : _fd(-1) {}
+
 	DarlingImageSnapshot(int source, const struct stat& stat_buf) : _fd(-1)
 	{
-		if ( !sDarlingCodeSigning.snapshotImages )
-			return;
+		if ( sDarlingCodeSigning.snapshotImages ) {
+			if ( const char* error = capture(source, stat_buf) )
+				throw error;
+		}
+	}
 
+	const char* capture(int source, const struct stat& stat_buf)
+	{
 		int snapshot = fcntl(source, DC_F_SNAPSHOT_IMAGE, 0);
 		if ( snapshot < 0 )
-			throwf("cannot snapshot image: errno=%d", errno);
+			return mkstringf("cannot snapshot image: errno=%d", errno);
 
 		// the rest of loading still uses the stat data of the file itself
 		struct stat snapshotStat;
 		if ( (fstat(snapshot, &snapshotStat) != 0) || (snapshotStat.st_size != stat_buf.st_size) ) {
 			close(snapshot);
-			throw "file changed while it was being loaded";
+			return "file changed while it was being loaded";
 		}
 
 		_fd = snapshot;
+		return nullptr;
 	}
 
 	~DarlingImageSnapshot()
 	{
-		if ( _fd >= 0 )
+		release();
+	}
+
+	void release()
+	{
+		if ( _fd >= 0 ) {
 			close(_fd);
+			_fd = -1;
+		}
 	}
 
 	DarlingImageSnapshot(const DarlingImageSnapshot&) = delete;
@@ -5914,6 +5928,14 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 	if ( fstat(fd, &sb) == -1 )
 		return "stat(dyld_sim) failed";
 
+#ifdef DARLING
+	const int originalFD = fd;
+	DarlingImageSnapshot snapshot;
+	if ( const char* error = snapshot.capture(fd, sb) )
+		return error;
+	fd = snapshot.descriptor(fd);
+#endif
+
 	// read first page of dyld_sim file
 	uint8_t firstPage[4096];
 	if ( pread(fd, firstPage, 4096, 0) != 4096 )
@@ -6060,7 +6082,12 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 		}
 		cmd = (const struct load_command*)(((char*)cmd)+cmd->cmdsize);
 	}
+#ifdef DARLING
+	snapshot.release();
+	close(originalFD);
+#else
 	close(fd);
+#endif
 
 	// Walk newly mapped dyld_sim load commands to find entry point
 	uintptr_t entry = 0;
