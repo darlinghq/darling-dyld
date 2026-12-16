@@ -1501,22 +1501,29 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
                 hash += hash*4 + *s;
 #endif
         const dyld_cache_image_info* const start = (dyld_cache_image_info*)((uint8_t*)loadInfo.loadAddress + loadInfo.loadAddress->header.imagesOffset);
-        const dyld_cache_image_info* const end = &start[loadInfo.loadAddress->header.imagesCount];
         // The path trie can outlive the dyld3 ImageArray format. Use recorded
         // aliases (including framework Current paths), not guessed versions.
-        uint32_t aliasIndex = 0;
-        if ( loadInfo.loadAddress->header.mappingOffset >= 0x118
+        if ( loadInfo.loadAddress->header.mappingCount > 0
+          && loadInfo.loadAddress->header.mappingOffset >= 0x118
+          && loadInfo.loadAddress->header.mappingOffset <= 0x1000
           && loadInfo.loadAddress->header.dylibsTrieAddr != 0
-          && loadInfo.loadAddress->header.dylibsTrieSize != 0
-          && loadInfo.loadAddress->hasImagePath(dylibPathToFind, aliasIndex)
-          && aliasIndex < loadInfo.loadAddress->header.imagesCount ) {
-            const dyld_cache_image_info* p = &start[aliasIndex];
-            results->mhInCache = (const mach_header*)(p->address + loadInfo.slide);
-            results->pathInCache = (const char*)loadInfo.loadAddress + p->pathFileOffset;
-            results->slideInCache = loadInfo.slide;
-            results->image = nullptr;
-            return true;
+          && loadInfo.loadAddress->header.dylibsTrieSize != 0 ) {
+            const dyld_cache_mapping_info* mappings = (const dyld_cache_mapping_info*)((const char*)loadInfo.loadAddress + loadInfo.loadAddress->header.mappingOffset);
+            if ( mappings[0].fileOffset == 0 ) {
+                uint32_t aliasIndex = 0;
+                if ( loadInfo.loadAddress->hasImagePath(dylibPathToFind, aliasIndex)
+                  && aliasIndex < loadInfo.loadAddress->header.imagesCount ) {
+                    const dyld_cache_image_info* p = &start[aliasIndex];
+                    results->mhInCache = (const mach_header*)(p->address + loadInfo.slide);
+                    results->pathInCache = (const char*)loadInfo.loadAddress + p->pathFileOffset;
+                    results->slideInCache = loadInfo.slide;
+                    results->image = nullptr;
+                    return true;
+                }
+                return false;
+            }
         }
+        const dyld_cache_image_info* const end = &start[loadInfo.loadAddress->header.imagesCount];
         for (const dyld_cache_image_info* p = start; p != end; ++p) {
 #if TARGET_OS_IPHONE
             // on iOS, inode is used to hold hash of path

@@ -544,10 +544,12 @@ bool DyldSharedCache::findMachHeaderImageIndex(const mach_header* mh, uint32_t& 
 
 bool DyldSharedCache::hasImagePath(const char* dylibPath, uint32_t& imageIndex) const
 {
+    if ( header.mappingCount == 0 || header.mappingOffset < 0x20 || header.mappingOffset > 0x1000 )
+        return false;
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     if ( mappings[0].fileOffset != 0 )
         return false;
-    if ( header.mappingOffset >= 0x118 ) {
+    if ( header.mappingOffset >= 0x118 && this->header.dylibsTrieAddr != 0 && this->header.dylibsTrieSize != 0 ) {
         uintptr_t      slide           = (uintptr_t)this - (uintptr_t)(mappings[0].address);
         const uint8_t* dylibTrieStart  = (uint8_t*)(this->header.dylibsTrieAddr + slide);
         const uint8_t* dylibTrieEnd    = dylibTrieStart + this->header.dylibsTrieSize;
@@ -555,11 +557,14 @@ bool DyldSharedCache::hasImagePath(const char* dylibPath, uint32_t& imageIndex) 
         Diagnostics diag;
         const uint8_t* imageNode = dyld3::MachOLoaded::trieWalk(diag, dylibTrieStart, dylibTrieEnd, dylibPath);
         if ( imageNode != NULL ) {
-            imageIndex = (uint32_t)dyld3::MachOFile::read_uleb128(diag, imageNode, dylibTrieEnd);
+            uint64_t idx = dyld3::MachOFile::read_uleb128(diag, imageNode, dylibTrieEnd);
+            if ( diag.hasError() || idx > UINT32_MAX )
+                return false;
+            imageIndex = (uint32_t)idx;
             return true;
         }
     }
-    else {
+    else if ( header.mappingOffset < 0x118 ) {
         const dyld_cache_image_info* dylibs = (dyld_cache_image_info*)((char*)this + header.imagesOffset);
         uint64_t firstImageOffset = 0;
         uint64_t firstRegionAddress = mappings[0].address;
