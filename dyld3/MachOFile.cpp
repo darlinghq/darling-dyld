@@ -1731,25 +1731,26 @@ bool MachOFile::hasChainedFixupsLoadCommand() const
 
 uint64_t MachOFile::read_uleb128(Diagnostics& diag, const uint8_t*& p, const uint8_t* end)
 {
+    const uint8_t* cur = p;
     uint64_t result = 0;
-    int         bit = 0;
-    do {
-        if ( p == end ) {
+    int      bit = 0;
+    for (;;) {
+        if ( cur >= end ) {
             diag.error("malformed uleb128");
             break;
         }
-        uint64_t slice = *p & 0x7f;
-
+        uint8_t byte = *cur;
         if ( bit > 63 ) {
             diag.error("uleb128 too big for uint64");
             break;
         }
-        else {
-            result |= (slice << bit);
-            bit += 7;
-        }
+        ++cur;
+        result |= ((uint64_t)(byte & 0x7fu) << bit);
+        if ( (byte & 0x80u) == 0 )
+            break;
+        bit += 7;
     }
-    while (*p++ & 0x80);
+    p = cur;
     return result;
 }
 

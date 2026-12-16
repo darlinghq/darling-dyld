@@ -1740,14 +1740,25 @@ const ImageLoader::Symbol* ImageLoaderMachO::findExportedSymbol(const char* name
 		return result;
 	
 	if ( searchReExports ) {
-		for(unsigned int i=0; i < libraryCount(); ++i){
-			if ( libReExported(i) ) {
-				ImageLoader* image = libImage(i);
-				if ( image != NULL ) {
-					const char* reExPath = libPath(i);
-					result = image->findExportedSymbol(name, searchReExports, reExPath, foundIn, &lookup);
-					if ( result != NULL )
-						return result;
+		const ReExportInfo* reExports = nullptr;
+		unsigned int reExportCount = 0;
+		if ( this->getCachedReExports(reExports, reExportCount) ) {
+			for (unsigned int i = 0; i < reExportCount; ++i) {
+				result = reExports[i].image->findExportedSymbol(name, searchReExports, reExports[i].path, foundIn, &lookup);
+				if ( result != NULL )
+					return result;
+			}
+		}
+		else {
+			for(unsigned int i=0; i < libraryCount(); ++i){
+				if ( libReExported(i) ) {
+					ImageLoader* image = libImage(i);
+					if ( image != NULL ) {
+						const char* reExPath = libPath(i);
+						result = image->findExportedSymbol(name, searchReExports, reExPath, foundIn, &lookup);
+						if ( result != NULL )
+							return result;
+					}
 				}
 			}
 		}

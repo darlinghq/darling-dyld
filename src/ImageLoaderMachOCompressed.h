@@ -57,6 +57,7 @@ public:
 	virtual bool						libReExported(unsigned int) const;
 	virtual bool						libIsUpward(unsigned int) const;
 	virtual void						setLibImage(unsigned int, ImageLoader*, bool, bool);
+	virtual bool						getCachedReExports(const ReExportInfo*& entries, unsigned int& count) const;
 	virtual void						doBind(const LinkContext& context, bool forceLazysBound, const ImageLoader* reExportParent);
 	virtual void						doBindJustLazies(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher);
 	virtual uintptr_t					doBindLazySymbol(uintptr_t* lazyPointer, const LinkContext& context,
@@ -153,9 +154,16 @@ private:
 	void								doApplyFixups(const LinkContext& context, const dyld_chained_fixups_header* fixupsHeader,
 												      DyldSharedCache::DataConstLazyScopedWriter& patcher);
 
+	static constexpr uint16_t			kInlineReExportCap = 2;
+
 	const struct dyld_info_command*			fDyldInfo;
 	const struct linkedit_data_command*		fChainedFixups;
 	const struct linkedit_data_command*		fExportsTrie;
+	uint16_t								fReExportCount;
+	uint16_t								fReExportCapacity;
+	bool									fReExportOverflow;
+	ReExportInfo*							fDynamicReExports;
+	ReExportInfo							fInlineReExports[kInlineReExportCap];
 };
 
 

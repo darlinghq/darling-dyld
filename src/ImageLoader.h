@@ -676,6 +676,17 @@ public:
 	void								forEachReExportDependent( void (^callback)(const ImageLoader*, bool& stop)) const;
 #endif
 
+	struct ReExportInfo {
+		unsigned int	libIndex;
+		ImageLoader*	image;
+		const char*		path;
+	};
+	virtual bool						getCachedReExports(const ReExportInfo*& entries, unsigned int& count) const {
+											entries = nullptr;
+											count = 0;
+											return false;
+										}
+
 	bool								isReferencedDownward() { return fIsReferencedDownward; }
 
 	virtual void						recursiveMakeDataReadOnly(const LinkContext& context);
