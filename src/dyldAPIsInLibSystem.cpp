@@ -448,8 +448,11 @@ bool
 NSAddLibrary(
 const char* pathName)
 {
-	if ( gUseDyld3 )
-		return dyld3::NSAddLibrary(pathName);
+	if ( gUseDyld3 ) {
+		bool result = dyld3::NSAddLibrary(pathName);
+		__asm__ volatile("");
+		return result;
+	}
 
 	DYLD_LOCK_THIS_BLOCK;
     typedef bool (*funcType)(const char* pathName);
@@ -464,8 +467,11 @@ bool
 NSAddLibraryWithSearching(
 const char* pathName)
 {
-	if ( gUseDyld3 )
-		return dyld3::NSAddLibrary(pathName);
+	if ( gUseDyld3 ) {
+		bool result = dyld3::NSAddLibrary(pathName);
+		__asm__ volatile("");
+		return result;
+	}
 
 	DYLD_LOCK_THIS_BLOCK;
     typedef bool (*funcType)(const char* pathName);
@@ -481,8 +487,11 @@ NSAddImage(
 const char* image_name,
 uint32_t options)
 {
-	if ( gUseDyld3 )
-		return dyld3::NSAddImage(image_name, options);
+	if ( gUseDyld3 ) {
+		const struct mach_header* result = dyld3::NSAddImage(image_name, options);
+		__asm__ volatile("");
+		return result;
+	}
 
 	DYLD_LOCK_THIS_BLOCK;
     typedef const struct mach_header * (*funcType)(const char* image_name,
@@ -865,8 +874,11 @@ NSObjectFileImage objectFileImage,
 const char* moduleName,
 uint32_t options)
 {
-	if ( gUseDyld3 )
-		return dyld3::NSLinkModule(objectFileImage, moduleName, options);
+	if ( gUseDyld3 ) {
+		NSModule result = dyld3::NSLinkModule(objectFileImage, moduleName, options);
+		__asm__ volatile("");
+		return result;
+	}
 
 	DYLD_LOCK_THIS_BLOCK;
     typedef NSModule (*funcType)(NSObjectFileImage, const char*, unsigned long);

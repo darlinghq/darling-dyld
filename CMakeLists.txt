@@ -8,6 +8,18 @@ endif(COMMAND cmake_policy)
 
 include (darling_exe)
 
+# Dynamic loading, shared-cache ObjC/selector hash lookups (libdyld) and
+# Mach-O trie/fixup processing (dyld) run on every process start and dlopen,
+# and C++ templates/hash loops are several times slower at -O0. Keep
+# -fno-strict-aliasing on all C/C++ builds (for legacy Mach-O/ObjC punning)
+# and apply -O2 when no build type is set or in Debug builds (keeping -ggdb
+# and excluding assembly). Explicit Release/RelWithDebInfo/MinSizeRel types
+# keep their own optimization flags.
+add_compile_options(
+	"$<$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>:-fno-strict-aliasing>"
+	"$<$<AND:$<OR:$<CONFIG:>,$<CONFIG:Debug>>,$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>>:-O2>"
+)
+
 add_definitions(-nostdinc)
 add_definitions(-D_LIBCPP_NO_EXCEPTIONS=1)
 # dyld has no aligned_alloc(): the libc++ headers must not refer to the aligned operators new and delete
