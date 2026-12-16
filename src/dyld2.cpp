@@ -119,6 +119,7 @@ extern "C" int __fork();
 
 #include "dyld2.h"
 #include "ImageLoader.h"
+#include "ImagePathIndex.h"
 #include "ImageLoaderMachO.h"
 #include "dyldLibSystemInterface.h"
 #include "dyld_cache_format.h"
@@ -434,6 +435,10 @@ typedef ImageLoaderMachO* __ptrauth_dyld_address_auth MainExecutablePointerType;
 static MainExecutablePointerType	sMainExecutable = NULL;
 static size_t						sInsertedDylibCount = 0;
 static std::vector<ImageLoader*>	sAllImages;
+static std::vector<uint64_t>		sAllImageOrders;
+static ImagePathIndex<ImageLoader>	sImagesByPath;
+static ImagePathIndex<ImageLoader>	sImagesByInstallPath;
+static uint64_t						sNextImageOrder = 0;
 static std::vector<ImageLoader*>	sImageRoots;
 static std::vector<ImageLoader*>	sImageFilesNeedingTermination;
 static std::vector<RegisteredDOF>	sImageFilesNeedingDOFUnregistration;
@@ -1689,7 +1694,17 @@ static void addImage(ImageLoader* image)
 {
 	// add to master list
     allImagesLock();
+        uint64_t order = ++sNextImageOrder;
         sAllImages.push_back(image);
+        sAllImageOrders.push_back(order);
+        if ( image->getPath() != NULL ) {
+            if ( !sImagesByPath.insert(image->getPathHash(), order, image) )
+                dyld::halt("dyld image path index out of memory");
+        }
+        if ( const char* installPath = image->getInstallPath() ) {
+            if ( !sImagesByInstallPath.insert(ImageLoader::hash(installPath), order, image) )
+                dyld::halt("dyld install path index out of memory");
+        }
     allImagesUnlock();
 	
 	// update mapped ranges
@@ -1782,11 +1797,20 @@ void removeImage(ImageLoader* image)
 
 	// remove from master list
     allImagesLock();
-        for (std::vector<ImageLoader*>::iterator it=sAllImages.begin(); it != sAllImages.end(); it++) {
-            if ( *it == image ) {
-                sAllImages.erase(it);
+        bool removed = false;
+        for (size_t i = 0; i < sAllImages.size(); ++i) {
+            if ( sAllImages[i] == image ) {
+                sAllImages.erase(sAllImages.begin() + i);
+                sAllImageOrders.erase(sAllImageOrders.begin() + i);
+                removed = true;
                 break;
             }
+        }
+        if ( removed ) {
+            if ( image->getPath() != NULL )
+                sImagesByPath.remove(image->getPathHash(), image);
+            if ( const char* installPath = image->getInstallPath() )
+                sImagesByInstallPath.remove(ImageLoader::hash(installPath), image);
         }
     allImagesUnlock();
 	
@@ -4010,48 +4034,53 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 	return NULL;
 }
 
+void indexImagePath(ImageLoader* image)
+{
+	if ( image == NULL || image->getPath() == NULL )
+		return;
+	allImagesLock();
+	for (size_t i = 0; i < sAllImages.size(); ++i) {
+		if ( sAllImages[i] == image ) {
+			if ( !sImagesByPath.insert(image->getPathHash(), sAllImageOrders[i], image) )
+				dyld::halt("dyld image path index out of memory");
+			break;
+		}
+	}
+	allImagesUnlock();
+}
+
 // look for path match with existing loaded images
 static ImageLoader* loadPhase5check(const char* path, const char* orgPath, const LoadContext& context)
 {
 	//dyld::log("%s(%s, %s)\n", __func__ , path, orgPath);
 	// search path against load-path and install-path of all already loaded images
-	uint32_t hash = ImageLoader::hash(path);
-	//dyld::log("check() hash=%d, path=%s\n", hash, path);
-	for (std::vector<ImageLoader*>::iterator it=sAllImages.begin(); it != sAllImages.end(); it++) {
-		ImageLoader* anImage = *it;
-		// check hash first to cut down on strcmp calls
-		//dyld::log("    check() hash=%d, path=%s\n", anImage->getPathHash(), anImage->getPath());
-		if ( anImage->getPathHash() == hash ) {
-			if ( strcmp(path, anImage->getPath()) == 0 ) {
-				// if we are looking for a dylib don't return something else
-				if ( !context.mustBeDylib || anImage->isDylib() )
-					return anImage;
-			}
-		}
-		if ( context.matchByInstallName || anImage->matchInstallPath() ) {
+	const uint32_t hash = ImageLoader::hash(path);
+	const bool orgPathIsRPath = (orgPath != NULL) && (orgPath[0] == '@') && (strncmp(orgPath, "@rpath/", 7) == 0);
+	uint64_t bestOrder = UINT64_MAX;
+	ImageLoader* bestImage = NULL;
+
+	sImagesByPath.findEarliest(hash, bestOrder, bestImage, [&](ImageLoader* anImage) {
+		const char* imagePath = anImage->getPath();
+		return imagePath != NULL && strcmp(path, imagePath) == 0 && (!context.mustBeDylib || anImage->isDylib());
+	});
+	sImagesByInstallPath.findEarliest(hash, bestOrder, bestImage, [&](ImageLoader* anImage) {
+		if ( !context.matchByInstallName && !anImage->matchInstallPath() )
+			return false;
+		const char* installPath = anImage->getInstallPath();
+		return installPath != NULL && strcmp(path, installPath) == 0 && (!context.mustBeDylib || anImage->isDylib());
+	});
+	if ( orgPathIsRPath ) {
+		const uint32_t orgHash = ImageLoader::hash(orgPath);
+		sImagesByInstallPath.findEarliest(orgHash, bestOrder, bestImage, [&](ImageLoader* anImage) {
+			if ( context.mustBeDylib && !anImage->isDylib() )
+				return false;
 			const char* installPath = anImage->getInstallPath();
-			if ( installPath != NULL) {
-				if ( strcmp(path, installPath) == 0 ) {
-					// if we are looking for a dylib don't return something else
-					if ( !context.mustBeDylib || anImage->isDylib() )
-						return anImage;
-				}
-			}
-		}
-		// an install name starting with @rpath should match by install name, not just real path
-		if ( (orgPath[0] == '@') && (strncmp(orgPath, "@rpath/", 7) == 0) ) {
-			const char* installPath = anImage->getInstallPath();
-			if ( installPath != NULL) {
-				if ( !context.mustBeDylib || anImage->isDylib() ) {
-					if ( strcmp(orgPath, installPath) == 0 )
-						return anImage;
-				}
-			}
-		}
+			return installPath != NULL && strcmp(orgPath, installPath) == 0;
+		});
 	}
-	
-	//dyld::log("%s(%s) => NULL\n", __func__,   path);
-	return NULL;
+
+	//dyld::log("%s(%s) => %p\n", __func__, path, bestImage);
+	return bestImage;
 }
 
 
@@ -7705,6 +7734,10 @@ reloadAllImages:
 			}
 			// note: we don't need to worry about inserted images because if DYLD_INSERT_LIBRARIES was set we would not be using the accelerator table
 			sAllImages.clear();
+			sAllImageOrders.clear();
+			sImagesByPath.clear();
+			sImagesByInstallPath.clear();
+			sNextImageOrder = 0;
 			sImageRoots.clear();
 			sImageFilesNeedingTermination.clear();
 			sImageFilesNeedingDOFUnregistration.clear();

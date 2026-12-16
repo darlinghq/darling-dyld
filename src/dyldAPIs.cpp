@@ -1131,6 +1131,7 @@ NSModule NSLinkModule(NSObjectFileImage objectFileImage, const char* moduleName,
 		// for memory based images, set moduleName as the name anyone calling _dyld_get_image_name() will see
 		if ( objectFileImage->image->getPath() == NULL ) {
 			objectFileImage->image->setPath(moduleName);
+			dyld::indexImagePath(objectFileImage->image);
 			// <rdar://problem/8812589> dyld has NULL paths in image info array
 			dyld_image_info info;
 			info.imageLoadAddress = objectFileImage->image->machHeader();
