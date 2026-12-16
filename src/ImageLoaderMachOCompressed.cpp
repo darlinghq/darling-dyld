@@ -264,12 +264,17 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateFromMemory(co
 
 ImageLoaderMachOCompressed::ImageLoaderMachOCompressed(const macho_header* mh, const char* path, unsigned int segCount, 
 																		uint32_t segOffsets[], unsigned int libCount)
- : ImageLoaderMachO(mh, path, segCount, segOffsets, libCount), fDyldInfo(NULL), fChainedFixups(NULL), fExportsTrie(NULL)
+ : ImageLoaderMachO(mh, path, segCount, segOffsets, libCount), fDyldInfo(NULL), fChainedFixups(NULL), fExportsTrie(NULL),
+   fReExportCount(0), fReExportCapacity(kInlineReExportCap), fReExportOverflow(false), fDynamicReExports(NULL)
 {
 }
 
 ImageLoaderMachOCompressed::~ImageLoaderMachOCompressed()
 {
+	if ( fDynamicReExports != NULL ) {
+		free(fDynamicReExports);
+		fDynamicReExports = NULL;
+	}
 	// don't do clean up in ~ImageLoaderMachO() because virtual call to segmentCommandOffsets() won't work
 	destroy();
 }
@@ -334,6 +339,59 @@ void ImageLoaderMachOCompressed::setLibImage(unsigned int libIndex, ImageLoader*
 	if ( upward ) 
 		value |= 2;
 	images[libIndex] = value;
+
+	if ( fReExportOverflow )
+		return;
+
+	ReExportInfo* arr = (fDynamicReExports != NULL) ? fDynamicReExports : fInlineReExports;
+	uint16_t pos = 0;
+	while ( (pos < fReExportCount) && (arr[pos].libIndex < libIndex) )
+		++pos;
+
+	if ( reExported && (image != NULL) ) {
+		const char* path = (fMachOData != NULL) ? libPath(libIndex) : NULL;
+		if ( (pos < fReExportCount) && (arr[pos].libIndex == libIndex) ) {
+			arr[pos].image = image;
+			arr[pos].path = path;
+			return;
+		}
+		if ( fReExportCount == fReExportCapacity ) {
+			uint16_t newCap = (uint16_t)(fReExportCapacity * 2u);
+			if ( newCap <= fReExportCount ) {
+				fReExportOverflow = true;
+				return;
+			}
+			ReExportInfo* newArr = (ReExportInfo*)malloc((size_t)newCap * sizeof(ReExportInfo));
+			if ( newArr == NULL ) {
+				fReExportOverflow = true;
+				return;
+			}
+			memcpy(newArr, arr, (size_t)fReExportCount * sizeof(ReExportInfo));
+			if ( fDynamicReExports != NULL )
+				free(fDynamicReExports);
+			fDynamicReExports = newArr;
+			fReExportCapacity = newCap;
+			arr = newArr;
+		}
+		for (uint16_t i = fReExportCount; i > pos; --i)
+			arr[i] = arr[i - 1u];
+		arr[pos] = { libIndex, image, path };
+		++fReExportCount;
+	}
+	else if ( (pos < fReExportCount) && (arr[pos].libIndex == libIndex) ) {
+		for (uint16_t i = pos; i + 1u < fReExportCount; ++i)
+			arr[i] = arr[i + 1u];
+		--fReExportCount;
+	}
+}
+
+bool ImageLoaderMachOCompressed::getCachedReExports(const ReExportInfo*& entries, unsigned int& count) const
+{
+	if ( fReExportOverflow )
+		return false;
+	entries = (fDynamicReExports != NULL) ? fDynamicReExports : fInlineReExports;
+	count = fReExportCount;
+	return true;
 }
 
 

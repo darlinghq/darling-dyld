@@ -1997,6 +1997,16 @@ intptr_t ImageLoader::read_sleb128(const uint8_t*& p, const uint8_t* end)
 void ImageLoader::forEachReExportDependent( void (^callback)(const ImageLoader*, bool& stop)) const
 {
 	bool stop = false;
+	const ReExportInfo* reExports = nullptr;
+	unsigned int reExportCount = 0;
+	if ( this->getCachedReExports(reExports, reExportCount) ) {
+		for (unsigned int i = 0; i < reExportCount; ++i) {
+			callback(reExports[i].image, stop);
+			if (stop)
+				break;
+		}
+		return;
+	}
 	for (unsigned int i=0; i < libraryCount(); ++i) {
 		if ( libReExported(i) ) {
 			if ( ImageLoader* dependentImage = libImage(i) ) {
