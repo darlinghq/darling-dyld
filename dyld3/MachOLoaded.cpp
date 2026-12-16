@@ -43,6 +43,7 @@ extern "C" {
 #include "MachOFile.h"
 #include "MachOLoaded.h"
 #include "CodeSigningTypes.h"
+#include "TrieWalkInline.h"
 
 
 
@@ -706,8 +707,15 @@ bool MachOLoaded::intersectsRange(uintptr_t start, uintptr_t length) const
     return result;
 }
 
+__attribute__((noinline, cold)) static void reportTrieUleb128Error(Diagnostics& diag, const uint8_t* p, const uint8_t* end)
+{
+    MachOFile::read_uleb128(diag, p, end);
+}
+
 const uint8_t* MachOLoaded::trieWalk(Diagnostics& diag, const uint8_t* start, const uint8_t* end, const char* symbol)
 {
+    if ( (start == nullptr) || (end == nullptr) || (start >= end) || (symbol == nullptr) )
+        return nullptr;
     STACK_ALLOC_OVERFLOW_SAFE_ARRAY(uint32_t, visitedNodeOffsets, 128);
     visitedNodeOffsets.push_back(0);
     const uint8_t* p = start;
@@ -715,69 +723,85 @@ const uint8_t* MachOLoaded::trieWalk(Diagnostics& diag, const uint8_t* start, co
         uint64_t terminalSize = *p++;
         if ( terminalSize > 127 ) {
             // except for re-export-with-rename, all terminal sizes fit in one byte
-            --p;
-            terminalSize = read_uleb128(diag, p, end);
-            if ( diag.hasError() )
+            const uint8_t* errp = p - 1;
+            TrieUlebDecodeResult r = trieDecodeUleb128Inline(errp, end);
+            if ( r.next == nullptr ) {
+                reportTrieUleb128Error(diag, errp, end);
                 return nullptr;
+            }
+            terminalSize = r.value;
+            p = r.next;
         }
         if ( (*symbol == '\0') && (terminalSize != 0) ) {
             return p;
         }
-        const uint8_t* children = p + terminalSize;
-        if ( children > end ) {
+        if ( terminalSize >= (uint64_t)(end - p) ) {
             //diag.error("malformed trie node, terminalSize=0x%llX extends past end of trie\n", terminalSize);
             return nullptr;
         }
+        const uint8_t* children = p + (size_t)terminalSize;
         uint8_t childrenRemaining = *children++;
         p = children;
         uint64_t nodeOffset = 0;
+        const uint8_t targetFirst = (uint8_t)*symbol;
         for (; childrenRemaining > 0; --childrenRemaining) {
+            if ( p >= end ) {
+                diag.error("malformed trie node, child node extends past end of trie\n");
+                return nullptr;
+            }
+            const uint8_t first = *p;
             const char* ss = symbol;
-            bool wrongEdge = false;
-            // scan whole edge to get to next edge
-            // if edge is longer than target symbol name, don't read past end of symbol name
-            char c = *p;
-            while ( c != '\0' ) {
-                if ( !wrongEdge ) {
-                    if ( c != *ss )
-                        wrongEdge = true;
-                    ++ss;
+            if ( first != 0 ) {
+                if ( first != targetFirst ) {
+                    p = trieSkipEdgeAndUleb(p + 1, end);
+                    if ( p == nullptr ) {
+                        diag.error("malformed trie node, child node extends past end of trie\n");
+                        return nullptr;
+                    }
+                    continue;
                 }
                 ++p;
-                c = *p;
-            }
-            if ( wrongEdge ) {
-                // advance to next child
-                ++p; // skip over zero terminator
-                // skip over uleb128 until last byte is found
-                while ( (*p & 0x80) != 0 )
+                ++ss;
+                bool matched = true;
+                while ( (p < end) && (*p != '\0') ) {
+                    if ( *p != (uint8_t)*ss ) {
+                        matched = false;
+                        break;
+                    }
                     ++p;
-                ++p; // skip over last byte of uleb128
-                if ( p > end ) {
+                    ++ss;
+                }
+                if ( p >= end ) {
                     diag.error("malformed trie node, child node extends past end of trie\n");
                     return nullptr;
                 }
-            }
-            else {
-                 // the symbol so far matches this edge (child)
-                // so advance to the child's node
-                ++p;
-                nodeOffset = read_uleb128(diag, p, end);
-                if ( diag.hasError() )
-                    return nullptr;
-                if ( (nodeOffset == 0) || ( &start[nodeOffset] > end) ) {
-                    diag.error("malformed trie child, nodeOffset=0x%llX out of range\n", nodeOffset);
-                    return nullptr;
+                if ( !matched ) {
+                    p = trieSkipEdgeAndUleb(p + 1, end);
+                    if ( p == nullptr ) {
+                        diag.error("malformed trie node, child node extends past end of trie\n");
+                        return nullptr;
+                    }
+                    continue;
                 }
-                symbol = ss;
-                break;
             }
+            // *p == '\0' here (either matched non-empty edge or empty edge "").
+            ++p;
+            const uint8_t* errp = p;
+            TrieUlebDecodeResult r = trieDecodeUleb128Inline(errp, end);
+            if ( r.next == nullptr ) {
+                reportTrieUleb128Error(diag, errp, end);
+                return nullptr;
+            }
+            nodeOffset = r.value;
+            p = r.next;
+            if ( (nodeOffset == 0) || (nodeOffset >= (uint64_t)(end - start)) ) {
+                diag.error("malformed trie child, nodeOffset=0x%llX out of range\n", nodeOffset);
+                return nullptr;
+            }
+            symbol = ss;
+            break;
         }
         if ( nodeOffset != 0 ) {
-            if ( nodeOffset > (uint64_t)(end-start) ) {
-                diag.error("malformed trie child, nodeOffset=0x%llX out of range\n", nodeOffset);
-               return nullptr;
-            }
             // check for cycles
             for (uint32_t aVisitedNodeOffset : visitedNodeOffsets) {
                 if ( aVisitedNodeOffset == nodeOffset ) {
@@ -786,7 +810,7 @@ const uint8_t* MachOLoaded::trieWalk(Diagnostics& diag, const uint8_t* start, co
                 }
             }
             visitedNodeOffsets.push_back((uint32_t)nodeOffset);
-            p = &start[nodeOffset];
+            p = &start[(size_t)nodeOffset];
         }
         else
             p = end;

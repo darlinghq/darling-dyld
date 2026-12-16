@@ -43,6 +43,7 @@
 #include "Tracing.h"
 
 #include "ImageLoader.h"
+#include "TrieWalkInline.h"
 
 
 uint32_t								ImageLoader::fgImagesUsedFromSharedCache = 0;
@@ -1831,6 +1832,11 @@ void ImageLoader::addSuffix(const char* path, const char* suffix, char* result)
 }
 
 
+__attribute__((noinline, cold)) static void throwMalformedUleb128(const uint8_t* p, const uint8_t* end)
+{
+	ImageLoader::read_uleb128(p, end);
+}
+
 //
 // This function is the hotspot of symbol lookup.  It was pulled out of findExportedSymbol()
 // to enable it to be re-written in assembler if needed.
@@ -1839,6 +1845,8 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 {
 	//dyld::log("trieWalk(%p, %p, %s)\n", start, end, s);
 	++fgSymbolTrieSearchs;
+	if ( (start == NULL) || (end == NULL) || (start >= end) || (s == NULL) )
+		return NULL;
 	const uint8_t* p = start;
 	// a node takes at least one byte, so a walk that visits more nodes than the trie has bytes is going in a circle
 	uintptr_t nodesLeft = (uintptr_t)(end - start);
@@ -1847,71 +1855,91 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 			dyld::log("trieWalk() malformed trie, child nodes form a cycle\n");
 			return NULL;
 		}
-		uintptr_t terminalSize = *p++;
+		uint64_t terminalSize = *p++;
 		if ( terminalSize > 127 ) {
 			// except for re-export-with-rename, all terminal sizes fit in one byte
-			--p;
-			terminalSize = read_uleb128(p, end);
+			const uint8_t* errp = p - 1;
+			TrieUlebDecodeResult r = trieDecodeUleb128Inline(errp, end);
+			if ( r.next == NULL ) {
+				throwMalformedUleb128(errp, end);
+				return NULL;
+			}
+			terminalSize = r.value;
+			p = r.next;
 		}
 		if ( (*s == '\0') && (terminalSize != 0) ) {
 			//dyld::log("trieWalk(%p) returning %p\n", start, p);
 			return p;
 		}
-		if ( terminalSize >= (uintptr_t)(end - p) ) {
-			dyld::log("trieWalk() malformed trie node, terminalSize=0x%lx extends past end of trie\n", terminalSize);
+		if ( terminalSize >= (uint64_t)(end - p) ) {
+			dyld::log("trieWalk() malformed trie node, terminalSize=0x%llx extends past end of trie\n", (unsigned long long)terminalSize);
 			return NULL;
 		}
-		const uint8_t* children = p + terminalSize;
-		//dyld::log("trieWalk(%p) sym=%s, terminalSize=%lu, children=%p\n", start, s, terminalSize, children);
+		const uint8_t* children = p + (size_t)terminalSize;
+		//dyld::log("trieWalk(%p) sym=%s, terminalSize=%llu, children=%p\n", start, s, (unsigned long long)terminalSize, children);
 		uint8_t childrenRemaining = *children++;
 		p = children;
-		uintptr_t nodeOffset = 0;
+		uint64_t nodeOffset = 0;
+		const uint8_t targetFirst = (uint8_t)*s;
 		for (; childrenRemaining > 0; --childrenRemaining) {
-			const char* ss = s;
-			//dyld::log("trieWalk(%p) child str=%s\n", start, (char*)p);
-			bool wrongEdge = false;
-			// scan whole edge to get to next edge
-			// if edge is longer than target symbol name, don't read past end of symbol name
-			while ( (p < end) && (*p != '\0') ) {
-				if ( !wrongEdge ) {
-					if ( (char)*p != *ss )
-						wrongEdge = true;
-					++ss;
-				}
-				++p;
-			}
-			if ( p == end ) {
+			if ( p >= end ) {
 				dyld::log("trieWalk() malformed trie node, child node extends past end of trie\n");
 				return NULL;
 			}
-			if ( wrongEdge ) {
-				// advance to next child
-				++p; // skip over zero terminator
-				// skip over uleb128 until last byte is found
-				while ( (p < end) && ((*p & 0x80) != 0) )
+			const uint8_t first = *p;
+			const char* ss = s;
+			if ( first != 0 ) {
+				if ( first != targetFirst ) {
+					p = trieSkipEdgeAndUleb(p + 1, end);
+					if ( p == NULL ) {
+						dyld::log("trieWalk() malformed trie node, child node extends past end of trie\n");
+						return NULL;
+					}
+					continue;
+				}
+				++p;
+				++ss;
+				bool matched = true;
+				while ( (p < end) && (*p != '\0') ) {
+					if ( *p != (uint8_t)*ss ) {
+						matched = false;
+						break;
+					}
 					++p;
-				++p; // skip over last byte of uleb128
-				if ( p > end ) {
+					++ss;
+				}
+				if ( p >= end ) {
 					dyld::log("trieWalk() malformed trie node, child node extends past end of trie\n");
 					return NULL;
 				}
-			}
-			else {
- 				// the symbol so far matches this edge (child)
-				// so advance to the child's node
-				++p;
-				nodeOffset = read_uleb128(p, end);
-				if ( (nodeOffset == 0) || (nodeOffset >= (uintptr_t)(end - start)) ) {
-					dyld::log("trieWalk() malformed trie child, nodeOffset=0x%lx out of range\n", nodeOffset);
-					return NULL;
+				if ( !matched ) {
+					p = trieSkipEdgeAndUleb(p + 1, end);
+					if ( p == NULL ) {
+						dyld::log("trieWalk() malformed trie node, child node extends past end of trie\n");
+						return NULL;
+					}
+					continue;
 				}
-				s = ss;
-				//dyld::log("trieWalk() found matching edge advancing to node 0x%lx\n", nodeOffset);
-				break;
 			}
+			// *p == '\0' here (either matched non-empty edge or empty edge "").
+			++p;
+			const uint8_t* errp = p;
+			TrieUlebDecodeResult r = trieDecodeUleb128Inline(errp, end);
+			if ( r.next == NULL ) {
+				throwMalformedUleb128(errp, end);
+				return NULL;
+			}
+			nodeOffset = r.value;
+			p = r.next;
+			if ( (nodeOffset == 0) || (nodeOffset >= (uint64_t)(end - start)) ) {
+				dyld::log("trieWalk() malformed trie child, nodeOffset=0x%llx out of range\n", (unsigned long long)nodeOffset);
+				return NULL;
+			}
+			s = ss;
+			break;
 		}
 		if ( nodeOffset != 0 )
-			p = &start[nodeOffset];
+			p = &start[(size_t)nodeOffset];
 		else
 			p = NULL;
 	}
@@ -1923,22 +1951,27 @@ const uint8_t* ImageLoader::trieWalk(const uint8_t* start, const uint8_t* end, c
 	
 uintptr_t ImageLoader::read_uleb128(const uint8_t*& p, const uint8_t* end)
 {
+	const uint8_t* cur = p;
 	uint64_t result = 0;
 	int		 bit = 0;
-	do {
-		if (p == end)
+	for (;;) {
+		if ( cur >= end ) {
+			p = cur;
 			dyld::throwf("malformed uleb128");
-
-		uint64_t slice = *p & 0x7f;
-
-		if (bit > 63)
-			dyld::throwf("uleb128 too big for uint64, bit=%d, result=0x%0llX", bit, result);
-		else {
-			result |= (slice << bit);
-			bit += 7;
 		}
-	} while (*p++ & 0x80);
-	return (uintptr_t)result;
+		uint8_t byte = *cur;
+		if ( bit > 63 ) {
+			p = cur;
+			dyld::throwf("uleb128 too big for uint64, bit=%d, result=0x%0llX", bit, result);
+		}
+		++cur;
+		result |= ((uint64_t)(byte & 0x7fu) << bit);
+		if ( (byte & 0x80u) == 0 ) {
+			p = cur;
+			return (uintptr_t)result;
+		}
+		bit += 7;
+	}
 }
 
 
