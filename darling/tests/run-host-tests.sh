@@ -13,3 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 "$tmp/arm64-subtypes"
 "$cxx" -O2 -std=c++17 -Wall -Wextra -Werror "$root/tests/dyld-image-lookup-index.cpp" -o "$tmp/dyld-image-lookup-index"
 "$tmp/dyld-image-lookup-index"
+"$cxx" -O2 -std=c++17 -Wall -Wextra "$root/tests/dyld-free-pool-lookup.cpp" -o "$tmp/dyld-free-pool-lookup"
+"$tmp/dyld-free-pool-lookup"
+"$cxx" -O2 -std=c++17 -Wall -Wextra -DDYLD_MAX_TRACKED_POOLS=4 "$root/tests/dyld-free-pool-lookup.cpp" -o "$tmp/dyld-free-pool-lookup-overflow"
+"$tmp/dyld-free-pool-lookup-overflow"

@@ -2213,6 +2213,13 @@ void dyld_for_each_installed_shared_cache(void (^block)(dyld_shared_cache_t cach
     (void)block;
 }
 
+void dyld_shared_cache_for_each_file(dyld_shared_cache_t cache, void (^block)(const char* filePath))
+{
+    // The introspection API has no cache handle or backing files to report.
+    (void)cache;
+    (void)block;
+}
+
 void dyld_shared_cache_for_each_image(dyld_shared_cache_t cache, void (^block)(dyld_image_t image))
 {
     (void)cache; (void)block;
@@ -2604,6 +2611,14 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
 void _dyld_missing_symbol_abort()
 {
     return dyld3::_dyld_missing_symbol_abort();
+}
+
+struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
+                                                            _dyld_section_location_info_t locationHandle,
+                                                            enum _dyld_section_location_kind kind)
+{
+    // The image's own section list answers both loaders; the handle only saves that walk in dyld4.
+    return dyld3::_dyld_lookup_section_info(mh, locationHandle, kind);
 }
 
 const char* _dyld_get_objc_selector(const char* selName)
