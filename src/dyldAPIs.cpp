@@ -683,6 +683,7 @@ const struct mach_header* addImage(void* callerAddress, const char* path, bool s
 		context.rpath				= &callersRPaths; 	// rpaths from caller and main executable
 
 		unsigned cacheIndex;
+		dyld::invalidateSearchDirCache();
 		image = load(path, context, cacheIndex);
 		if ( image != NULL ) {
 			if ( context.matchByInstallName )
@@ -940,6 +941,7 @@ NSObjectFileImageReturnCode NSCreateObjectFileImageFromFile(const char* pathName
 		context.rpath				= NULL; // support not yet implemented
 
 		unsigned cacheIndex;
+		dyld::invalidateSearchDirCache();
 		ImageLoader* image = dyld::load(pathName, context, cacheIndex);
 		// Note:  We DO NOT link the image!  NSLinkModule will do that
 		if ( image != NULL ) {
@@ -1148,6 +1150,7 @@ NSModule NSLinkModule(NSObjectFileImage objectFileImage, const char* moduleName,
 		bool forceLazysBound = ( (options & NSLINKMODULE_OPTION_BINDNOW) != 0 );
 		
 		// load libraries, rebase, bind, to make this image usable
+		dyld::invalidateSearchDirCache();
 		dyld::link(objectFileImage->image, forceLazysBound, false, ImageLoader::RPathChain(NULL,NULL), UINT32_MAX);
 		
 		// bump reference count to keep this bundle from being garbage collected
@@ -1194,6 +1197,7 @@ static NSModule _dyld_link_module(NSObjectFileImage object_addr, size_t object_s
 			bool forceLazysBound = ( (options & NSLINKMODULE_OPTION_BINDNOW) != 0 );
 			
 			// load libraries, rebase, bind, to make this image usable
+			dyld::invalidateSearchDirCache();
 			dyld::link(image, forceLazysBound, false, ImageLoader::RPathChain(NULL,NULL), UINT32_MAX);
 			
 			// run initializers unless magic flag says not to
@@ -1523,6 +1527,7 @@ bool dlopen_preflight_internal(const char* path, void* callerAddress)
 		context.rpath			= &callersRPaths;	// rpaths from caller and main executable
 
 		unsigned cacheIndex;
+		dyld::invalidateSearchDirCache();
 		image = load(path, context, cacheIndex);
 		if ( image != NULL ) {
 			dyld::preflight(image, callersRPaths, cacheIndex);	// image object deleted by dyld::preflight()
@@ -1657,6 +1662,7 @@ void* dlopen_internal(const char* path, int mode, void* callerAddress)
 		context.rpath			= &callersRPaths;				// rpaths from caller and main executable
 
 		unsigned cacheIndex;
+		dyld::invalidateSearchDirCache();
 		image = load(path, context, cacheIndex);
 #if SUPPORT_ACCELERATE_TABLES
 		if ( (image != NULL) && (cacheIndex != UINT32_MAX) ) {
@@ -2145,7 +2151,15 @@ void* dlopen_compat(const char* path, int mode)
 }
 bool  dlopen_preflight_compat(const char* path)
 {
-	return dlopen_preflight_internal(path, (void*)dyld::mainExecutable()->machHeader());
+	bool lockHeld = false;
+	if ( (dyld::gLibSystemHelpers != NULL) && (dyld::gLibSystemHelpers->version >= 4) ) {
+		dyld::gLibSystemHelpers->acquireGlobalDyldLock();
+		lockHeld = true;
+	}
+	bool result = dlopen_preflight_internal(path, (void*)dyld::mainExecutable()->machHeader());
+	if ( lockHeld )
+		dyld::gLibSystemHelpers->releaseGlobalDyldLock();
+	return result;
 }
 void* dlsym_compat(void* handle, const char* symbolName)
 {
