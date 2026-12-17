@@ -100,6 +100,7 @@ namespace dyld {
 	extern void					removeImage(ImageLoader* image);
 	extern ImageLoader*			cloneImage(ImageLoader* image);
 	extern void					indexImagePath(ImageLoader* image);
+	extern void					invalidateSearchDirCache();
 	extern void					forEachImageDo( void (*)(ImageLoader*, void*), void*);
 	extern uintptr_t			_main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide, int argc, const char* argv[], const char* envp[],
 									  const char* apple[], uintptr_t* startGlue) __attribute__((noinline));  // <rdar://problem/113

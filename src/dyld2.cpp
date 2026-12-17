@@ -120,6 +120,7 @@ extern "C" int __fork();
 #include "dyld2.h"
 #include "ImageLoader.h"
 #include "ImagePathIndex.h"
+#include "SearchDirCache.h"
 #include "ImageLoaderMachO.h"
 #include "dyldLibSystemInterface.h"
 #include "dyld_cache_format.h"
@@ -439,6 +440,17 @@ static std::vector<uint64_t>		sAllImageOrders;
 static ImagePathIndex<ImageLoader>	sImagesByPath;
 static ImagePathIndex<ImageLoader>	sImagesByInstallPath;
 static uint64_t						sNextImageOrder = 0;
+struct DyldSearchDirOps : SearchDirPosixOps {
+	static int statDir(const char* path, struct stat* st)
+	{
+#if !__ppc__
+		return dyld3::stat(path, st);
+#else
+		return SearchDirPosixOps::statDir(path, st);
+#endif
+	}
+};
+static SearchDirCache<DyldSearchDirOps> sSearchDirCache;
 static std::vector<ImageLoader*>	sImageRoots;
 static std::vector<ImageLoader*>	sImageFilesNeedingTermination;
 static std::vector<RegisteredDOF>	sImageFilesNeedingDOFUnregistration;
@@ -4135,6 +4147,76 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 							   unsigned& cacheIndex, std::vector<const char*>* exceptions); // forward reference
 
 
+void invalidateSearchDirCache()
+{
+	sSearchDirCache.nextEpoch();
+}
+
+static bool searchDirDefinitelyAbsent(const char* dir, const char* relPath, const char* fullPath, const char* orgPath, bool checkImageSuffix)
+{
+	if ( dir == NULL || dir[0] != '/' )
+		return false;
+	if ( !sDylibOverrides.empty() )
+		return false;
+	const char* comp = NULL;
+	size_t compLen = 0;
+	bool hasSlash = false;
+	if ( !SearchDirCache<DyldSearchDirOps>::extractFirstComponent(relPath, comp, compLen, hasSlash) )
+		return false;
+	if ( checkImageSuffix && !hasSlash && gLinkContext.imageSuffix != NULL && *gLinkContext.imageSuffix != NULL )
+		return false;
+	const bool checkSharedCache =
+#if !__ppc__
+		(sSharedCacheLoadInfo.loadAddress != nullptr);
+#else
+		false;
+#endif
+	const char* realDir = NULL;
+	if ( sSearchDirCache.mayContainWithRealDir(dir, comp, compLen, checkSharedCache, realDir) )
+		return false;
+#if !__ppc__
+	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
+		dyld3::SharedCacheFindDylibResults shareCacheResults;
+#if TARGET_OS_SIMULATOR
+		if ( orgPath != NULL && dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, orgPath, &shareCacheResults) )
+			return false;
+#else
+		(void)orgPath;
+#endif
+		if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, fullPath, &shareCacheResults) )
+			return false;
+		const size_t rawDirLen = strlen(dir);
+		if ( rawDirLen > 1 && dir[rawDirLen - 1] == '/' ) {
+			size_t normDirLen = rawDirLen;
+			while ( normDirLen > 1 && dir[normDirLen - 1] == '/' )
+				--normDirLen;
+			char normFullPath[normDirLen + strlen(relPath) + 2];
+			memcpy(normFullPath, dir, normDirLen);
+			if ( normFullPath[normDirLen - 1] != '/' )
+				normFullPath[normDirLen++] = '/';
+			strcpy(normFullPath + normDirLen, relPath);
+			if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, normFullPath, &shareCacheResults) )
+				return false;
+		}
+		if ( realDir != NULL ) {
+			const size_t rLen = strlen(realDir);
+			char realFullPath[rLen + strlen(relPath) + 2];
+			memcpy(realFullPath, realDir, rLen);
+			size_t pos = rLen;
+			if ( pos == 0 || realDir[pos - 1] != '/' )
+				realFullPath[pos++] = '/';
+			strcpy(realFullPath + pos, relPath);
+			if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, realFullPath, &shareCacheResults) )
+				return false;
+		}
+	}
+#else
+	(void)orgPath;
+#endif
+	(void)fullPath;
+	return true;
+}
+
 // expand @ variables
 static ImageLoader* loadPhase3(const char* path, const char* orgPath, const LoadContext& context, unsigned& cacheIndex, std::vector<const char*>* exceptions)
 {
@@ -4215,6 +4297,11 @@ static ImageLoader* loadPhase3(const char* path, const char* orgPath, const Load
 					if ( newPath[strlen(newPath)-1] != '/' )
 						strcat(newPath, "/");
 					strcat(newPath, trailingPath); 
+					if ( (exceptions != NULL) && searchDirDefinitelyAbsent(anRPath, trailingPath, newPath, orgPath, true) ) {
+						if ( gLinkContext.verboseRPaths )
+							dyld::log("RPATH failed expanding     %s to: %s\n", orgPath, newPath);
+						continue;
+					}
 					image = loadPhase4(newPath, orgPath, context, cacheIndex, exceptions);
 					if ( gLinkContext.verboseRPaths && (exceptions != NULL) ) {
 						if ( image != NULL ) 
@@ -4280,6 +4367,8 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 				strcpy(npath, *fp);
 				strcat(npath, "/");
 				strcat(npath, frameworkPartialPath);
+				if ( (exceptions != NULL) && searchDirDefinitelyAbsent(*fp, frameworkPartialPath, npath, orgPath, true) )
+					continue;
 				//dyld::log("dyld: fallback framework path used: %s() -> loadPhase4(\"%s\", ...)\n", __func__, npath);
 				image = loadPhase4(npath, orgPath, context, cacheIndex, exceptions);
 				// Look in the cache if appropriate
@@ -4317,6 +4406,8 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 			strcpy(libpath, *lp);
 			strcat(libpath, "/");
 			strcat(libpath, libraryLeafName);
+			if ( (exceptions != NULL) && searchDirDefinitelyAbsent(*lp, libraryLeafName, libpath, orgPath, true) )
+				continue;
 			//dyld::log("dyld: fallback library path used: %s() -> loadPhase4(\"%s\", ...)\n", __func__, libpath);
 			image = loadPhase4(libpath, orgPath, context, cacheIndex, exceptions);
 			// Look in the cache if appropriate
