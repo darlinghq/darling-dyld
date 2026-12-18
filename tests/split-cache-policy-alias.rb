@@ -21,7 +21,7 @@ forget = dyld2[/\t\/\/ a record of a cache image that this image stood in for.*?
 record_struct = dyld2_h[/^\tstruct DiskOverrideOfCacheImage \{.*?^\t\};/m] or abort 'override record struct missing'
 in_cache = dyld2[/^bool inSharedCache\(const char\* path\)\n\{.*?^\}/m] or abort 'inSharedCache missing'
 overridden = dyld2[/if \( !gSharedCacheOverridden && !image->inSharedCache\(\).*?^\t\t\}/m] or abort 'gSharedCacheOverridden test missing'
-pinned = dyld2[/bool pathIsInDyldCacheWhichCannotBeOverridden = false;\n\tif \( sSharedCacheLoadInfo.loadAddress != nullptr \) \{.*?^\t\}/m] or abort 'non-overridable test missing'
+pinned = dyld2[/bool pathIsInDyldCacheWhichCannotBeOverridden = false;\n(?:#if !__ppc__[^\n]*\n)?\tif \( sSharedCacheLoadInfo.loadAddress != nullptr \) \{.*?^\t\}(?:\n#endif)?/m] or abort 'non-overridable test missing'
 lookup = runtime[/bool findInSharedCacheImage\(.*?^\}/m] or abort 'lookup missing'
 in_cache_lookup = runtime[/^bool pathIsInSharedCacheImage\(.*?^\}/m] or abort 'pathIsInSharedCacheImage missing'
 policy = runtime[/^static const char\* const kSharedCacheServedOverDisk\[\].*?^bool pathIsPinnedToSharedCache\(.*?^\}/m] or abort 'policy missing'
@@ -62,6 +62,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
     struct mach_header { uint32_t magic; };
     typedef struct mach_header macho_header;
     struct dyld_cache_image_info { uint64_t address,modTime,inode; uint32_t pathFileOffset,pad; };
+    struct dyld_cache_mapping_info { uint64_t address,size,fileOffset; uint32_t maxProt,initProt; };
     namespace dyld3 {
       namespace closure {
         const unsigned kFormatVersion = 1;
@@ -72,7 +73,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       enum Platform { kPlatformMacOS = 1 };
       struct MachOFile { bool loadableIntoProcess(Platform, const char*) const { return true; } static const char* platformName(Platform) { return "macOS"; } };
       struct DyldSharedCache {
-        struct Header { unsigned formatVersion=2,mappingOffset=0x200,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; bool dylibsExpectedOnDisk=false; } header;
+        struct Header { unsigned formatVersion=2,mappingOffset=0x200,mappingCount=1,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; bool dylibsExpectedOnDisk=false; } header;
         bool split = true;
         bool isSplitCache() const { return split; }
         const dyld_cache_image_info* imageTable(uint32_t& count) const { count = header.imagesCount; return (const dyld_cache_image_info*)((const char*)this + header.imagesOffset); }
@@ -150,7 +151,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       return newImage(1);
     }
 
-    struct Fixture { DyldSharedCache cache; dyld_cache_image_info images[2]; char names[2][200]; };
+    struct Fixture { DyldSharedCache cache; dyld_cache_image_info images[2]; char names[2][200]; char pad[0x400]; /* the zeroed first mapping that findInSharedCacheImage reads at mappingOffset */ };
     static int failures = 0;
     #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\\n", __LINE__, #cond); ++failures; } } while (0)
 
@@ -203,6 +204,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
         std::vector<std::string> names = { cacheName, "/usr/lib/libz.1.dylib" };
         Fixture f = {};
         f.cache.header.imagesOffset = offsetof(Fixture, images); f.cache.header.imagesCount = 2;
+        f.cache.header.mappingOffset = offsetof(Fixture, pad) + 0x118;
         for (int i = 0; i != 2; ++i) { strcpy(f.names[i], names[i].c_str()); f.images[i].address = 0x100000 * (i + 1); f.images[i].pathFileOffset = offsetof(Fixture, names) + 200 * i; }
         dyld::sSharedCacheLoadInfo = { &f.cache, 0 };
         build(root);
