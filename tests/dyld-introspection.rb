@@ -57,7 +57,7 @@ MACHO_TYPES = <<~'CPP'
   #define KERN_SUCCESS 0
   #define KERN_INVALID_ARGUMENT 4
   #define KERN_RESOURCE_SHORTAGE 6
-  #define KERN_NOT_SUPPORTED 46
+  #define KERN_FAILURE 5
   #define VM_PROT_READ 1
   typedef int boolean_t;
   #define MH_MAGIC 0xfeedface
@@ -182,7 +182,7 @@ Dir.mktmpdir('dyld-introspection-') do |dir|
     'snapshot_get_shared_cache returns a handle' => ["(void)snapshot;\n    return nullptr;", "(void)snapshot;\n    return (dyld_shared_cache_t)1;"],
     'create_for_task ignores the task argument' => ['if ( !mach_task_is_self(task) ) {', 'if ( false ) {'],
     'create_for_task compares the task with mach_task_self() (refuses a read port of the own task)' => ['if ( !mach_task_is_self(task) ) {', 'if ( task != mach_task_self() ) {'],
-    'create_for_task reports the wrong error' => ['*kr = KERN_NOT_SUPPORTED;', '*kr = KERN_INVALID_ARGUMENT;'],
+    'create_for_task reports the wrong error' => ['*kr = KERN_FAILURE;', '*kr = KERN_INVALID_ARGUMENT;'],
     'the 32-bit image is not skipped' => ['if ( (mh == nullptr) || (mh->magic != MH_MAGIC_64) )', 'if ( mh == nullptr )'],
     'the file path is NULL' => ['return (image != nullptr) ? image->path : nullptr;', 'return nullptr;'],
     'the shared cache base address is not 0' => ["uint64_t dyld_shared_cache_get_base_address(dyld_shared_cache_t cache)\n{\n    (void)cache;\n    return 0;", "uint64_t dyld_shared_cache_get_base_address(dyld_shared_cache_t cache)\n{\n    (void)cache;\n    return 1;"],
