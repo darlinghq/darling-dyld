@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 root = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 src = open(f"{root}/dyld3/SharedCacheRuntime.cpp").read()
@@ -166,7 +167,12 @@ static ssize_t stub_write(int fd, const void* p, size_t n) { stubTrace("write");
 static uid_t stub_geteuid() { return stubEnv("STUB_EUID") >= 0 ? (uid_t)stubEnv("STUB_EUID") : ::geteuid(); }
 static int stub_fsync(int fd) { stubTrace("fsync"); return ::fsync(fd); }
 static int stub_rename(const char* a, const char* b) { stubTrace("rename"); return ::rename(a, b); }
-static int stub_flock(int fd, int op) { stubTrace("flock"); return ::flock(fd, op); }
+// STUB_NOGEN=1 makes the lock busy while the mapper runs (so a miss does not generate a file; the harness's own write after it is
+// unaffected), STUB_FLOCK_DELAY_MS pauses before taking the lock, so another process can finish its file first.
+static bool mapperRunning = false;
+static int stub_flock(int fd, int op) { stubTrace("flock"); if ( stubEnv("STUB_FLOCK_DELAY_MS") > 0 ) usleep(stubEnv("STUB_FLOCK_DELAY_MS") * 1000);
+    if ( mapperRunning && stubEnv("STUB_NOGEN") == 1 ) { errno = EWOULDBLOCK; return -1; }
+    return ::flock(fd, op); }
 static int stub_unlink(const char* p) { stubTrace("unlink"); int r = ::unlink(p); if ( getenv("STUB_PLANT") && strstr(p, ".tmp") ) close(::open(p, O_WRONLY | O_CREAT, 0644)); return r; }
 static int stub_statfs(const char* p, struct statfs* s) { stubTrace("statfs"); int r = ::statfs(p, s); s->f_bsize = 4096; s->f_bavail = (stubEnv("STUB_FREE") >= 0 ? (fsblkcnt_t)stubEnv("STUB_FREE") : (fsblkcnt_t)1 << 40) / 4096; return r; }
 // Failure injection for the pre-rebased mappings: STUB_FAIL_MAP is the address of the mapping to fail (hex), STUB_FAIL_KIND "mmap"
@@ -283,10 +289,12 @@ int main(int argc, char** argv)
         memset(rebased.dyldUuid, getenv("REB_UUID") ? atoi(getenv("REB_UUID")) : 0xd1, 16);
     }
 #if defined(__aarch64__)
-    if ( getenv("REB_NOPAC") && prctl(PR_PAC_SET_ENABLED_KEYS, strcmp(getenv("REB_NOPAC"), "ia") == 0 ? 1 : strcmp(getenv("REB_NOPAC"), "da") == 0 ? 4 : 15, 0, 0, 0) != 0 ) return 2;
+    if ( getenv("REB_NOPAC") && prctl(PR_PAC_SET_ENABLED_KEYS, strcmp(getenv("REB_NOPAC"), "ia") == 0 ? 1 : strcmp(getenv("REB_NOPAC"), "da") == 0 ? 4 : strcmp(getenv("REB_NOPAC"), "iada") == 0 ? 5 : atoi(getenv("REB_NOPAC")) > 1 ? atoi(getenv("REB_NOPAC")) : 15, 0, 0, 0) != 0 ) return 2;
 #endif
     const unsigned fdsBefore = openFdCount();
+    mapperRunning = true;
     const bool mapped = dyld3::mapSplitCachePrivate(argv[1], !getenv("REB_QUIET"), &info, &stats, signing ? dyld3::kSplitCacheAuthSign : dyld3::kSplitCacheAuthLeaveAlone, rebased.dir ? &rebased : nullptr);
+    mapperRunning = false;
     printf("fds_same=%d\n", openFdCount() == fdsBefore);
     if ( !mapped ) {
         printf("error=%s\n", info.errorMessage ? info.errorMessage : "(none)");
@@ -645,7 +653,10 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
 
     # ---- the pre-rebased decision: the file is only judged and logged, the mapping stays the eager one in every case
     def reb_run(fixture, rdir, env=None, mode="leave"):
-        return run(tmp, fixture, mode=mode, env={"REB_DIR": rdir, **(env or {})})
+        # generation is off unless a test asks (STUB_NOGEN=0): the lock is reported busy, and that line is dropped here
+        out = run(tmp, fixture, mode=mode, env={"REB_DIR": rdir, "STUB_NOGEN": "1", **(env or {})})
+        out.stdout = "".join(l + "\n" for l in out.stdout.splitlines() if "not written: another process is writing it" not in l or env and env.get("STUB_NOGEN") == "0")
+        return out
 
     def reb_lines(out): return [l for l in out.stdout.splitlines() if l.startswith("dyld: ") and "prerebased split cache" in l or l.startswith("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR")]
     def reb_name(out): return (re.search(r"prerebased split cache '([^']+)'", out.stdout) or [None, None])[1]
@@ -884,6 +895,79 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         check(out.returncode == 1 and "error=could not mmap() part of split dyld cache" in out.stdout and "region_free=1" in out.stdout and "fds_same=1" in out.stdout,
               f"prerebased fallback ({variant}): a failing source mmap halts and releases the region ({out.stdout.strip().splitlines()[-3:]})")
 
+    # ---- generation (STUB_NOGEN=0): a miss or a stale file is written by the process that rebased, after its rebase; nothing else is
+    def finals(d): return sorted(f for f in os.listdir(d) if f.endswith(".rebased"))
+    def tidy(d): return not any(f.endswith(".tmp") for f in os.listdir(d))
+    def gen(fixture, rdir, env=None, mode="leave"):
+        os.makedirs(rdir, exist_ok=True)
+        return probed(fixture, rdir, {"STUB_NOGEN": "0", "STUB_TRACE": f"{rdir}.trace", **(env or {})}) if mode == "leave" else reb_run(fixture, rdir, {"STUB_NOGEN": "0", "STUB_TRACE": f"{rdir}.trace", **(env or {})}, mode)
+    def quiet_ns(out): return SimpleNamespace(stdout="".join(l + "\n" for l in out.stdout.splitlines() if "not written: another process" not in l))
+    def is_hit(out, ref, fixture):
+        got, exp = backing(out), backing(ref)
+        return (out.returncode == 0 and result(out) == result(ref) and totals(out) == [0, 0, 0]
+                and all(got[a][0] == ("rebased" if s_ else "source") and got[a][1:] == exp[a][1:] for a, _, s_ in mappings(fixture)))
+
+    for variant in ("valid", "data_second_mapping", "two_slid_mappings", "bad_codesig", "sig_before_eof", "sig_inside_mapping"):
+        fixture = f"{tmp}/gen_{variant}"
+        generate(fixture, *(["--variant", variant] if variant != "valid" else []))
+        rdir = f"{tmp}/gen_dir_{variant}"
+        ref = probed(fixture, f"{tmp}/reb_empty")
+        run1 = gen(fixture, rdir)
+        name = reb_name(run1)
+        check(run1.returncode == 0 and reb_lines(run1) == [f"dyld: prerebased split cache '{name}' missing, rebasing eagerly"] and result(run1) == result(ref) and backing(run1) == backing(ref)
+              and totals(run1) == totals(ref) and finals(rdir) == [name] and tidy(rdir) and trace_ops(rdir).count("rename") == 1 and "fds_same=1" in run1.stdout,
+              f"generate ({variant}): a miss maps eagerly like the run without the option, writes the file, leaves no .tmp ({reb_lines(run1)})")
+        run2 = gen(fixture, rdir)
+        check(is_hit(run2, ref, fixture) and reb_lines(run2)[-1].endswith("mapped (%d mappings)" % len([m for m in mappings(fixture) if m[2]])) and trace_ops(rdir).count("rename") == 1,
+              f"generate ({variant}): the next run hits, with memory, protections and load address equal to the eager run, and writes nothing ({reb_lines(run2)})")
+
+    fixture = f"{tmp}/gen_valid"
+    rdir = f"{tmp}/gen_dir_valid"
+    ref = probed(fixture, f"{tmp}/reb_empty")
+    only = finals(rdir)[0]
+    # a hit that falls back for one mapping does not generate: the file was valid
+    before = (os.stat(f"{rdir}/{only}").st_ino, trace_ops(rdir).count("flock"))
+    fb = gen(fixture, rdir, {"STUB_FAIL_MAP": "180010000", "STUB_FAIL_KIND": "mmap"})
+    check(fb.returncode == 0 and result(fb) == result(ref) and (os.stat(f"{rdir}/{only}").st_ino, trace_ops(rdir).count("flock")) == before and "missing" not in fb.stdout,
+          "generate: a per-mapping fallback after a hit does not take the lock or write")
+    # a stale file is rewritten (same name, new key), then hits
+    os.utime(f"{fixture}/cache.01", ns=(1, os.stat(f"{fixture}/cache.01").st_mtime_ns + 1))
+    stale = gen(fixture, rdir)
+    check(stale.returncode == 0 and "is stale: source file mtime differs" in "".join(reb_lines(stale)) and result(stale) == result(ref) and os.stat(f"{rdir}/{only}").st_ino != before[0]
+          and finals(rdir) == [only] and tidy(rdir), f"generate: a stale file is rewritten ({reb_lines(stale)})")
+    check(is_hit(gen(fixture, rdir), ref, fixture), "generate: the run after the rewrite hits")
+    # another policy is another name: a miss, a second file, and the first still hits
+    second = gen(fixture, rdir, {"REB_POLICY": "7"})
+    check(second.returncode == 0 and result(second) == result(ref) and len(finals(rdir)) == 2 and "missing" in "".join(reb_lines(second)) and tidy(rdir)
+          and is_hit(gen(fixture, rdir, {"REB_POLICY": "7"}), ref, fixture) and is_hit(gen(fixture, rdir), ref, fixture),
+          f"generate: a policy change is a miss under its own name, a second file, and both hit ({finals(rdir)})")
+
+    # nothing is written when no file would be used
+    for what, env in (("a zero dyld UUID", {"REB_UUID": "0"}),):
+        d = f"{tmp}/gen_none"
+        out = gen(fixture, d, env)
+        check(out.returncode == 0 and result(out) == result(ref) and os.listdir(d) == [], f"generate: {what} writes nothing ({os.listdir(d)})")
+
+    # eight processes on an empty directory: one writer, no .tmp, every process mapped right; half of them reach the lock after the
+    # winner is done, which only the re-validation under the lock keeps from writing again
+    rdir = f"{tmp}/gen_race"
+    os.makedirs(rdir)
+    procs = [subprocess.Popen([f"{tmp}/harness", f"{fixture}/cache", f"{fixture}/manifest.txt", "leave"], stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "REB_DIR": rdir, "STUB_NOGEN": "0", "STUB_TRACE": f"{rdir}.trace", "STUB_DELAY_MS": "300", **({"STUB_FLOCK_DELAY_MS": "1500"} if i >= 4 else {})}) for i in range(8)]
+    outs = [(p.communicate(timeout=60)[0], p.returncode) for p in procs]
+    exp_words = len(re.findall(r"^(?:expect|untouched|auth) ", open(f"{fixture}/manifest.txt").read(), re.M))
+    check(all(rc == 0 and f"words checked={exp_words} wrong=0\n" in o and "fds_same=1" in o for o, rc in outs) and len(finals(rdir)) == 1 and tidy(rdir)
+          and trace_ops(rdir).count("rename") == 1 and any("another process is writing it" in o for o, _ in outs) and len({"\n".join(l for l in o.splitlines() if l.startswith("memhash")) for o, _ in outs}) == 1,
+          f"generate: eight racing processes leave one file and no .tmp, each mapped correctly ({finals(rdir)}, {trace_ops(rdir).count('rename')} renames)")
+    check(is_hit(gen(fixture, rdir), ref, fixture), "generate: the file the race left is hit")
+
+    # the writer fails: the process keeps its eager result and exits cleanly
+    for what, env, text in (("ENOSPC", {"STUB_ENOSPC_AFTER": "16384"}, "write of the data failed"), ("low free space", {"STUB_FREE": "1000"}, "not enough free space")):
+        d = f"{tmp}/gen_fail_{what.split()[0]}"
+        out = gen(fixture, d, env)
+        check(out.returncode == 0 and result(out) == result(ref) and backing(out) == backing(ref) and f"not written: {text}" in out.stdout and finals(d) == [] and tidy(d),
+              f"generate: {what} leaves the process mapped eagerly and correct, no file, no .tmp, a loud line")
+
     # pointer authentication: keys that are live mean no file; disabled keys (as mldr does) mean the file is built and used
     if pac:
         fixture = reb_fixture("pac")
@@ -903,6 +987,21 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         check(reb_lines(da_only) == reb_lines(one), f"prerebased: a live IA key alone is enough to refuse the file ({reb_lines(da_only)})")
         built, path = build(fixture, rdir, {"REB_NOPAC": "1"}, "sign")
         check("-pac1-" in path and "written=1" in built.stdout, f"prerebased: with disabled keys the mode is 1 ({path})")
+        # generation: live keys write nothing; disabled keys (the identity child) generate a pac1 file that the next run hits
+        d = f"{tmp}/gen_pac"
+        live = gen(fixture, d, mode="sign")
+        check(live.returncode == 0 and os.listdir(d) == [] and "pointer authentication is active" in live.stdout, f"generate: live PAC keys write nothing ({os.listdir(d)})")
+        ibdb = gen(fixture, f"{d}_ibdb", {"REB_NOPAC": "iada"}, "sign")      # IB and DB still live: not the identity
+        check(ibdb.returncode == 0 and os.listdir(f"{d}_ibdb") == [] and "pointer authentication is active" in ibdb.stdout, f"generate: live IB and DB keys alone write nothing ({os.listdir(f'{d}_ibdb')})")
+        for mask in (14, 13, 11, 7):      # the keys to disable (IA 1, IB 2, DA 4, DB 8): each leaves exactly one key live
+            dm = f"{d}_m{mask}"
+            one_live = gen(fixture, dm, {"REB_NOPAC": str(mask)}, "sign")
+            check(one_live.returncode == 0 and os.listdir(dm) == [] and "pointer authentication is active" in one_live.stdout, f"generate: one live key (disabled mask {mask}) writes nothing ({os.listdir(dm)})")
+        idc = gen(fixture, d, {"REB_NOPAC": "1"}, "sign")
+        check(idc.returncode == 0 and len(finals(d)) == 1 and "-pac1-" in finals(d)[0] and tidy(d), f"generate: disabled keys generate a pac1 file ({finals(d)})")
+        reference = run(tmp, fixture, mode="sign", env={"REB_DIR": f"{tmp}/reb_empty", "REB_NOPAC": "1", "STUB_NOGEN": "1"})
+        again = gen(fixture, d, {"REB_NOPAC": "1"}, "sign")
+        check(again.returncode == 0 and reb_lines(again)[-1].endswith("mapped (1 mappings)") and result(again) == result(reference) and trace_ops(d).count("rename") == 1, "generate: the pac1 file is hit")
         hit = reb_run(fixture, rdir, {"REB_NOPAC": "1"}, "sign")
         reference = run(tmp, fixture, mode="sign", env={"REB_DIR": f"{tmp}/reb_empty", "REB_NOPAC": "1"})
         check(len(reb_lines(hit)) == 2 and reb_lines(hit)[0].endswith("is valid") and reb_lines(hit)[1].endswith("mapped (1 mappings)") and result(hit) == result(reference), f"prerebased: the identity-mode file is valid ({reb_lines(hit)})")

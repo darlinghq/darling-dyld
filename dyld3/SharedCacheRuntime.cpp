@@ -1470,12 +1470,17 @@ static const char* splitProbePacMode(void* signerContext, uint32_t* mode)
 {
     static uint64_t slot;
     const uint64_t target = 0x1234567890ULL;
-    uint64_t ia, da;
-    if ( const char* error = splitSignPointer(signerContext, target, &slot, true, 0x4d2, 0, &ia) )
-        return error;
-    if ( const char* error = splitSignPointer(signerContext, target, &slot, true, 0x4d2, 2, &da) )
-        return error;
-    *mode = (ia == target && da == target) ? kDyldPrerebasedPacIdentity : 0;
+    // all four keys: a process with only IB or DB live would write signatures tied to itself into a shared file
+    for (uint8_t key = 0; key != 4; ++key) {
+        uint64_t signedValue;
+        if ( const char* error = splitSignPointer(signerContext, target, &slot, true, 0x4d2, key, &signedValue) )
+            return error;
+        if ( signedValue != target ) {
+            *mode = 0;
+            return nullptr;
+        }
+    }
+    *mode = kDyldPrerebasedPacIdentity;
     return nullptr;
 }
 
@@ -1537,7 +1542,8 @@ struct SplitPrerebasedFdGuard {
 };
 
 // Decides and logs whether a valid pre-rebased file exists for this cache; maps nothing yet, so the result is the eager one.
-static void splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_mapping* mappings, uint32_t mappingCount,
+// True when the file is missing or stale, which is the only case where this process writes it after its own rebase.
+static bool splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_mapping* mappings, uint32_t mappingCount,
                                  const dyld_cache_header& mainHeader, bool signing, SplitPointerSigner& pointerSigner,
                                  const SplitCacheRebasedOptions& options, bool verbose)
 {
@@ -1546,7 +1552,7 @@ static void splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_
     const char* error = signing ? splitProbePacMode(&pointerSigner, &pacMode) : nullptr;
     if ( error == nullptr && pacMode == 0 ) {
         dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR set but pointer authentication is active; mapping eagerly\n");
-        return;
+        return false;
     }
     if ( error == nullptr )
         error = (options.dir[0] == '\0') ? "empty directory"
@@ -1561,23 +1567,24 @@ static void splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_
     }
     if ( error != nullptr ) {
         dyld::log("dyld: prerebased split cache not used: %s, rebasing eagerly\n", error);
-        return;
+        return false;
     }
     const int fd = ::open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if ( fd < 0 && errno == ENOENT ) {
         dyld::log("dyld: prerebased split cache '%s' missing, rebasing eagerly\n", sSplitLiveName);
-        return;
+        return true;
     }
     const char* why = (fd < 0) ? "cannot be opened" : splitValidatePrerebasedFd(fd, sSplitLive);
     if ( why == nullptr ) {
         sSplitPrerebasedFd = fd;
         if ( verbose )
             dyld::log("dyld: prerebased split cache '%s' is valid\n", sSplitLiveName);
-        return;
+        return false;
     }
     if ( fd >= 0 )
         ::close(fd);
     dyld::log("dyld: prerebased split cache '%s' is stale: %s, rebasing eagerly\n", sSplitLiveName, why);
+    return true;
 }
 
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
@@ -1682,8 +1689,9 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    bool generate = false;
     if ( (rebased != nullptr) && (rebased->dir != nullptr) )
-        splitCheckPrerebased(files, mappings, mappingCount, mainHeader, authMode == kSplitCacheAuthSign, pointerSigner, *rebased, verbose);
+        generate = splitCheckPrerebased(files, mappings, mappingCount, mainHeader, authMode == kSplitCacheAuthSign, pointerSigner, *rebased, verbose);
 
     // Reserve the whole region first so that a collision fails before any live mapping is replaced.
     DarlingCacheReservation reservation;
@@ -1752,6 +1760,11 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
             return false;
         }
     }
+
+    // After the whole rebase and before any mapping is made read-only. The writer's failures are logged and not fatal: this
+    // process keeps its own eager result either way.
+    if ( generate )
+        splitWritePrerebased(rebased->dir, sSplitLiveName, sSplitLive);
 
     for (uint32_t i = 0; i != mappingCount; ++i) {
         if ( fromRebased[i] )
