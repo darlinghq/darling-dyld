@@ -29,7 +29,7 @@ static dyld_prerebased_key makeKey()
         dyld_prerebased_source s;
         memset(&s, 0, sizeof s);
         memset(s.uuid, 0xb0 + i, 16);
-        s.dev = 7; s.ino = 100 + i; s.size = 1 << 20; s.mtimeNs = 5000 + i;
+        s.dev = 7; s.ino = 100 + i; s.size = 1 << 20; s.mtimeNs = 5000 + i; s.ctimeNs = 9000 + i;
         CHECK(dyld_prerebased_key_add_source(&k, s));
     }
     for (uint32_t i = 0; i != 3; ++i) {
@@ -92,6 +92,7 @@ int main()
         { "st_ino",        [](dyld_prerebased_key& k) { k.sources[1].ino++; },        "source file identity (device/inode) differs" },
         { "source size",   [](dyld_prerebased_key& k) { k.sources[0].size++; },       "source file size differs" },
         { "mtime",         [](dyld_prerebased_key& k) { k.sources[1].mtimeNs++; },    "source file mtime differs" },
+        { "ctime",         [](dyld_prerebased_key& k) { k.sources[0].ctimeNs++; },    "source file ctime differs" },
         { "map address",   [](dyld_prerebased_key& k) { k.maps[2].address += 0x4000; }, "mapping geometry differs" },
         { "map offset",    [](dyld_prerebased_key& k) { k.maps[1].fileOffset += 0x4000; }, "mapping geometry differs" },
         { "map size",      [](dyld_prerebased_key& k) { k.maps[0].size += 0x4000; },  "mapping geometry differs" },
@@ -112,7 +113,7 @@ int main()
 
     // damaged file
     { File f = makeFile(key); f.header()->magic[7] = '2'; reseal(f); CHECK_ERROR(run(f, key), "bad magic"); }
-    { File f = makeFile(key); f.header()->version = 2; reseal(f); CHECK_ERROR(run(f, key), "version differs"); }
+    { File f = makeFile(key); f.header()->version = kDyldPrerebasedVersion + 1; reseal(f); CHECK_ERROR(run(f, key), "version differs"); }
     { File f = makeFile(key); f.header()->headerBytes = 4096; reseal(f); CHECK_ERROR(run(f, key), "header size differs"); }
     { File f = makeFile(key); f.bytes[kDyldPrerebasedHeaderBytes - 1] ^= 1; CHECK_ERROR(run(f, key), "header checksum differs"); }   // last byte
     { File f = makeFile(key); f.bytes[sizeof(dyld_prerebased_header_fields) + 5] ^= 1; CHECK_ERROR(run(f, key), "header checksum differs"); }

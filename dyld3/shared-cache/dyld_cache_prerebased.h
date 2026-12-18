@@ -11,23 +11,25 @@
 
 #include "dyld_cache_ranges.h"
 
-static const uint32_t kDyldPrerebasedVersion = 1;
+static const uint32_t kDyldPrerebasedVersion = 2;
 static const uint32_t kDyldPrerebasedMaxSources = 33;   // main file + 32 sub-caches (SharedCacheRuntime.cpp ties it)
 static const uint32_t kDyldPrerebasedMaxMaps = 64;
 // 16 KiB so the data after it is aligned for both 4 KiB and 16 KiB hosts.
 static const uint64_t kDyldPrerebasedHeaderBytes = 16384;
 static const uint64_t kDyldPrerebasedDataAlign = 16384;
-static const uint32_t kDyldPrerebasedPacIdentity = 1;   // signing is the identity, probed
+static const uint32_t kDyldPrerebasedPacIdentity = 1;   // all four keys sign as the identity, probed
 static const uint32_t kDyldPrerebasedPacLeftAlone = 2;  // auth entries left in on-disk form, host tests only
 
 // A source cache file the mappings were read from. Any change makes the rebased bytes stale; st_dev/st_ino and the
-// mtime catch restores that keep size and name.
+// mtime and ctime catch restores that keep size and name; ctime also catches an in-place rewrite that restores mtime
+// (cp -p, rsync --inplace -t), since only the kernel can set it.
 struct dyld_prerebased_source {
     uint8_t     uuid[16];
     uint64_t    dev;
     uint64_t    ino;
     uint64_t    size;
     uint64_t    mtimeNs;
+    uint64_t    ctimeNs;
 };
 
 // One slid mapping. slideInfoHash is FNV-1a of its slide info bytes: cp -p, touch -r and mtime-gated restores keep
@@ -82,8 +84,8 @@ struct dyld_prerebased_header : dyld_prerebased_header_fields {
 };
 
 static_assert(sizeof(dyld_prerebased_header) == kDyldPrerebasedHeaderBytes, "header size");
-static_assert(sizeof(dyld_prerebased_source) == 48 && sizeof(dyld_prerebased_map) == 56, "key entries must have no padding");
-static_assert(sizeof(dyld_prerebased_key) == 72 + kDyldPrerebasedMaxSources * 48 + 64 * 56, "key must have no padding: it is compared with memcmp");
+static_assert(sizeof(dyld_prerebased_source) == 56 && sizeof(dyld_prerebased_map) == 56, "key entries must have no padding");
+static_assert(sizeof(dyld_prerebased_key) == 72 + kDyldPrerebasedMaxSources * 56 + 64 * 56, "key must have no padding: it is compared with memcmp");
 
 static inline uint64_t dyld_prerebased_fnv(const void* data, uint64_t length, uint64_t hash = 0xcbf29ce484222325ULL)
 {
@@ -164,6 +166,7 @@ static inline const char* dyld_prerebased_key_error(const dyld_prerebased_key& f
         if ( a.dev != b.dev || a.ino != b.ino )           return "source file identity (device/inode) differs";
         if ( a.size != b.size )                           return "source file size differs";
         if ( a.mtimeNs != b.mtimeNs )                     return "source file mtime differs";
+        if ( a.ctimeNs != b.ctimeNs )                     return "source file ctime differs";
     }
     for (uint32_t i = 0; i != live.mapCount; ++i) {
         const dyld_prerebased_map& a = file.maps[i];

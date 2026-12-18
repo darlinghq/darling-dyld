@@ -36,6 +36,7 @@ reservation = re.search(r"^class DarlingCacheReservation \{.*?^\};", src, re.S |
 mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif // DARLING$)", src, re.S | re.M)
 stats = re.search(r"^enum SplitCacheAuthMode \{.*?^struct SplitCacheMapStats \{.*?^\};.*?^struct SplitCacheRebasedOptions \{.*?^\};", open(f"{root}/dyld3/SharedCacheRuntime.h").read(), re.S | re.M)
 sign_pointer = re.search(r"^#if !__has_feature\(ptrauth_calls\).*?^uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}", open(f"{root}/dyld3/MachOLoaded.cpp").read(), re.S | re.M)
+prerebased_version = int(re.search(r"kDyldPrerebasedVersion = (\d+);", open(f"{root}/dyld3/shared-cache/dyld_cache_prerebased.h").read()).group(1))
 variants = re.search(r"^VARIANTS = \[(.*?)\]", generator, re.S | re.M)
 if not (reservation and mapper and stats and variants and sign_pointer):
     sys.exit("FAIL: the code to test was not found in dyld3/SharedCacheRuntime.cpp, dyld3/MachOLoaded.cpp or tests/gen-split-cache-fixture.py")
@@ -103,12 +104,11 @@ TAMPER = [
 
 # Function-like, so the struct tag statfs and the harness's own helpers are untouched; defined after every system header.
 macros = """#define write(...) stub_write(__VA_ARGS__)
-#define geteuid(...) stub_geteuid()
 #define fsync(...) stub_fsync(__VA_ARGS__)
-#define rename(...) stub_rename(__VA_ARGS__)
+#define renameat(...) stub_renameat(__VA_ARGS__)
 #define flock(...) stub_flock(__VA_ARGS__)
-#define unlink(...) stub_unlink(__VA_ARGS__)
-#define statfs(...) stub_statfs(__VA_ARGS__)
+#define unlinkat(...) stub_unlinkat(__VA_ARGS__)
+#define fstatfs(...) stub_fstatfs(__VA_ARGS__)
 #define mmap(...) stub_mmap(__VA_ARGS__)
 #define mprotect(...) stub_mprotect(__VA_ARGS__)
 """
@@ -133,6 +133,7 @@ harness = r'''
 #include <dirent.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/resource.h>
 #if defined(__aarch64__)
@@ -153,7 +154,9 @@ namespace dyld { void log(const char* format, ...) __attribute__((format(printf,
 // Syscall stubs for the writer: STUB_TRACE gets one "pid op" line per call; STUB_KILL_AFTER / STUB_ENOSPC_AFTER act once that many
 // bytes were written, STUB_DELAY_MS pauses at the first write, STUB_FREE is the free bytes statfs reports (default: plenty),
 // STUB_SHORT makes writes short (half) and interrupted once, STUB_ZERO makes them return 0,
-// STUB_EUID is the euid the writer sees,
+// STUB_EUID is the real euid the writer sees (every owner check compares against it), STUB_DIR_UID / STUB_FILE_UID the real owner of a directory / of any other file (the
+// Linux fstat and geteuid it makes through __linux_syscall, which the stub runs on the host kernel: so its syscall numbers and the
+// offset of st_uid are checked against the host's own struct stat),
 // STUB_PLANT recreates the temp file right after it was unlinked.
 static void stubTrace(const char* op) { const char* t = getenv("STUB_TRACE"); if ( !t ) return; int fd = ::open(t, O_WRONLY | O_APPEND | O_CREAT, 0600); char b[64]; int n = snprintf(b, sizeof b, "%d %s\n", (int)getpid(), op); (void)!::write(fd, b, n); ::close(fd); }
 static long long stubEnv(const char* n) { const char* v = getenv(n); return v ? atoll(v) : -1; }
@@ -164,17 +167,23 @@ static ssize_t stub_write(int fd, const void* p, size_t n) { stubTrace("write");
     if ( getenv("STUB_ZERO") ) return 0;
     if ( getenv("STUB_SHORT") && n > 1 ) n = n / 2;
     ssize_t w = ::write(fd, p, n); if ( w > 0 ) total += w; return w; }
-static uid_t stub_geteuid() { return stubEnv("STUB_EUID") >= 0 ? (uid_t)stubEnv("STUB_EUID") : ::geteuid(); }
+extern "C" int __linux_syscall(int nr, long a1, long a2, long a3, long a4, long a5, long a6) {
+    if ( nr == SYS_geteuid && stubEnv("STUB_EUID") >= 0 ) return (int)stubEnv("STUB_EUID");
+    long r = ::syscall(nr, a1, a2, a3, a4, a5, a6);
+    if ( r != 0 || nr != SYS_fstat ) return r == -1 ? -errno : (int)r;
+    struct stat* st = (struct stat*)a2; const char* uid = getenv(S_ISDIR(st->st_mode) ? "STUB_DIR_UID" : "STUB_FILE_UID");
+    if ( uid ) st->st_uid = (uid_t)atoi(uid);
+    return 0; }
 static int stub_fsync(int fd) { stubTrace("fsync"); return ::fsync(fd); }
-static int stub_rename(const char* a, const char* b) { stubTrace("rename"); return ::rename(a, b); }
+static int stub_renameat(int da, const char* a, int db, const char* b) { stubTrace("rename"); return ::renameat(da, a, db, b); }
 // STUB_NOGEN=1 makes the lock busy while the mapper runs (so a miss does not generate a file; the harness's own write after it is
 // unaffected), STUB_FLOCK_DELAY_MS pauses before taking the lock, so another process can finish its file first.
 static bool mapperRunning = false;
 static int stub_flock(int fd, int op) { stubTrace("flock"); if ( stubEnv("STUB_FLOCK_DELAY_MS") > 0 ) usleep(stubEnv("STUB_FLOCK_DELAY_MS") * 1000);
     if ( mapperRunning && stubEnv("STUB_NOGEN") == 1 ) { errno = EWOULDBLOCK; return -1; }
     return ::flock(fd, op); }
-static int stub_unlink(const char* p) { stubTrace("unlink"); int r = ::unlink(p); if ( getenv("STUB_PLANT") && strstr(p, ".tmp") ) close(::open(p, O_WRONLY | O_CREAT, 0644)); return r; }
-static int stub_statfs(const char* p, struct statfs* s) { stubTrace("statfs"); int r = ::statfs(p, s); s->f_bsize = 4096; s->f_bavail = (stubEnv("STUB_FREE") >= 0 ? (fsblkcnt_t)stubEnv("STUB_FREE") : (fsblkcnt_t)1 << 40) / 4096; return r; }
+static int stub_unlinkat(int d, const char* p, int f) { stubTrace("unlink"); int r = ::unlinkat(d, p, f); if ( getenv("STUB_PLANT") && strstr(p, ".tmp") ) close(::openat(d, p, O_WRONLY | O_CREAT, 0644)); return r; }
+static int stub_fstatfs(int d, struct statfs* s) { stubTrace("statfs"); int r = ::fstatfs(d, s); s->f_bsize = 4096; s->f_bavail = (stubEnv("STUB_FREE") >= 0 ? (fsblkcnt_t)stubEnv("STUB_FREE") : (fsblkcnt_t)1 << 40) / 4096; return r; }
 // Failure injection for the pre-rebased mappings: STUB_FAIL_MAP is the address of the mapping to fail (hex), STUB_FAIL_KIND "mmap"
 // refuses the mmap of the file there, "mprotect" refuses the mprotect of that file mapping (a slid mapping is never EXEC: the validator
 // rejects slide info with EXEC, so a noexec refusal cannot happen); STUB_FAIL_SOURCE also refuses the mmap of the source file at that address.
@@ -335,7 +344,7 @@ int main(int argc, char** argv)
         for (unsigned i = 0; i != 16; ++i) printf("%02x", k.mainUuid[i]);
         printf("\n");
         for (unsigned i = 0; i != k.sourceCount; ++i) {
-            printf("live src %u dev=%llu ino=%llu size=%llu mtime=%llu uuid=", i, (unsigned long long)k.sources[i].dev, (unsigned long long)k.sources[i].ino, (unsigned long long)k.sources[i].size, (unsigned long long)k.sources[i].mtimeNs);
+            printf("live src %u dev=%llu ino=%llu size=%llu mtime=%llu ctime=%llu uuid=", i, (unsigned long long)k.sources[i].dev, (unsigned long long)k.sources[i].ino, (unsigned long long)k.sources[i].size, (unsigned long long)k.sources[i].mtimeNs, (unsigned long long)k.sources[i].ctimeNs);
             for (unsigned j = 0; j != 16; ++j) printf("%02x", k.sources[i].uuid[j]);
             printf("\n");
         }
@@ -526,7 +535,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
             ("missing auxv", {"SPLIT_TEST_AUXV": f"{tmp}/nonexistent.auxv"}, "host auxiliary vector cannot be opened"),
         ):
             out = run(tmp, fixture, mode="sign", env=env)
-            check(out.returncode == 1 and f"error=split cache has authenticated pointers but the {message}" in out.stdout and "region_free=1" in out.stdout,
+            check(out.returncode == 1 and f"error=pointers must be signed but the {message}" in out.stdout and "region_free=1" in out.stdout,
                   f"{name}: signing is refused and the region released ({out.stdout.strip()})")
         # leaving them alone needs no pointer authentication, whatever the vector says
         out = run(tmp, fixture, mode="leave", env={"SPLIT_TEST_AUXV": auxv("nopac2", 16, 0)})
@@ -621,7 +630,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
                          ("wrong owner", lambda f: None), ("a FIFO", lambda f: (os.remove(f), os.mkfifo(f)))):
         damage(f"{d}/f.rebased")
         before = os.stat(f"{d}/f.rebased").st_ino
-        _, out, rc = write_run("reread", {"STUB_EUID": str(os.getuid() + 1)} if what == "wrong owner" else None)
+        _, out, rc = write_run("reread", {"STUB_FILE_UID": str(os.getuid() + 1)} if what == "wrong owner" else None)
         if what in ("wrong owner", "a FIFO"):
             check("owned by another user" in out if what == "wrong owner" else "not a regular file" in out, f"writer: {what} is refused by name ({out.strip()[:90]})")     # after the first round the file holds this key
         st = os.stat(f"{d}/f.rebased")
@@ -650,6 +659,22 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     d, out, rc = write_run("plant", {"STUB_PLANT": "1"})
     check("written=0" in out and "cannot create the temporary file" in out and "rename" not in trace_ops(d) and not os.path.exists(f"{d}/f.rebased"),
           "writer: a temp file created after the unlink is not written through (O_EXCL)")
+
+    # the directory must be ours (real owner) and closed to group and others, or nothing is read or written there
+    for what, env, mode, text in (("owned by another user", {"STUB_DIR_UID": str(os.getuid() + 1)}, None, "directory is owned by another user"),
+                                  ("group-writable", None, 0o775, "directory is writable by group or others"),
+                                  ("other-writable", None, 0o777, "directory is writable by group or others")):
+        d = f"{tmp}/w_dir"
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        if mode: os.chmod(d, mode)
+        d, out, rc = write_run("dir", env)
+        check("written=0" in out and text in out and os.listdir(d) == [] and "write" not in trace_ops(d), f"writer: a directory {what} is refused and nothing is written ({out.strip()[:100]})")
+    os.symlink(f"{tmp}/w_dirok_real", f"{tmp}/w_dirlink"); os.makedirs(f"{tmp}/w_dirok_real", exist_ok=True)
+    proc = subprocess.run([f"{tmp}/harness", f"{tmp}/w_dirlink", "f.rebased", "write"], capture_output=True, text=True)
+    check("written=0" in proc.stdout and "directory cannot be opened as a directory" in proc.stdout and os.listdir(f"{tmp}/w_dirok_real") == [], f"writer: a symlinked directory is refused and nothing is written ({proc.stdout.strip()[:100]})")
+    d, out, rc = write_run("dirok")
+    check("written=1" in out and os.stat(f"{d}/f.rebased").st_mode & 0o777 == 0o600, "writer: a directory of ours with mode 0755 is used")
 
     # ---- the pre-rebased decision: the file is only judged and logged, the mapping stays the eager one in every case
     def reb_run(fixture, rdir, env=None, mode="leave"):
@@ -686,7 +711,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         lines = [f"live host={os.sysconf('SC_PAGE_SIZE')} region={struct.unpack_from('<Q', main, 0xE0)[0]:x}/{struct.unpack_from('<Q', main, 0xE8)[0]:x} main={main[0x58:0x68].hex()}"]
         for idx, f in enumerate(FILES):
             st = os.stat(f"{fixture}/{f}")
-            lines.append(f"live src {idx} dev={st.st_dev} ino={st.st_ino} size={st.st_size} mtime={st.st_mtime_ns} uuid={open(f'{fixture}/{f}', 'rb').read()[0x58:0x68].hex()}")
+            lines.append(f"live src {idx} dev={st.st_dev} ino={st.st_ino} size={st.st_size} mtime={st.st_mtime_ns} ctime={st.st_ctime_ns} uuid={open(f'{fixture}/{f}', 'rb').read()[0x58:0x68].hex()}")
         for idx, address, size, offset, slide_at, slide_size in slid_mappings(fixture):
             info = open(f"{fixture}/{FILES[idx]}", "rb").read()[slide_at:slide_at + slide_size]
             lines.append(f"live map file={idx} addr={address:x} size={size:x} off={offset:x} slide={slide_size:x} value_add={struct.unpack_from('<Q', info, 16)[0]:x} page={struct.unpack_from('<I', info, 4)[0]} hash={fnv(info):016x}")
@@ -700,13 +725,14 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         data[16:24] = struct.pack("<Q", fnv(bytes(data[:16384])))
         open(path, "wb").write(data)
 
-    KEY, SRC, MAP = 32, 32 + 72, 32 + 72 + 33 * 48      # header offsets of the key, its sources and its mappings
+    KEY, SRC, MAP = 32, 32 + 72, 32 + 72 + 33 * 56      # header offsets of the key, its sources and its mappings
     def keep_mtimes(fixture, edit):
         files = [f"{fixture}/{f}" for f in os.listdir(fixture)]
         times = {f: os.stat(f).st_mtime_ns for f in files}
         edit()
         for f, t in times.items():
-            os.utime(f, ns=(t, t))
+            if os.stat(f).st_mtime_ns != t:     # an untouched file must keep its ctime too
+                os.utime(f, ns=(t, t))
     def edit_file(fixture, name, change):    # size, inode and mtime stay as they were unless the change grows the file
         def go():
             data = bytearray(open(f"{fixture}/{name}", "rb").read())
@@ -714,19 +740,19 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
             open(f"{fixture}/{name}", "wb").write(data)
         return lambda: keep_mtimes(fixture, go)
     edit_sub = lambda fixture, change: edit_file(fixture, "cache.01", change)
+    def touch_ctime_only(fixture):      # chmod to the same mode moves only ctime: the case of cp -p or rsync --inplace -t over a source
+        def go():
+            p = f"{fixture}/cache.01"
+            before = os.stat(p)
+            os.chmod(p, before.st_mode & 0o7777)
+            after = os.stat(p)
+            assert after.st_ctime_ns != before.st_ctime_ns and (after.st_mtime_ns, after.st_size, after.st_ino) == (before.st_mtime_ns, before.st_size, before.st_ino)
+        return go
     def replace_inode(fixture):
         def go():
             shutil.copy2(f"{fixture}/cache.01", f"{fixture}/new")
             os.replace(f"{fixture}/new", f"{fixture}/cache.01")
         return go
-    def new_uuid(fixture):      # the sub-cache's UUID in its own header and in the main file's table
-        def go():
-            for f, off in (("cache.01", 0x58), ("cache", struct.unpack_from("<I", open(f"{fixture}/cache", "rb").read(), 0x188)[0])):
-                data = bytearray(open(f"{fixture}/{f}", "rb").read())
-                data[off:off + 16] = bytes([0x77]) * 16
-                open(f"{fixture}/{f}", "wb").write(data)
-        return lambda: keep_mtimes(fixture, go)
-
     def edit_slide(fixture):    # a word the rebase does not read, so the cache still maps
         idx, _, _, _, at, _ = slid_mappings(fixture)[0]
         return edit_file(fixture, FILES[idx], lambda d: d.__setitem__(slice(at + 12, at + 16), b"\1\0\0\0"))
@@ -735,11 +761,12 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     CASES = [
         ("dyld UUID", None, [], {"REB_UUID": "210"}, "dyld UUID differs"),
         ("policy hash", None, [], {"REB_POLICY": "7"}, "policy hash differs"),
-        ("source UUID", new_uuid, [], {}, "source file UUID differs"),
+        ("source UUID", None, [(SRC + 56, bytes([0x77]) * 16)], {}, "source file UUID differs"),
         ("source inode", replace_inode, [], {}, "source file identity (device/inode) differs"),
         ("source device", None, [(SRC + 16, struct.pack("<Q", 12345))], {}, "source file identity (device/inode) differs"),
         ("source mtime", lambda fx: (lambda: os.utime(f"{fx}/cache.01", ns=(1, os.stat(f"{fx}/cache.01").st_mtime_ns + 1))), [], {}, "source file mtime differs"),
-        ("slide info bytes", edit_slide, [], {}, "slide info contents differ"),
+        ("source ctime", touch_ctime_only, [], {}, "source file ctime differs"),
+        ("slide info bytes", edit_slide, [], {}, "source file ctime differs"),     # the rewrite that keeps mtime moves ctime first
         ("source size", lambda fx: edit_sub(fx, lambda d: d.extend(b"x" * 16)), [], {}, "source file size differs"),
         ("slide info word", None, [(MAP + 32, struct.pack("<Q", 0x180000008))], {}, "slide info header differs"),
         ("slide info hash", None, [(MAP + 40, struct.pack("<Q", 1))], {}, "slide info contents differ"),
@@ -747,7 +774,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         ("host page", None, [(KEY + 60, struct.pack("<I", 4096))], {}, "host page size differs"),
         ("truncated", "truncate", [], {}, "file size is not the recorded size (truncated?)"),
         ("group-writable", "chmod", [], {}, "writable by group or others"),
-        ("wrong owner", None, [], {"STUB_EUID": str(os.getuid() + 1)}, "owned by another user"),
+        ("wrong owner", None, [], {"STUB_FILE_UID": str(os.getuid() + 1)}, "owned by another user"),
     ]
 
     def reb_fixture(name):
@@ -762,7 +789,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     miss = reb_run(fixture, f"{tmp}/reb_empty")
     name = reb_name(miss)
     check(miss.returncode == 0 and reb_lines(miss) == [f"dyld: prerebased split cache '{name}' missing, rebasing eagerly"] and eager(miss) == eager(base) and name is not None
-          and re.fullmatch(r"(?:d1){16}-0{16}-[0-9a-f]{32}-pac2-pg\d+-v1\.rebased", name) is not None,
+          and re.fullmatch(r"(?:d1){16}-0{16}-[0-9a-f]{32}-pac2-pg\d+-v" + str(prerebased_version) + r"\.rebased", name) is not None,
           f"prerebased: a missing file is logged by name and the mapping is the eager one ({reb_lines(miss)})")
 
     def build(fixture, rdir, env=None, mode="leave"):
@@ -797,7 +824,19 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     while len(long_dir) < 520:
         long_dir += "/" + "d" * 200
     os.makedirs(long_dir)
-    one_line("a path that does not fit is refused loudly", reb_run(fixture, long_dir), "not used: path is too long")
+    one_line("a long directory path is no problem: files are opened relative to the directory", reb_run(fixture, long_dir), "missing, rebasing eagerly")
+    os.symlink(f"{tmp}/reb_valid_dir", f"{tmp}/reb_link")      # holds a valid file: a symlinked directory must not be followed
+    one_line("a symlinked directory is refused loudly", reb_run(fixture, f"{tmp}/reb_link"), "not used: directory cannot be opened as a directory")
+    for what, env, mode, text in (("owned by another user", {"STUB_DIR_UID": str(os.getuid() + 1)}, 0o755, "not used: directory is owned by another user"),
+                                  ("group-writable", {}, 0o775, "not used: directory is writable by group or others"),
+                                  ("other-writable", {}, 0o777, "not used: directory is writable by group or others")):
+        ddir = f"{tmp}/reb_dir_{mode:o}{len(env)}"
+        shutil.copytree(f"{tmp}/reb_valid_dir", ddir)      # holds a valid file: it must not be used
+        os.chmod(ddir, mode)
+        before = sorted(os.listdir(ddir))
+        out = reb_run(fixture, ddir, env)
+        one_line(f"a directory {what} is refused loudly", out, text)
+        check(sorted(os.listdir(ddir)) == before and "mapped (" not in out.stdout, f"prerebased: a directory {what} is neither used nor written to")
     for what, plant, reason in (("a FIFO", lambda f: os.mkfifo(f), "is stale: not a regular file"), ("a symlink", lambda f: os.symlink(path, f), "is stale: cannot be opened"),
                                 ("an unreadable file", lambda f: (shutil.copy(path, f), os.chmod(f, 0)), "is stale: cannot be opened")):
         if os.getuid() == 0 and what == "an unreadable file":
