@@ -33,7 +33,6 @@ module SplitCacheHarness
       cache_src[/^[^\n]*\bDyldSharedCache::#{name}\(.*?^\}/m] or abort "#{name} missing"
     end
     image_helper = cache_src[/^static const uint32_t kMaxSplitSubCaches.*?^static bool splitCacheTables\(.*?^\}/m] or abort 'split region walk missing'
-    image_helper += "\n" + (cache_src[/^static const dyld_cache_image_info\* cacheImageTable\(.*?^\}/m] or abort 'image table helper missing')
     cache_h = File.read("#{root}/dyld3/shared-cache/DyldSharedCache.h")
     # The version 4 patch info reader, taken from the sources.
     patch_decls = (cache_h[/^    \/\/ Version 4 patch info of a split macOS cache.*?(?=^#endif)/m] or abort 'patch info declarations missing')
@@ -81,7 +80,7 @@ module SplitCacheHarness
                  void _Block_object_assign(void*, const void*, const int) {}
                  void _Block_object_dispose(const void*, const int) {} }
     struct mach_header { uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags; };
-    struct Diagnostics {};
+    struct Diagnostics { bool hasError() const { return false; } };
     namespace dyld3 {
       #{real_trie ? REAL_TRIE : NO_TRIE}
       #{sign_pointer}
