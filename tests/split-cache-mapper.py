@@ -264,7 +264,7 @@ int main(int argc, char** argv)
         memset(rebased.dyldUuid, getenv("REB_UUID") ? atoi(getenv("REB_UUID")) : 0xd1, 16);
     }
 #if defined(__aarch64__)
-    if ( getenv("REB_NOPAC") && prctl(PR_PAC_SET_ENABLED_KEYS, strcmp(getenv("REB_NOPAC"), "ia") == 0 ? 1 : 15, 0, 0, 0) != 0 ) return 2;
+    if ( getenv("REB_NOPAC") && prctl(PR_PAC_SET_ENABLED_KEYS, strcmp(getenv("REB_NOPAC"), "ia") == 0 ? 1 : strcmp(getenv("REB_NOPAC"), "da") == 0 ? 4 : 15, 0, 0, 0) != 0 ) return 2;
 #endif
     const unsigned fdsBefore = openFdCount();
     const bool mapped = dyld3::mapSplitCachePrivate(argv[1], true, &info, &stats, signing ? dyld3::kSplitCacheAuthSign : dyld3::kSplitCacheAuthLeaveAlone, rebased.dir ? &rebased : nullptr);
@@ -293,6 +293,21 @@ int main(int argc, char** argv)
         }
     }
     printf("memhash=%016llx\n", (unsigned long long)memHash);
+    if ( rebased.dir && dyld3::sSplitLiveName[0] ) {
+        // what the mapper put in its key, for the test to compare with what it computes from the fixture files
+        const dyld_prerebased_key& k = dyld3::sSplitLive;
+        printf("live host=%u region=%llx/%llx main=", k.hostPage, (unsigned long long)k.regionStart, (unsigned long long)k.regionSize);
+        for (unsigned i = 0; i != 16; ++i) printf("%02x", k.mainUuid[i]);
+        printf("\n");
+        for (unsigned i = 0; i != k.sourceCount; ++i) {
+            printf("live src %u dev=%llu ino=%llu size=%llu mtime=%llu uuid=", i, (unsigned long long)k.sources[i].dev, (unsigned long long)k.sources[i].ino, (unsigned long long)k.sources[i].size, (unsigned long long)k.sources[i].mtimeNs);
+            for (unsigned j = 0; j != 16; ++j) printf("%02x", k.sources[i].uuid[j]);
+            printf("\n");
+        }
+        for (unsigned i = 0; i != k.mapCount; ++i)
+            printf("live map file=%u addr=%llx size=%llx off=%llx slide=%llx value_add=%llx page=%u hash=%016llx\n", k.maps[i].file, (unsigned long long)k.maps[i].address, (unsigned long long)k.maps[i].size,
+                   (unsigned long long)k.maps[i].fileOffset, (unsigned long long)k.maps[i].slideInfoFileSize, (unsigned long long)k.maps[i].valueAdd, k.maps[i].pageSize, (unsigned long long)k.maps[i].slideInfoHash);
+    }
     if ( rebased.dir && getenv("REB_WRITE") && dyld3::sSplitLiveName[0] )
         printf("written=%d\n", dyld3::splitWritePrerebased(rebased.dir, dyld3::sSplitLiveName, dyld3::sSplitLive));
     FILE* f = fopen(argv[2], "r");
@@ -607,12 +622,35 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
 
     def reb_lines(out): return [l for l in out.stdout.splitlines() if l.startswith("dyld: ") and "prerebased split cache" in l or l.startswith("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR")]
     def reb_name(out): return (re.search(r"prerebased split cache '([^']+)'", out.stdout) or [None, None])[1]
-    def eager(out): return "\n".join(l for l in out.stdout.splitlines() if l not in reb_lines(out) and not l.startswith(("written=",)))
+    def eager(out): return "\n".join(l for l in out.stdout.splitlines() if l not in reb_lines(out) and not l.startswith(("written=", "live ")))
     def fnv(data):
         h = 0xcbf29ce484222325
         for b in data:
             h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
         return h
+
+    FILES = ("cache", "cache.01", "cache.02.dylddata")
+    def slid_mappings(fixture):     # (file index, address, size, file offset, slide info offset, slide info size) in the mapper's order
+        out = []
+        for idx, f in enumerate(FILES):
+            data = open(f"{fixture}/{f}", "rb").read()
+            table, count = struct.unpack_from("<II", data, 0x138)
+            for j in range(count):
+                address, size, offset, slide_at, slide_size = struct.unpack_from("<5Q", data, table + 56 * j)
+                if slide_size:
+                    out.append((idx, address, size, offset, slide_at, slide_size))
+        return out
+
+    def live_lines(fixture):    # the key the mapper must have built, computed here from the fixture files and os.stat
+        main = open(f"{fixture}/cache", "rb").read()
+        lines = [f"live host={os.sysconf('SC_PAGE_SIZE')} region={struct.unpack_from('<Q', main, 0xE0)[0]:x}/{struct.unpack_from('<Q', main, 0xE8)[0]:x} main={main[0x58:0x68].hex()}"]
+        for idx, f in enumerate(FILES):
+            st = os.stat(f"{fixture}/{f}")
+            lines.append(f"live src {idx} dev={st.st_dev} ino={st.st_ino} size={st.st_size} mtime={st.st_mtime_ns} uuid={open(f'{fixture}/{f}', 'rb').read()[0x58:0x68].hex()}")
+        for idx, address, size, offset, slide_at, slide_size in slid_mappings(fixture):
+            info = open(f"{fixture}/{FILES[idx]}", "rb").read()[slide_at:slide_at + slide_size]
+            lines.append(f"live map file={idx} addr={address:x} size={size:x} off={offset:x} slide={slide_size:x} value_add={struct.unpack_from('<Q', info, 16)[0]:x} page={struct.unpack_from('<I', info, 4)[0]} hash={fnv(info):016x}")
+        return lines
 
     def patch_header(path, edits):    # (offset in the header, bytes); the checksum (FNV-1a over the header, field zero) is redone
         data = bytearray(open(path, "rb").read())
@@ -649,6 +687,10 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
                 open(f"{fixture}/{f}", "wb").write(data)
         return lambda: keep_mtimes(fixture, go)
 
+    def edit_slide(fixture):    # a word the rebase does not read, so the cache still maps
+        idx, _, _, _, at, _ = slid_mappings(fixture)[0]
+        return edit_file(fixture, FILES[idx], lambda d: d.__setitem__(slice(at + 12, at + 16), b"\1\0\0\0"))
+
     # (name, edit of the fixture after the file was built, edits of the file's header, env of the checked run, reason)
     CASES = [
         ("dyld UUID", None, [], {"REB_UUID": "210"}, "dyld UUID differs"),
@@ -657,6 +699,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         ("source inode", replace_inode, [], {}, "source file identity (device/inode) differs"),
         ("source device", None, [(SRC + 16, struct.pack("<Q", 12345))], {}, "source file identity (device/inode) differs"),
         ("source mtime", lambda fx: (lambda: os.utime(f"{fx}/cache.01", ns=(1, os.stat(f"{fx}/cache.01").st_mtime_ns + 1))), [], {}, "source file mtime differs"),
+        ("slide info bytes", edit_slide, [], {}, "slide info contents differ"),
         ("source size", lambda fx: edit_sub(fx, lambda d: d.extend(b"x" * 16)), [], {}, "source file size differs"),
         ("slide info word", None, [(MAP + 32, struct.pack("<Q", 0x180000008))], {}, "slide info header differs"),
         ("slide info hash", None, [(MAP + 40, struct.pack("<Q", 1))], {}, "slide info contents differ"),
@@ -692,6 +735,38 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     hit = reb_run(fixture, f"{tmp}/reb_valid_dir")
     check(reb_lines(hit) == [f"dyld: prerebased split cache '{name}' is valid"] and eager(hit) == eager(base), f"prerebased: a valid file is logged valid and the mapping is the eager one ({reb_lines(hit)})")
 
+    # the key is checked against values computed from the fixture itself, so a field wrong on both sides of a comparison shows
+    keys = [l for l in hit.stdout.splitlines() if l.startswith("live ")]
+    check(keys == live_lines(fixture) and f"-{open(f'{fixture}/cache', 'rb').read()[0x58:0x68].hex()}-pac" in name and "fds_same=1" in hit.stdout,
+          f"prerebased: the live key holds the fixture's own values ({[k for k in keys if k not in live_lines(fixture)][:2]})")
+
+    other = f"{tmp}/reb_second"      # nonzero file offsets and a mapping that follows another in its file
+    generate(other, "--variant", "data_second_mapping")
+    os.makedirs(f"{tmp}/reb_second_dir")
+    out = reb_run(other, f"{tmp}/reb_second_dir")
+    check([l for l in out.stdout.splitlines() if l.startswith("live ")] == live_lines(other) and any(" off=0 " not in l for l in live_lines(other) if "map" in l),
+          "prerebased: the live key holds the values of a fixture with file offsets")
+
+    # lines that say why no file is looked at, and the ways the name itself can be unusable
+    def one_line(what, out, text):
+        check(out.returncode == 0 and len(reb_lines(out)) == 1 and text in reb_lines(out)[0] and eager(out) == eager(base) and "fds_same=1" in out.stdout, f"prerebased: {what} ({reb_lines(out)})")
+    one_line("a zero dyld UUID is refused loudly", reb_run(fixture, f"{tmp}/reb_empty", {"REB_UUID": "0"}), "not used: dyld has no UUID")
+    one_line("an empty directory is refused loudly", reb_run(fixture, ""), "not used: empty directory")
+    long_dir = f"{tmp}/reb_empty"
+    while len(long_dir) < 520:
+        long_dir += "/" + "d" * 200
+    os.makedirs(long_dir)
+    one_line("a path that does not fit is refused loudly", reb_run(fixture, long_dir), "not used: path is too long")
+    for what, plant, reason in (("a FIFO", lambda f: os.mkfifo(f), "is stale: not a regular file"), ("a symlink", lambda f: os.symlink(path, f), "is stale: cannot be opened"),
+                                ("an unreadable file", lambda f: (shutil.copy(path, f), os.chmod(f, 0)), "is stale: cannot be opened")):
+        if os.getuid() == 0 and what == "an unreadable file":
+            continue
+        d = f"{tmp}/reb_odd_{what.split()[-1]}"
+        os.makedirs(d)
+        plant(f"{d}/{name}")
+        out = reb_run(fixture, d)
+        one_line(f"{what} at the name is stale, with no descriptor left open", out, reason)
+
     for case, edit, header_edits, env, reason in CASES:
         fixture = reb_fixture(case.replace(" ", "_"))
         rdir = f"{tmp}/reb_dir_{case.replace(' ', '_')}"
@@ -726,11 +801,19 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         one = reb_run(fixture, rdir, {"REB_NOPAC": "ia"}, "sign")      # only the IA key off: the DA key still signs
         check(reb_lines(one) == ["dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR set but pointer authentication is active; mapping eagerly"],
               f"prerebased: one live key is enough to refuse the file ({reb_lines(one)})")
+        da_only = reb_run(fixture, rdir, {"REB_NOPAC": "da"}, "sign")     # only the DA key off: the IA key still signs
+        check(reb_lines(da_only) == reb_lines(one), f"prerebased: a live IA key alone is enough to refuse the file ({reb_lines(da_only)})")
         built, path = build(fixture, rdir, {"REB_NOPAC": "1"}, "sign")
         check("-pac1-" in path and "written=1" in built.stdout, f"prerebased: with disabled keys the mode is 1 ({path})")
         hit = reb_run(fixture, rdir, {"REB_NOPAC": "1"}, "sign")
         reference = run(tmp, fixture, mode="sign", env={"REB_DIR": f"{tmp}/reb_empty", "REB_NOPAC": "1"})
         check(len(reb_lines(hit)) == 1 and reb_lines(hit)[0].endswith("is valid") and eager(hit) == eager(reference), f"prerebased: the identity-mode file is valid ({reb_lines(hit)})")
+    if arm64:     # a signer that cannot run is not "leave alone": no file is used and the host's error is logged
+        rdir = f"{tmp}/reb_noauxv_dir"
+        os.makedirs(rdir)
+        out = reb_run(reb_fixture("noauxv"), rdir, {"SPLIT_TEST_AUXV": auxv("reb_nopac", 33, 0x1000, 16, 0xFF | (1 << 29), 0, 0)}, "sign")
+        check(len(reb_lines(out)) == 1 and "not used: " in reb_lines(out)[0] and "HWCAP_PACA is not set" in reb_lines(out)[0] and not os.listdir(rdir),
+              f"prerebased: a host whose signer cannot run uses no file ({reb_lines(out)})")
     if not pac:
         print("SKIP prerebased PAC probe tests: this host has no pointer authentication")
 
