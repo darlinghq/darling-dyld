@@ -24,10 +24,11 @@ Dir.mktmpdir('shared-cache-precedence-') do |dir|
     #define TARGET_OS_IPHONE 0
     struct mach_header {};
     struct dyld_cache_image_info { uint64_t address,modTime,inode; uint32_t pathFileOffset,pad; };
+    struct dyld_cache_mapping_info { uint64_t address,size,fileOffset; uint32_t maxProt,initProt; };
     namespace dyld3 {
     namespace closure { const unsigned kFormatVersion=1; struct Image { uintptr_t cacheOffset() const { return 0; } const char *path() const { return ""; } }; struct ImageArray { const Image *imageForNum(uint32_t) const { return nullptr; } }; }
     struct DyldSharedCache {
-      struct Header { unsigned formatVersion=2,mappingOffset=0x200,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; } header;
+      struct Header { unsigned formatVersion=2,mappingOffset=0x200,mappingCount=1,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; } header;
       bool split=true;
       bool isSplitCache() const { return split; }
       const dyld_cache_image_info *imageTable(uint32_t &count) const { count=header.imagesCount; return (const dyld_cache_image_info*)((const char*)this+header.imagesOffset); }
@@ -47,7 +48,7 @@ Dir.mktmpdir('shared-cache-precedence-') do |dir|
     } // namespace dyld3
     using namespace dyld3;
 
-    struct Fixture { DyldSharedCache cache; dyld_cache_image_info images[2]; char libz[32]; char objc[1200]; };
+    struct Fixture { DyldSharedCache cache; dyld_cache_image_info images[2]; char libz[32]; char objc[1200]; char pad[0x400]; /* the zeroed first mapping that findInSharedCacheImage reads at mappingOffset */ };
     static const SharedCacheAllowList kNone = { nullptr, 0 };
     static const char* const kTwo[] = { "/usr/lib/foo.dylib", "/usr/lib/system/*" };
     static const SharedCacheAllowList kCustom = { kTwo, 2 };
@@ -114,6 +115,7 @@ Dir.mktmpdir('shared-cache-precedence-') do |dir|
       Fixture f = {};
       strcpy(f.libz, kLibzPath); strcpy(f.objc, kOther);
       f.cache.header.imagesOffset = offsetof(Fixture, images); f.cache.header.imagesCount = 2;
+      f.cache.header.mappingOffset = offsetof(Fixture, pad);   // a zeroed first mapping that no test string can overwrite
       f.images[0].address = 0x100000; f.images[0].pathFileOffset = offsetof(Fixture, libz);
       f.images[1].address = 0x200000; f.images[1].pathFileOffset = offsetof(Fixture, objc);
       SharedCacheLoadInfo load = { &f.cache, 0 };
