@@ -12,7 +12,7 @@
 #include "dyld_cache_ranges.h"
 
 static const uint32_t kDyldPrerebasedVersion = 1;
-static const uint32_t kDyldPrerebasedMaxSources = 32;   // main file + sub-caches (SharedCacheRuntime.cpp)
+static const uint32_t kDyldPrerebasedMaxSources = 33;   // main file + 32 sub-caches (SharedCacheRuntime.cpp ties it)
 static const uint32_t kDyldPrerebasedMaxMaps = 64;
 // 16 KiB so the data after it is aligned for both 4 KiB and 16 KiB hosts.
 static const uint64_t kDyldPrerebasedHeaderBytes = 16384;
@@ -75,7 +75,7 @@ struct dyld_prerebased_header_fields {
 };
 
 static_assert(sizeof(dyld_prerebased_header_fields) < kDyldPrerebasedHeaderBytes,
-              "worst case key (32 sources, 64 mappings) and extents must fit the header");
+              "worst case key (33 sources, 64 mappings) and extents must fit the header");
 
 struct dyld_prerebased_header : dyld_prerebased_header_fields {
     uint8_t     reserved[kDyldPrerebasedHeaderBytes - sizeof(dyld_prerebased_header_fields)];
@@ -83,7 +83,7 @@ struct dyld_prerebased_header : dyld_prerebased_header_fields {
 
 static_assert(sizeof(dyld_prerebased_header) == kDyldPrerebasedHeaderBytes, "header size");
 static_assert(sizeof(dyld_prerebased_source) == 48 && sizeof(dyld_prerebased_map) == 56, "key entries must have no padding");
-static_assert(sizeof(dyld_prerebased_key) == 72 + 32 * 48 + 64 * 56, "key must have no padding: it is compared with memcmp");
+static_assert(sizeof(dyld_prerebased_key) == 72 + kDyldPrerebasedMaxSources * 48 + 64 * 56, "key must have no padding: it is compared with memcmp");
 
 static inline uint64_t dyld_prerebased_fnv(const void* data, uint64_t length, uint64_t hash = 0xcbf29ce484222325ULL)
 {

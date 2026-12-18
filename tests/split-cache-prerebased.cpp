@@ -135,7 +135,7 @@ int main()
     { File f = makeFile(key); f.header()->extents[1].size -= 0x4000; reseal(f); CHECK_ERROR(run(f, key), "extent size is not the mapping size"); }
     { File f = makeFile(key); f.header()->extents[1].offset = f.header()->extents[0].offset + 0x4000; reseal(f); CHECK_ERROR(run(f, key), "extent lies outside the file or overlaps another"); }
     { dyld_prerebased_key k = makeKey(); File f = makeFile(k); k.mapCount = 65; CHECK_ERROR(run(f, k), "key counts are out of range"); }
-    { dyld_prerebased_key k = makeKey(); File f = makeFile(k); k.sourceCount = 33; CHECK_ERROR(run(f, k), "key counts are out of range"); }
+    { dyld_prerebased_key k = makeKey(); File f = makeFile(k); k.sourceCount = 34; CHECK_ERROR(run(f, k), "key counts are out of range"); }
     { const uint64_t edge = UINT64_MAX - 16384 - 16383;     // largest size seal can lay out after the header
       dyld_prerebased_key k = makeKey(); File f; f.bytes.assign(kDyldPrerebasedHeaderBytes, 0);
       k.mapCount = 1; k.maps[0].size = edge; CHECK(dyld_prerebased_seal(f.header(), k));

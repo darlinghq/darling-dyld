@@ -77,12 +77,19 @@ struct SplitCacheMapStats {
     dyld_split_rebase_stats     rebase;
 };
 
+// Where a pre-rebased copy of the split cache may live (see dyld_cache_prerebased.h) and what its key needs from the caller.
+struct SplitCacheRebasedOptions {
+    const char* dir;
+    uint64_t    policyHash;     // content hash of the image policy, 0 when none
+    uint8_t     dyldUuid[16];   // dyld's own LC_UUID
+};
+
 // Maps a split cache (main file + sub-caches) privately at its preferred address. By default authenticated pointers
 // are signed with the keys the running process already has: only the PAC instructions run, no key is set, reset or
 // disabled. kSplitCacheAuthLeaveAlone leaves them unsigned (counted in rebase.authLeftAlone), so code must not run
 // from a cache that has any.
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
-                          SplitCacheAuthMode authMode = kSplitCacheAuthSign);
+                          SplitCacheAuthMode authMode = kSplitCacheAuthSign, const SplitCacheRebasedOptions* rebased = nullptr);
 
 // Chooses the main file of the split cache that a process with this CPU type and subtype maps from dir (see
 // dyld_cache_select.h) and writes its path into path. Returns why dir or the path cannot be used, else null with *result
