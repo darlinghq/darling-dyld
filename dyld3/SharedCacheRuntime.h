@@ -80,7 +80,7 @@ struct SplitCacheMapStats {
 // Where a pre-rebased copy of the split cache may live (see dyld_cache_prerebased.h) and what its key needs from the caller.
 struct SplitCacheRebasedOptions {
     const char* dir;
-    uint64_t    policyHash;     // content hash of the image policy, 0 when none
+    uint64_t    policyHash;     // content hash of the image policy, 0 when no policy is given (as in dyld_prerebased_key)
     uint8_t     dyldUuid[16];   // dyld's own LC_UUID
 };
 

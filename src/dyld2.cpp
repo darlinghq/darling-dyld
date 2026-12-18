@@ -396,6 +396,7 @@ struct EnvironmentVariables {
 	bool						hasOverride;
                             //  DYLD_SHARED_CACHE_DIR           ==> sSharedCacheOverrideDir
                             //  DYLD_SHARED_CACHE_SPLIT_DIR     ==> sSharedCacheSplitDir (Darling only)
+                            //  DYLD_SHARED_CACHE_SPLIT_REBASED_DIR ==> sSharedCacheSplitRebasedDir (Darling only)
 							//	DYLD_ROOT_PATH					==> gLinkContext.rootPaths
 							//	DYLD_IMAGE_SUFFIX				==> gLinkContext.imageSuffix
 							//	DYLD_PRINT_OPTS					==> gLinkContext.verboseOpts
@@ -482,6 +483,7 @@ static dyld3::SharedCacheLoadInfo	sSharedCacheLoadInfo;
 static const char*					sSharedCacheOverrideDir;
 #ifdef DARLING
 static const char*					sSharedCacheSplitDir;	// DYLD_SHARED_CACHE_SPLIT_DIR, null when not set
+static const char*					sSharedCacheSplitRebasedDir;	// DYLD_SHARED_CACHE_SPLIT_REBASED_DIR, null when not set
 #endif
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
@@ -2486,6 +2488,12 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 		if ( value[0] != '\0' )
 			sSharedCacheSplitDir = value;
 	}
+#if !__ppc__
+	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_REBASED_DIR") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() ) {
+		if ( value[0] != '\0' )
+			sSharedCacheSplitRebasedDir = value;
+	}
+#endif
 #endif
 	else if ( strcmp(key, "DYLD_USE_CLOSURES") == 0 ) {
 		// Handled elsewhere
@@ -5413,8 +5421,24 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 	if ( !gEnableSharedCacheDataConst )
 		halt("the split dyld cache needs __DATA_CONST read-only, but this process has it read-write (DYLD_SHARED_REGION_DATA_CONST or the boot-args)\n");
 	dyld3::SplitCacheMapStats stats;
+	dyld3::SplitCacheRebasedOptions rebased;
+	const dyld3::SplitCacheRebasedOptions* rebasedOptions = nullptr;
+	if ( sSharedCacheSplitRebasedDir != nullptr ) {
+		// The file is an optimization, so a bad directory only costs the speed-up
+		if ( const char* error = dyld_select_dir_error(sSharedCacheSplitRebasedDir) )
+			dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR: %s, rebasing eagerly\n", error);
+		else {
+			memset(&rebased, 0, sizeof(rebased));
+			rebased.dir = sSharedCacheSplitRebasedDir;
+			// 0 means no policy; the contents of a policy file must be hashed in here once one is read on this path
+			rebased.policyHash = 0;
+			// A dyld without LC_UUID leaves the UUID zero, which the mapper refuses loudly
+			((dyld3::MachOFile*)&__dso_handle)->getUuid(rebased.dyldUuid);
+			rebasedOptions = &rebased;
+		}
+	}
 	// halt() prints the mapper's reason
-	if ( !dyld3::mapSplitCachePrivate(path, gLinkContext.verboseMapping, &sSharedCacheLoadInfo, &stats) )
+	if ( !dyld3::mapSplitCachePrivate(path, gLinkContext.verboseMapping, &sSharedCacheLoadInfo, &stats, dyld3::kSplitCacheAuthSign, rebasedOptions) )
 		halt(mkstringf("could not map the split dyld cache file '%s'\n", basename(path)));
 	installSharedCacheGlobalState(true);
 	return true;
