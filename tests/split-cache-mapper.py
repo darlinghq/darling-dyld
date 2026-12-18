@@ -14,6 +14,9 @@ with a modifier built here from the manifest, not by the code under test) and mu
 wrong keys must be rejected. That part runs only on an arm64 host whose CPU has pointer authentication, and says SKIP otherwise.
 The host check of the auxiliary vector is run on fabricated vectors. No key is ever set or changed.
 
+The writer of the pre-rebased file (splitWritePrerebased) is run on synthetic mappings with its syscalls (write, fsync, rename, unlink,
+statfs, flock) behind stubs that log the call order and inject ENOSPC, a kill, a low free-space report or a planted temp file.
+
 Usage: python3 -I tests/split-cache-mapper.py [checkout]
 """
 import os
@@ -23,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 root = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 src = open(f"{root}/dyld3/SharedCacheRuntime.cpp").read()
@@ -96,6 +100,16 @@ TAMPER = [
     ("exec_with_slide_info", "cache.02.dylddata", lambda b: b.__setitem__(slice(0x280 + 48, 0x280 + 56), struct.pack("<II", 5, 1)), "mapping protections are invalid"),
 ]
 
+# Function-like, so the struct tag statfs and the harness's own helpers are untouched; defined after every system header.
+macros = """#define write(...) stub_write(__VA_ARGS__)
+#define geteuid(...) stub_geteuid()
+#define fsync(...) stub_fsync(__VA_ARGS__)
+#define rename(...) stub_rename(__VA_ARGS__)
+#define flock(...) stub_flock(__VA_ARGS__)
+#define unlink(...) stub_unlink(__VA_ARGS__)
+#define statfs(...) stub_statfs(__VA_ARGS__)
+"""
+
 harness = r'''
 #include <stdint.h>
 #include <stddef.h>
@@ -112,7 +126,14 @@ harness = r'''
 #include <sys/auxv.h>
 #endif
 #include <assert.h>
+#include <errno.h>
+#include <dirent.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/vfs.h>
+#include <sys/resource.h>
 #include "dyld_cache_split.h"
+#include "dyld_cache_prerebased.h"
 #ifndef __has_feature
 #define __has_feature(x) 0
 #endif
@@ -122,6 +143,27 @@ harness = r'''
 #define DARLING 1
 struct DyldSharedCache { dyld_cache_header header; };
 namespace dyld { void log(const char* format, ...) __attribute__((format(printf, 1, 2))); void log(const char* format, ...) { va_list a; va_start(a, format); vprintf(format, a); va_end(a); } }
+
+// Syscall stubs for the writer: STUB_TRACE gets one "pid op" line per call; STUB_KILL_AFTER / STUB_ENOSPC_AFTER act once that many
+// bytes were written, STUB_DELAY_MS pauses at the first write, STUB_FREE is the free bytes statfs reports (default: plenty),
+// STUB_SHORT makes writes short (half) and interrupted once, STUB_ZERO makes them return 0,
+// STUB_EUID is the euid the writer sees,
+// STUB_PLANT recreates the temp file right after it was unlinked.
+static void stubTrace(const char* op) { const char* t = getenv("STUB_TRACE"); if ( !t ) return; int fd = ::open(t, O_WRONLY | O_APPEND | O_CREAT, 0600); char b[64]; int n = snprintf(b, sizeof b, "%d %s\n", (int)getpid(), op); (void)!::write(fd, b, n); ::close(fd); }
+static long long stubEnv(const char* n) { const char* v = getenv(n); return v ? atoll(v) : -1; }
+static ssize_t stub_write(int fd, const void* p, size_t n) { stubTrace("write"); static long long total = -1; if ( total < 0 ) { total = 0; if ( stubEnv("STUB_DELAY_MS") > 0 ) usleep(stubEnv("STUB_DELAY_MS") * 1000); }
+    if ( stubEnv("STUB_KILL_AFTER") >= 0 && total >= stubEnv("STUB_KILL_AFTER") ) raise(SIGKILL);
+    if ( stubEnv("STUB_ENOSPC_AFTER") >= 0 && total >= stubEnv("STUB_ENOSPC_AFTER") ) { errno = ENOSPC; return -1; }
+    static bool interrupted = false; if ( getenv("STUB_SHORT") && !interrupted ) { interrupted = true; errno = EINTR; return -1; }
+    if ( getenv("STUB_ZERO") ) return 0;
+    if ( getenv("STUB_SHORT") && n > 1 ) n = n / 2;
+    ssize_t w = ::write(fd, p, n); if ( w > 0 ) total += w; return w; }
+static uid_t stub_geteuid() { return stubEnv("STUB_EUID") >= 0 ? (uid_t)stubEnv("STUB_EUID") : ::geteuid(); }
+static int stub_fsync(int fd) { stubTrace("fsync"); return ::fsync(fd); }
+static int stub_rename(const char* a, const char* b) { stubTrace("rename"); return ::rename(a, b); }
+static int stub_flock(int fd, int op) { stubTrace("flock"); return ::flock(fd, op); }
+static int stub_unlink(const char* p) { stubTrace("unlink"); int r = ::unlink(p); if ( getenv("STUB_PLANT") && strstr(p, ".tmp") ) close(::open(p, O_WRONLY | O_CREAT, 0644)); return r; }
+static int stub_statfs(const char* p, struct statfs* s) { stubTrace("statfs"); int r = ::statfs(p, s); s->f_bsize = 4096; s->f_bavail = (stubEnv("STUB_FREE") >= 0 ? (fsblkcnt_t)stubEnv("STUB_FREE") : (fsblkcnt_t)1 << 40) / 4096; return r; }
 namespace dyld3 {
 struct SharedCacheLoadInfo { const DyldSharedCache* loadAddress; long slide; const char* errorMessage; char path[256]; };
 // SPLIT_TEST_AUXV stands in for the host's auxiliary vector, so that hosts with and without pointer authentication can be simulated.
@@ -129,7 +171,7 @@ static inline int open(const char* p, int f, int m) { const char* fake = getenv(
 static inline bool cacheRangeContains(uint64_t s, uint64_t l, uint64_t a, uint64_t z) { return dyld_cache_range_contains(s, l, a, z); }
 struct MachOLoaded { struct ChainedFixupPointerOnDisk { struct Arm64e { static uint64_t signPointer(uint64_t, void*, bool, uint16_t, uint8_t); }; }; };
 ''' + sign_pointer.group(0) + r'''
-''' + stats.group(0) + "\n" + reservation.group(0) + "\n" + mapper.group(0) + r'''
+''' + macros + stats.group(0) + "\n" + reservation.group(0) + "\n" + mapper.group(0) + r'''
 bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode);
 }
 
@@ -168,6 +210,38 @@ int main(int argc, char** argv)
 #else
         printf("pac=0\n");
 #endif
+        return 0;
+    }
+    if ( strcmp(argv[3], "write") == 0 ) {
+        // argv: dir, file name, "write", optional RLIMIT_FSIZE. Three synthetic mappings (the middle one not 16 KiB aligned) filled with
+        // a pattern the test recomputes; prints whether the writer reported success and whether the memory is still the pattern.
+        signal(SIGXFSZ, SIG_IGN);
+        if ( argc > 4 ) { rlimit r = { (rlim_t)atoll(argv[4]), (rlim_t)atoll(argv[4]) }; setrlimit(RLIMIT_FSIZE, &r); }
+        static const uint64_t sizes[3] = { 0x8000, 0x5000, 0x4000 };
+        dyld_prerebased_key key;
+        dyld_prerebased_key_init(&key);
+        memset(key.dyldUuid, 0xd1, 16); memset(key.mainUuid, 0xa1, 16);
+        key.regionStart = 0x190000000ULL; key.regionSize = 0x1000000; key.pacMode = kDyldPrerebasedPacIdentity; key.hostPage = 16384;
+        if ( getenv("WRITE_POLICY") ) key.policyHash = atoll(getenv("WRITE_POLICY"));
+        dyld_prerebased_source source; memset(&source, 0, sizeof source); source.size = 1;
+        dyld_prerebased_key_add_source(&key, source);
+        for (unsigned i = 0; i != 3; ++i) {
+            const uint64_t address = 0x190000000ULL + i * 0x100000ULL;
+            uint8_t* m = (uint8_t*)mmap((void*)address, sizes[i], PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
+            if ( m == MAP_FAILED ) return 2;
+            for (uint64_t j = 0; j != sizes[i]; ++j) m[j] = (uint8_t)(j * 131 + i * 7);
+            dyld_prerebased_map map; memset(&map, 0, sizeof map);
+            map.address = address; map.size = sizes[i]; map.valueAdd = key.regionStart; map.pageSize = 4096;
+            dyld_prerebased_key_add_map(&key, map);
+        }
+        auto openFds = [] { unsigned n = 0; DIR* d = opendir("/proc/self/fd"); while ( readdir(d) ) ++n; closedir(d); return n; };
+        const unsigned fdsBefore = openFds();
+        const bool ok = dyld3::splitWritePrerebased(argv[1], argv[2], key);
+        const bool fdsSame = openFds() == fdsBefore;
+        bool intact = true;
+        for (unsigned i = 0; i != 3; ++i)
+            for (uint64_t j = 0; j != sizes[i]; ++j) intact &= ((const uint8_t*)(0x190000000ULL + i * 0x100000ULL))[j] == (uint8_t)(j * 131 + i * 7);
+        printf("written=%d memory_intact=%d fds_same=%d\n", ok, intact, fdsSame);
         return 0;
     }
     const bool signing = strcmp(argv[3], "sign") == 0;
@@ -402,6 +476,101 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         # with top-byte tagging): the wrong trials are pooled and need a clear majority, the right ones must all pass
         check(own is not None and own.group(1) == own.group(2) == str(expected_auth) and int(own.group(4)) == 4 * expected_auth and int(own.group(3)) >= 0.9 * int(own.group(4)),
               f"signing {variant}: every authenticated slot accepts its own modifier and key, and wrong ones are rejected ({own.group(0) if own else out.stdout})")
+
+    # ---- the writer of the pre-rebased file: syscalls behind stubs (see the harness), synthetic mappings
+    def write_run(name, env=None, limit=None, wait=True):
+        d = f"{tmp}/w_{name}"
+        os.makedirs(d, exist_ok=True)
+        e = {**os.environ, "STUB_TRACE": f"{d}.trace", **(env or {})}
+        proc = subprocess.Popen([f"{tmp}/harness", d, "f.rebased", "write", *([str(limit)] if limit else [])], stdout=subprocess.PIPE, text=True, env=e)
+        if not wait:
+            return d, proc
+        try:
+            return d, proc.communicate(timeout=20)[0], proc.returncode
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            return d, "hung", -1
+
+    def trace_ops(d):
+        return [l.split()[1] for l in open(f"{d}.trace").read().splitlines()] if os.path.exists(f"{d}.trace") else []
+
+    def expected_file():     # header (not compared: the format test owns it), then each mapping padded to 16 KiB
+        out = b""
+        for i, size in enumerate((0x8000, 0x5000, 0x4000)):
+            out += bytes((j * 131 + i * 7) & 255 for j in range(size)) + bytes(-size % 16384)
+        return out
+
+    def final_ok(d):
+        data = open(f"{d}/f.rebased", "rb").read() if os.path.exists(f"{d}/f.rebased") else b""
+        return len(data) == 16384 + len(expected_file()) and data[:8] == b"DYSPRB01" and data[16384:] == expected_file()
+
+    def no_tmp(d): return not os.path.exists(f"{d}/f.rebased.tmp")
+
+    d, out, rc = write_run("clean")
+    ops = trace_ops(d)
+    check(rc == 0 and "written=1 memory_intact=1 fds_same=1" in out and final_ok(d) and no_tmp(d), f"writer: the file's data is the rebased memory, padded, no .tmp left ({out.strip()})")
+    check(ops.count("rename") == 1 and "fsync" in ops and ops.index("fsync") < ops.index("rename"), f"writer: fsync of the data strictly before the rename ({ops})")
+    check(os.stat(f"{d}/f.rebased.lock").st_mode & 0o777 == 0o600 and os.stat(f"{d}/f.rebased").st_mode & 0o777 == 0o600, "writer: lock file and result are mode 0600")
+
+    inode = os.stat(f"{d}/f.rebased").st_ino
+    os.remove(f"{d}.trace")
+    _, out, rc = write_run("clean")
+    check("written=1" in out and "write" not in trace_ops(d) and os.stat(f"{d}/f.rebased").st_ino == inode, "writer: a valid file already there is re-validated under the lock and left alone")
+
+    d = f"{tmp}/w_stale"
+    os.makedirs(d)
+    open(f"{d}/f.rebased.tmp", "wb").write(b"junk from a killed writer" * 1000)
+    open(f"{d}/f.rebased", "wb").write(b"not a cache file")
+    _, out, rc = write_run("stale")
+    check("written=1 memory_intact=1 fds_same=1" in out and final_ok(d) and no_tmp(d), "writer: a stale .tmp is replaced and a stale final file is rewritten, no descriptor leaks")
+
+    d, p1 = write_run("race", {"STUB_DELAY_MS": "600"}, wait=False)
+    time.sleep(0.2)
+    _, p2 = write_run("race", {"STUB_DELAY_MS": "600"}, wait=False)
+    out1, out2 = p1.communicate()[0], p2.communicate()[0]
+    check(trace_ops(d).count("rename") == 1 and final_ok(d) and no_tmp(d) and "another process is writing it" in out1 + out2,
+          f"writer: two racing generators produce exactly one final file; the loser skips loudly ({trace_ops(d)})")
+
+    d, out, rc = write_run("short", {"STUB_SHORT": "1"})
+    check("written=1" in out and final_ok(d) and no_tmp(d), f"writer: short and interrupted writes still produce the whole file ({out.strip()})")
+    d, out, rc = write_run("zero", {"STUB_ZERO": "1"})
+    check("written=0" in out and not os.path.exists(f"{d}/f.rebased") and no_tmp(d), f"writer: a write returning 0 fails instead of looping ({out.strip()})")
+
+    # a final file every reader would refuse is rewritten: other key, other size, group-writable
+    d, out, rc = write_run("reread", {"WRITE_POLICY": "1"})
+    for what, damage in (("another key", lambda f: None), ("another size", lambda f: open(f, "ab").write(b"x")), ("mode 0620", lambda f: os.chmod(f, 0o620)),
+                         ("wrong owner", lambda f: None), ("a FIFO", lambda f: (os.remove(f), os.mkfifo(f)))):
+        damage(f"{d}/f.rebased")
+        before = os.stat(f"{d}/f.rebased").st_ino
+        _, out, rc = write_run("reread", {"STUB_EUID": str(os.getuid() + 1)} if what == "wrong owner" else None)
+        if what in ("wrong owner", "a FIFO"):
+            check("owned by another user" in out if what == "wrong owner" else "not a regular file" in out, f"writer: {what} is refused by name ({out.strip()[:90]})")     # after the first round the file holds this key
+        st = os.stat(f"{d}/f.rebased")
+        check("written=1" in out and st.st_ino != before and st.st_mode & 0o777 == 0o600 and final_ok(d) and no_tmp(d), f"writer: a final file with {what} is rewritten")
+
+    d, out, rc = write_run("kill", {"STUB_KILL_AFTER": "20000"})
+    check(rc == -9 and not os.path.exists(f"{d}/f.rebased") and os.path.exists(f"{d}/f.rebased.tmp"), "writer: SIGKILL mid-write leaves no final file")
+    os.remove(f"{d}.trace")
+    _, out, rc = write_run("kill")
+    check("written=1" in out and final_ok(d) and no_tmp(d), "writer: the next run recovers from the killed writer")
+
+    for name, env, limit, text, wrote in (("enospc", {"STUB_ENOSPC_AFTER": "20000"}, None, "write of the data failed", True),
+                                          ("lowfree", {"STUB_FREE": "1000000"}, None, "not enough free space", False),
+                                          ("fsize", {}, 50000, "RLIMIT_FSIZE is smaller than the file", False)):
+        d, out, rc = write_run(name, env, limit)
+        check("written=0 memory_intact=1 fds_same=1" in out and f"not written: {text}" in out and not os.path.exists(f"{d}/f.rebased") and no_tmp(d) and (("write" in trace_ops(d)) == wrote),
+              f"writer: {name} leaves no final file and no .tmp, keeps the memory, logs loudly, {'tries' if wrote else 'never starts'} writing ({out.strip()})")
+
+    d = f"{tmp}/w_lock"
+    os.makedirs(d)
+    open(f"{d}/elsewhere", "w").close()
+    os.symlink(f"{d}/elsewhere", f"{d}/f.rebased.lock")
+    _, out, rc = write_run("lock")
+    check("written=0" in out and "fds_same=1" in out and "cannot open the lock file" in out and not os.path.exists(f"{d}/f.rebased"), "writer: a lock file that is a symlink means no generation")
+
+    d, out, rc = write_run("plant", {"STUB_PLANT": "1"})
+    check("written=0" in out and "cannot create the temporary file" in out and "rename" not in trace_ops(d) and not os.path.exists(f"{d}/f.rebased"),
+          "writer: a temp file created after the unlink is not written through (O_EXCL)")
 
 if failures:
     print(f"FAILED: {failures}")

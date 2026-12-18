@@ -35,6 +35,9 @@
 #include <sys/syslog.h>
 #include <sys/sysctl.h>
 #include <sys/mman.h>
+#include <sys/file.h>
+#include <sys/mount.h>
+#include <sys/resource.h>
 #include <mach/mach.h>
 #include <mach-o/fat.h>
 #include <stdlib.h>
@@ -48,6 +51,7 @@
 #include "dyld_cache_format.h"
 #include "dyld_cache_ranges.h"
 #include "dyld_cache_split.h"
+#include "dyld_cache_prerebased.h"
 #include "dyld_cache_select.h"
 #include "SharedCacheRuntime.h"
 #include "Loading.h"
@@ -1293,6 +1297,117 @@ static const char* splitLoadFileMappings(int fd, uint64_t fileLength, const dyld
 static int splitMmapProtection(uint32_t vmProt)
 {
     return ((vmProt & VM_PROT_READ) ? PROT_READ : 0) | ((vmProt & VM_PROT_WRITE) ? PROT_WRITE : 0) | ((vmProt & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
+}
+
+static const uint64_t kSplitPrerebasedReserve = 1ULL << 30;   // free space that must stay after the file: /home is small
+static const uint64_t kSplitWriteChunk        = 1ULL << 20;
+// 16 KiB each, static: not on dyld's stack. Single threaded this early.
+static dyld_prerebased_header sSplitSealed;
+static dyld_prerebased_header sSplitExisting;
+
+static bool splitWriteAll(int fd, const void* data, uint64_t length)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    while ( length != 0 ) {
+        ssize_t n = ::write(fd, p, (size_t)(length < kSplitWriteChunk ? length : kSplitWriteChunk));
+        if ( n < 0 && errno == EINTR )
+            continue;
+        if ( n <= 0 )
+            return false;
+        p += n;
+        length -= (uint64_t)n;
+    }
+    return true;
+}
+
+// Why an open file cannot be mapped for key, or null when it can: what every reader requires (a regular file of ours that
+// nobody else can write, with a matching header), so the writer never calls a file done that a reader would refuse.
+static const char* splitValidatePrerebasedFd(int fd, const dyld_prerebased_key& key)
+{
+    struct stat st;
+    if ( ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) )
+        return "not a regular file";
+    if ( st.st_uid != ::geteuid() )
+        return "owned by another user";
+    if ( (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 )
+        return "writable by group or others";
+    if ( ::pread(fd, &sSplitExisting, sizeof sSplitExisting, 0) != (ssize_t)sizeof sSplitExisting )
+        return "file is smaller than its header";
+    return dyld_prerebased_validate(&sSplitExisting, sizeof sSplitExisting, (uint64_t)st.st_size, key);
+}
+
+// Called with the lock held. Null = done (written, or an equal valid file is already there).
+static const char* splitWriteLocked(const char* finalPath, const char* tmpPath, const dyld_prerebased_key& key)
+{
+    // another winner may have finished while this one waited for the lock
+    // O_NONBLOCK: a FIFO planted at the name must not block dyld before the regular-file check
+    int existing = ::open(finalPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if ( existing >= 0 ) {
+        const char* why = splitValidatePrerebasedFd(existing, key);
+        ::close(existing);
+        if ( why == nullptr )
+            return nullptr;
+        dyld::log("dyld: existing prerebased split cache is refused: %s, writing it again\n", why);
+    }
+    ::unlink(tmpPath);      // a crashed writer's leftover: under the lock no live writer owns it
+    errno = 0;              // so the log line below shows only the failure's own errno
+    int fd = ::open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if ( fd < 0 )
+        return "cannot create the temporary file";
+    const char* error = nullptr;
+    static const uint8_t zeros[kDyldPrerebasedDataAlign] = {};
+    if ( !splitWriteAll(fd, &sSplitSealed, sizeof sSplitSealed) )
+        error = "write of the header failed";
+    for (uint32_t i = 0; i != key.mapCount && error == nullptr; ++i) {
+        uint64_t padded = (key.maps[i].size + kDyldPrerebasedDataAlign - 1) & ~(kDyldPrerebasedDataAlign - 1);
+        if ( !splitWriteAll(fd, (const void*)(uintptr_t)key.maps[i].address, key.maps[i].size) || !splitWriteAll(fd, zeros, padded - key.maps[i].size) )
+            error = "write of the data failed";
+    }
+    // the data must be on disk before the name exists, or a crash leaves a complete-looking file with a hole
+    if ( error == nullptr && ::fsync(fd) != 0 )
+        error = "fsync failed";
+    ::close(fd);
+    if ( error == nullptr && ::rename(tmpPath, finalPath) != 0 )
+        error = "rename failed";
+    if ( error != nullptr )
+        ::unlink(tmpPath);
+    return error;
+}
+
+// Writes dir/name for key from the rebased mappings in memory (read in place at their addresses): one process at a time
+// (flock; the others skip and keep their eager result). Never fatal: a failure is logged and leaves no file.
+static bool splitWritePrerebased(const char* dir, const char* name, const dyld_prerebased_key& key)
+{
+    const char* error = nullptr;
+    char finalPath[512], tmpPath[512], lockPath[512];
+    int lockFd = -1;
+    errno = 0;
+    memset(&sSplitSealed, 0, sizeof sSplitSealed);
+    struct statfs fs;
+    struct rlimit fsizeLimit;
+    if ( strlcpy(finalPath, dir, sizeof finalPath) >= sizeof finalPath || strlcat(finalPath, "/", sizeof finalPath) >= sizeof finalPath
+      || strlcat(finalPath, name, sizeof finalPath) >= sizeof finalPath )
+        error = "path is too long";
+    else if ( strlcpy(tmpPath, finalPath, sizeof tmpPath) >= sizeof tmpPath || strlcat(tmpPath, ".tmp", sizeof tmpPath) >= sizeof tmpPath
+           || strlcpy(lockPath, finalPath, sizeof lockPath) >= sizeof lockPath || strlcat(lockPath, ".lock", sizeof lockPath) >= sizeof lockPath )
+        error = "path is too long";
+    else if ( !dyld_prerebased_seal(&sSplitSealed, key) )
+        error = "mapping sizes overflow";
+    else if ( ::getrlimit(RLIMIT_FSIZE, &fsizeLimit) != 0 || (fsizeLimit.rlim_cur != RLIM_INFINITY && fsizeLimit.rlim_cur < sSplitSealed.totalSize) )
+        error = "RLIMIT_FSIZE is smaller than the file";
+    else if ( ::statfs(dir, &fs) != 0 || (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize < sSplitSealed.totalSize + kSplitPrerebasedReserve )
+        error = "not enough free space";
+    else if ( (lockFd = ::open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0 )
+        error = "cannot open the lock file";
+    else if ( ::flock(lockFd, LOCK_EX | LOCK_NB) != 0 )
+        error = (errno == EWOULDBLOCK) ? "another process is writing it" : "flock failed";
+    else
+        error = splitWriteLocked(finalPath, tmpPath, key);
+    if ( lockFd >= 0 )
+        ::close(lockFd);
+    if ( error != nullptr )
+        dyld::log("dyld: prerebased split cache '%s' not written: %s (errno %d)\n", name, error, errno);
+    return error == nullptr;
 }
 
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
