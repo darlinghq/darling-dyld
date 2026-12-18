@@ -1539,7 +1539,7 @@ struct SplitPrerebasedFdGuard {
 // Decides and logs whether a valid pre-rebased file exists for this cache; maps nothing yet, so the result is the eager one.
 static void splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_mapping* mappings, uint32_t mappingCount,
                                  const dyld_cache_header& mainHeader, bool signing, SplitPointerSigner& pointerSigner,
-                                 const SplitCacheRebasedOptions& options)
+                                 const SplitCacheRebasedOptions& options, bool verbose)
 {
     static const uint8_t noUuid[16] = {};
     uint32_t pacMode = kDyldPrerebasedPacLeftAlone;
@@ -1571,7 +1571,8 @@ static void splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_
     const char* why = (fd < 0) ? "cannot be opened" : splitValidatePrerebasedFd(fd, sSplitLive);
     if ( why == nullptr ) {
         sSplitPrerebasedFd = fd;
-        dyld::log("dyld: prerebased split cache '%s' is valid\n", sSplitLiveName);
+        if ( verbose )
+            dyld::log("dyld: prerebased split cache '%s' is valid\n", sSplitLiveName);
         return;
     }
     if ( fd >= 0 )
@@ -1682,7 +1683,7 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     }
 
     if ( (rebased != nullptr) && (rebased->dir != nullptr) )
-        splitCheckPrerebased(files, mappings, mappingCount, mainHeader, authMode == kSplitCacheAuthSign, pointerSigner, *rebased);
+        splitCheckPrerebased(files, mappings, mappingCount, mainHeader, authMode == kSplitCacheAuthSign, pointerSigner, *rebased, verbose);
 
     // Reserve the whole region first so that a collision fails before any live mapping is replaced.
     DarlingCacheReservation reservation;
@@ -1690,18 +1691,48 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         results->errorMessage = "could not reserve unoccupied private shared cache region";
         return false;
     }
+    // A slid mapping comes from the pre-rebased file when there is a valid one, so there is nothing to read or rebase for it.
+    // Every mmap happens before reservation.keep(), so a failure still releases the region.
+    bool fromRebased[kDyldSplitMaxMappings] = {};
+    uint32_t rebasedCount = 0;
+    uint32_t slidIndex = 0;
     for (uint32_t i = 0; i != mappingCount; ++i) {
-        void* address = (void*)(uintptr_t)mappings[i].info.address;
-        if ( ::mmap(address, (size_t)mappings[i].info.size, PROT_READ, MAP_FIXED | MAP_PRIVATE,
-                    files.fds[mappings[i].file], (off_t)mappings[i].info.fileOffset) != address ) {
+        const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
+        void* address = (void*)(uintptr_t)info.address;
+        if ( (sSplitPrerebasedFd >= 0) && (info.slideInfoFileSize != 0) ) {
+            const char* step = "mmap";
+            int failedErrno = 0;
+            if ( ::mmap(address, (size_t)info.size, PROT_READ, MAP_FIXED | MAP_PRIVATE, sSplitPrerebasedFd,
+                        (off_t)sSplitExisting.extents[slidIndex].offset) != address ) {
+                failedErrno = errno;
+            }
+            else if ( ::mprotect(address, (size_t)info.size, splitMmapProtection(info.initProt)) != 0 ) {
+                step = "mprotect";
+                failedErrno = errno;
+            }
+            ++slidIndex;
+            if ( failedErrno == 0 ) {
+                fromRebased[i] = true;
+                ++rebasedCount;
+                continue;
+            }
+            dyld::log("dyld: prerebased split cache '%s': %s of the mapping at 0x%llx failed (errno %d), rebasing this mapping eagerly\n",
+                      sSplitLiveName, step, (unsigned long long)info.address, failedErrno);
+        }
+        if ( ::mmap(address, (size_t)info.size, PROT_READ, MAP_FIXED | MAP_PRIVATE,
+                    files.fds[mappings[i].file], (off_t)info.fileOffset) != address ) {
             results->errorMessage = "could not mmap() part of split dyld cache";
             return false;
         }
     }
+    if ( sSplitPrerebasedFd >= 0 ) {
+        ::close(sSplitPrerebasedFd);
+        sSplitPrerebasedFd = -1;
+    }
 
     for (uint32_t i = 0; i != mappingCount; ++i) {
         const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
-        if ( info.slideInfoFileSize == 0 )
+        if ( (info.slideInfoFileSize == 0) || fromRebased[i] )
             continue;
         uint8_t* slideInfo = (uint8_t*)::malloc((size_t)info.slideInfoFileSize);
         if ( (slideInfo == nullptr) || !splitPreadAll(files.fds[mappings[i].file], info.slideInfoFileOffset, slideInfo, (size_t)info.slideInfoFileSize) ) {
@@ -1723,6 +1754,8 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     }
 
     for (uint32_t i = 0; i != mappingCount; ++i) {
+        if ( fromRebased[i] )
+            continue;
         if ( ::mprotect((void*)(uintptr_t)mappings[i].info.address, (size_t)mappings[i].info.size,
                         splitMmapProtection(mappings[i].info.initProt)) != 0 ) {
             results->errorMessage = "could not apply split cache mapping protections";
@@ -1730,6 +1763,8 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    if ( verbose && (rebasedCount != 0) )
+        dyld::log("dyld: prerebased split cache '%s' mapped (%u mappings)\n", sSplitLiveName, rebasedCount);
     stats->files = files.count;
     stats->mappings = mappingCount;
     results->loadAddress = (const DyldSharedCache*)(uintptr_t)regionStart;

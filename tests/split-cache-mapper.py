@@ -42,7 +42,7 @@ if not (reservation and mapper and stats and variants and sign_pointer):
 # What a variant of the generator must do: None = map, else a part of the error message. The variants that only break what
 # the legacy preflight checks (the code signature) are not looked at by this function and map.
 EXPECT = {
-    "valid": None, "data_second_mapping": None, "bad_codesig": None, "sig_before_eof": None, "sig_inside_mapping": None,
+    "valid": None, "data_second_mapping": None, "two_slid_mappings": None, "bad_codesig": None, "sig_before_eof": None, "sig_inside_mapping": None,
     "bad_uuid": "sub-cache does not match the main file",
     "bad_vm_offset": "sub-cache vm offset does not match its first mapping",
     "main_overlap": "mappings overlap", "sub_overlap": "mappings overlap",
@@ -108,6 +108,8 @@ macros = """#define write(...) stub_write(__VA_ARGS__)
 #define flock(...) stub_flock(__VA_ARGS__)
 #define unlink(...) stub_unlink(__VA_ARGS__)
 #define statfs(...) stub_statfs(__VA_ARGS__)
+#define mmap(...) stub_mmap(__VA_ARGS__)
+#define mprotect(...) stub_mprotect(__VA_ARGS__)
 """
 
 harness = r'''
@@ -167,6 +169,23 @@ static int stub_rename(const char* a, const char* b) { stubTrace("rename"); retu
 static int stub_flock(int fd, int op) { stubTrace("flock"); return ::flock(fd, op); }
 static int stub_unlink(const char* p) { stubTrace("unlink"); int r = ::unlink(p); if ( getenv("STUB_PLANT") && strstr(p, ".tmp") ) close(::open(p, O_WRONLY | O_CREAT, 0644)); return r; }
 static int stub_statfs(const char* p, struct statfs* s) { stubTrace("statfs"); int r = ::statfs(p, s); s->f_bsize = 4096; s->f_bavail = (stubEnv("STUB_FREE") >= 0 ? (fsblkcnt_t)stubEnv("STUB_FREE") : (fsblkcnt_t)1 << 40) / 4096; return r; }
+// Failure injection for the pre-rebased mappings: STUB_FAIL_MAP is the address of the mapping to fail (hex), STUB_FAIL_KIND "mmap"
+// refuses the mmap of the file there, "mprotect" refuses the mprotect of that file mapping (a slid mapping is never EXEC: the validator
+// rejects slide info with EXEC, so a noexec refusal cannot happen); STUB_FAIL_SOURCE also refuses the mmap of the source file at that address.
+static bool backedByRebased(const void* address, char* perms = nullptr) { FILE* f = fopen("/proc/self/maps", "r"); char l[512]; bool r = false; unsigned long long s, e; char p[8] = "";
+    while ( f && fgets(l, sizeof l, f) ) if ( sscanf(l, "%llx-%llx %7s", &s, &e, p) == 3 && (unsigned long long)(uintptr_t)address >= s && (unsigned long long)(uintptr_t)address < e ) { r = strstr(l, ".rebased") != nullptr; if ( perms ) strcpy(perms, p); }
+    if ( f ) { fclose(f); }
+    return r; }
+static bool failTarget(const void* a) { const char* t = getenv("STUB_FAIL_MAP"); return t && strtoull(t, nullptr, 16) == (unsigned long long)(uintptr_t)a; }
+static void* stub_mmap(void* a, size_t n, int prot, int flags, int fd, off_t off) {
+    if ( fd >= 0 && failTarget(a) ) { char link[64], path[256]; snprintf(link, sizeof link, "/proc/self/fd/%d", fd); ssize_t k = readlink(link, path, sizeof path - 1); path[k > 0 ? k : 0] = 0;
+        const bool rebased = strstr(path, ".rebased") != nullptr; const char* kind = getenv("STUB_FAIL_KIND");
+        if ( (rebased && kind && strcmp(kind, "mmap") == 0) || (!rebased && getenv("STUB_FAIL_SOURCE")) ) { errno = rebased ? ENOMEM : EIO; return MAP_FAILED; } }
+    return ::mmap(a, n, prot, flags, fd, off); }
+static int stub_mprotect(void* a, size_t n, int prot) {
+    const char* kind = getenv("STUB_FAIL_KIND");
+    if ( kind && failTarget(a) && backedByRebased(a) && strcmp(kind, "mprotect") == 0 ) { errno = EPERM; return -1; }
+    return ::mprotect(a, n, prot); }
 namespace dyld3 {
 struct SharedCacheLoadInfo { const DyldSharedCache* loadAddress; long slide; const char* errorMessage; char path[256]; };
 // SPLIT_TEST_AUXV stands in for the host's auxiliary vector, so that hosts with and without pointer authentication can be simulated.
@@ -267,11 +286,11 @@ int main(int argc, char** argv)
     if ( getenv("REB_NOPAC") && prctl(PR_PAC_SET_ENABLED_KEYS, strcmp(getenv("REB_NOPAC"), "ia") == 0 ? 1 : strcmp(getenv("REB_NOPAC"), "da") == 0 ? 4 : 15, 0, 0, 0) != 0 ) return 2;
 #endif
     const unsigned fdsBefore = openFdCount();
-    const bool mapped = dyld3::mapSplitCachePrivate(argv[1], true, &info, &stats, signing ? dyld3::kSplitCacheAuthSign : dyld3::kSplitCacheAuthLeaveAlone, rebased.dir ? &rebased : nullptr);
+    const bool mapped = dyld3::mapSplitCachePrivate(argv[1], !getenv("REB_QUIET"), &info, &stats, signing ? dyld3::kSplitCacheAuthSign : dyld3::kSplitCacheAuthLeaveAlone, rebased.dir ? &rebased : nullptr);
     printf("fds_same=%d\n", openFdCount() == fdsBefore);
     if ( !mapped ) {
         printf("error=%s\n", info.errorMessage ? info.errorMessage : "(none)");
-        if ( signing ) {
+        if ( signing || rebased.dir ) {
             void* probe = mmap((void*)0x180000000ULL, 0x4000, PROT_READ, MAP_PRIVATE | MAP_ANON | MAP_FIXED_NOREPLACE, -1, 0);
             printf("region_free=%d\n", probe != MAP_FAILED);
         }
@@ -293,6 +312,14 @@ int main(int argc, char** argv)
         }
     }
     printf("memhash=%016llx\n", (unsigned long long)memHash);
+    if ( const char* probe = getenv("REB_PROBE") ) {      // which of these mapping addresses are backed by the pre-rebased file
+        for (const char* p = probe; *p; ) {
+            char* end; const unsigned long long a = strtoull(p, &end, 16); const unsigned long long n = strtoull(end + 1, &end, 16);
+            char perms[8] = ""; const bool rebased = backedByRebased((const void*)(uintptr_t)a, perms);
+            printf("backing %llx %s %016llx %s\n", a, rebased ? "rebased" : "source", (unsigned long long)dyld_prerebased_fnv((const void*)(uintptr_t)a, n), perms);
+            p = *end ? end + 1 : end;
+        }
+    }
     if ( rebased.dir && dyld3::sSplitLiveName[0] ) {
         // what the mapper put in its key, for the test to compare with what it computes from the fixture files
         const dyld_prerebased_key& k = dyld3::sSplitLive;
@@ -623,6 +650,8 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     def reb_lines(out): return [l for l in out.stdout.splitlines() if l.startswith("dyld: ") and "prerebased split cache" in l or l.startswith("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR")]
     def reb_name(out): return (re.search(r"prerebased split cache '([^']+)'", out.stdout) or [None, None])[1]
     def eager(out): return "\n".join(l for l in out.stdout.splitlines() if l not in reb_lines(out) and not l.startswith(("written=", "live ")))
+    def result(out):     # what a hit may not change: memory, protections, load address, checked words, descriptors (not the rebase counts)
+        return [l for l in eager(out).splitlines() if not l.startswith(("maps ", "stats ", "auth signed", "mapped split dyld cache", "backing "))]
     def fnv(data):
         h = 0xcbf29ce484222325
         for b in data:
@@ -733,7 +762,8 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     built, path = build(fixture, f"{tmp}/reb_valid_dir")
     check("written=1" in built.stdout and os.path.exists(path), f"prerebased: the harness builds a file from an eager run ({reb_lines(built)})")
     hit = reb_run(fixture, f"{tmp}/reb_valid_dir")
-    check(reb_lines(hit) == [f"dyld: prerebased split cache '{name}' is valid"] and eager(hit) == eager(base), f"prerebased: a valid file is logged valid and the mapping is the eager one ({reb_lines(hit)})")
+    check(reb_lines(hit) == [f"dyld: prerebased split cache '{name}' is valid", f"dyld: prerebased split cache '{name}' mapped (1 mappings)"] and result(hit) == result(base),
+          f"prerebased: a valid file is logged valid and mapped, and the memory is the eager one ({reb_lines(hit)})")
 
     # the key is checked against values computed from the fixture itself, so a field wrong on both sides of a comparison shows
     keys = [l for l in hit.stdout.splitlines() if l.startswith("live ")]
@@ -788,6 +818,72 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
               f"prerebased stale ({case}): logged with its reason ({lines})")
         check(out.returncode == 0 and eager(out) == eager(reference) and "fds_same=1" in out.stdout, f"prerebased stale ({case}): the mapping equals the run without the option, no descriptor left open")
 
+    # ---- the hit: every slid mapping comes from the file, nothing is rebased, the rest is unchanged; failures fall back per mapping
+    def mappings(fixture):     # (address, size, slid) of every mapping of the fixture
+        out = []
+        for f in FILES:
+            data = open(f"{fixture}/{f}", "rb").read()
+            table, count = struct.unpack_from("<II", data, 0x138)
+            out += [(a, z, bool(sl)) for a, z, _, _, sl in (struct.unpack_from("<5Q", data, table + 56 * j) for j in range(count))]
+        return out
+    def backing(out): return {int(l.split()[1], 16): l.split()[2:] for l in out.stdout.splitlines() if l.startswith("backing ")}
+    def probed(fixture, rdir, env=None):
+        return reb_run(fixture, rdir, {"REB_PROBE": ",".join(f"{a:x}:{z:x}" for a, z, _ in mappings(fixture)), **(env or {})})
+    def totals(out): return [int(v) for v in re.search(r"pages=(\d+) plain=(\d+) auth=(\d+)", out.stdout).groups()]
+
+    for variant in ("valid", "data_second_mapping", "two_slid_mappings", "bad_codesig", "sig_before_eof", "sig_inside_mapping"):
+        fixture = f"{tmp}/hit_{variant}"
+        generate(fixture, *(["--variant", variant] if variant != "valid" else []))
+        rdir = f"{tmp}/hit_dir_{variant}"
+        build(fixture, rdir)
+        ref = probed(fixture, f"{tmp}/reb_empty")
+        hit = probed(fixture, rdir)
+        slid = [m for m in mappings(fixture) if m[2]]
+        rname = reb_name(hit)
+        want = [f"dyld: prerebased split cache '{rname}' is valid", f"dyld: prerebased split cache '{rname}' mapped ({len(slid)} mappings)"]
+        check(hit.returncode == 0 and reb_lines(hit) == want and result(hit) == result(ref), f"prerebased hit ({variant}): memory, protections, load address and descriptors equal the eager run ({reb_lines(hit)})")
+        got, exp = backing(hit), backing(ref)
+        check(got and all(got[a][0] == ("rebased" if slid_ else "source") and got[a][1:] == exp[a][1:] for a, _, slid_ in mappings(fixture)),
+              f"prerebased hit ({variant}): slid mappings come from the file, unslid ones from the source, each mapping byte-identical to the eager one ({got})")
+        check(totals(hit) == [0, 0, 0] and totals(ref)[1] > 0 and "0 plain pointers rebased" in hit.stdout, f"prerebased hit ({variant}): no slot is rebased ({totals(hit)} against {totals(ref)})")
+
+    quiet = reb_run(f"{tmp}/hit_valid", f"{tmp}/hit_dir_valid", {"REB_QUIET": "1", "REB_PROBE": "180010000:10000"})
+    check(quiet.returncode == 0 and reb_lines(quiet) == [] and "dyld:" not in quiet.stdout and backing(quiet)[0x180010000][0] == "rebased",
+          f"prerebased hit without verbose: the file is used and no line is logged ({quiet.stdout.strip().splitlines()[:2]})")
+    # every fallback line stays on with verbose off
+    def quiet_lines(out): return [l for l in out.stdout.splitlines() if l.startswith("dyld: ")]
+    q = reb_run(f"{tmp}/hit_valid", f"{tmp}/reb_empty", {"REB_QUIET": "1"})
+    check(len(quiet_lines(q)) == 1 and quiet_lines(q)[0].endswith("missing, rebasing eagerly"), f"prerebased quiet: a missing file is still logged ({quiet_lines(q)})")
+    q = reb_run(f"{tmp}/hit_valid", f"{tmp}/reb_empty", {"REB_QUIET": "1", "REB_UUID": "0"})
+    check(len(quiet_lines(q)) == 1 and "not used: dyld has no UUID" in quiet_lines(q)[0], f"prerebased quiet: 'not used' is still logged ({quiet_lines(q)})")
+    stale_fx = f"{tmp}/hit_valid"
+    os.utime(f"{stale_fx}/cache.01", ns=(1, os.stat(f"{stale_fx}/cache.01").st_mtime_ns + 1))
+    q = reb_run(stale_fx, f"{tmp}/hit_dir_valid", {"REB_QUIET": "1"})
+    check(len(quiet_lines(q)) == 1 and "is stale: source file mtime differs" in quiet_lines(q)[0], f"prerebased quiet: a stale file is still logged ({quiet_lines(q)})")
+    generate(stale_fx)      # a fresh fixture for the valid file the next tests use
+    build(stale_fx, f"{tmp}/hit_dir_valid")
+    q = reb_run(stale_fx, f"{tmp}/hit_dir_valid", {"REB_QUIET": "1", "STUB_FAIL_MAP": "180010000", "STUB_FAIL_KIND": "mmap"})
+    check(q.returncode == 0 and len(quiet_lines(q)) == 1 and "mmap of the mapping at 0x180010000 failed (errno 12)" in quiet_lines(q)[0], f"prerebased quiet: a per-mapping fallback is still logged ({quiet_lines(q)})")
+    for variant in ("valid", "two_slid_mappings"):
+        fixture = f"{tmp}/hit_{variant}"
+        rdir = f"{tmp}/hit_dir_{variant}"
+        ref = probed(fixture, f"{tmp}/reb_empty")
+        rname = reb_name(ref)
+        maps = mappings(fixture)
+        slid = [m for m in maps if m[2]]
+        for kind, errno_ in (("mmap", 12), ("mprotect", 1)):
+            for address, _, _ in slid:
+                out = probed(fixture, rdir, {"STUB_FAIL_MAP": f"{address:x}", "STUB_FAIL_KIND": kind})
+                loud = f"dyld: prerebased split cache '{rname}': {kind} of the mapping at 0x{address:x} failed (errno {errno_}), rebasing this mapping eagerly"
+                got, exp = backing(out), backing(ref)
+                check(out.returncode == 0 and reb_lines(out)[1:] == [loud] + ([f"dyld: prerebased split cache '{rname}' mapped ({len(slid) - 1} mappings)"] if len(slid) > 1 else []) and result(out) == result(ref)
+                      and all(got[a][0] == ("rebased" if s_ and a != address else "source") and got[a][1:] == exp[a][1:] for a, _, s_ in maps) and 0 < totals(out)[1] <= totals(ref)[1] and (len(slid) == 1 or totals(out)[1] < totals(ref)[1]),
+                      f"prerebased fallback ({variant}, {kind} of {address:x}): only that mapping is rebased from the source, loud, memory identical ({reb_lines(out)[1:]})")
+        # the source fails too: the process stops, as without the file, and the region is released
+        out = probed(fixture, rdir, {"STUB_FAIL_MAP": f"{slid[0][0]:x}", "STUB_FAIL_KIND": "mmap", "STUB_FAIL_SOURCE": "1"})
+        check(out.returncode == 1 and "error=could not mmap() part of split dyld cache" in out.stdout and "region_free=1" in out.stdout and "fds_same=1" in out.stdout,
+              f"prerebased fallback ({variant}): a failing source mmap halts and releases the region ({out.stdout.strip().splitlines()[-3:]})")
+
     # pointer authentication: keys that are live mean no file; disabled keys (as mldr does) mean the file is built and used
     if pac:
         fixture = reb_fixture("pac")
@@ -798,6 +894,8 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         check(out.returncode == 0 and reb_lines(out) == ["dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR set but pointer authentication is active; mapping eagerly"]
               and "written" not in out.stdout and out.stdout.count("words checked") == 1 and "pac own accepted" in out.stdout and eager(out).split("memhash")[0] == eager(reference).split("memhash")[0],
               f"prerebased: live PAC keys log that no file is used ({reb_lines(out)})")
+        q = reb_run(fixture, rdir, {"REB_QUIET": "1"}, "sign")
+        check(len(quiet_lines(q)) == 1 and "pointer authentication is active" in quiet_lines(q)[0], f"prerebased quiet: the PAC-active line is still logged ({quiet_lines(q)})")
         one = reb_run(fixture, rdir, {"REB_NOPAC": "ia"}, "sign")      # only the IA key off: the DA key still signs
         check(reb_lines(one) == ["dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR set but pointer authentication is active; mapping eagerly"],
               f"prerebased: one live key is enough to refuse the file ({reb_lines(one)})")
@@ -807,7 +905,7 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         check("-pac1-" in path and "written=1" in built.stdout, f"prerebased: with disabled keys the mode is 1 ({path})")
         hit = reb_run(fixture, rdir, {"REB_NOPAC": "1"}, "sign")
         reference = run(tmp, fixture, mode="sign", env={"REB_DIR": f"{tmp}/reb_empty", "REB_NOPAC": "1"})
-        check(len(reb_lines(hit)) == 1 and reb_lines(hit)[0].endswith("is valid") and eager(hit) == eager(reference), f"prerebased: the identity-mode file is valid ({reb_lines(hit)})")
+        check(len(reb_lines(hit)) == 2 and reb_lines(hit)[0].endswith("is valid") and reb_lines(hit)[1].endswith("mapped (1 mappings)") and result(hit) == result(reference), f"prerebased: the identity-mode file is valid ({reb_lines(hit)})")
     if arm64:     # a signer that cannot run is not "leave alone": no file is used and the host's error is logged
         rdir = f"{tmp}/reb_noauxv_dir"
         os.makedirs(rdir)
