@@ -33,6 +33,7 @@
 #include "PointerAuth.h"
 #if defined(DARLING)
 #include "dyld_cache_split.h"
+#include "dyld_cache_select.h"
 #endif
 
 namespace dyld3 {
@@ -82,14 +83,24 @@ struct SplitCacheMapStats {
 // from a cache that has any.
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
                           SplitCacheAuthMode authMode = kSplitCacheAuthSign);
+
+// Chooses the main file of the split cache that a process with this CPU type and subtype maps from dir (see
+// dyld_cache_select.h) and writes its path into path. Returns why dir or the path cannot be used, else null with *result
+// saying whether a file was chosen, none exists for this CPU in dir, or the CPU has no split cache. Only a file that is
+// certainly missing counts as none: any other failure to reach it is left to mapSplitCachePrivate to report.
+const char* splitCacheMainFile(const char* dir, uint32_t cputype, uint32_t cpusubtype, char* path, size_t pathSize,
+                               dyld_select_file_result* result);
 #endif
 
 
+static const uint32_t kNoCacheImageIndex = 0xFFFFFFFF;
+
 struct SharedCacheFindDylibResults {
     const mach_header*          mhInCache;
-    const char*                 pathInCache;
+    const char*                 pathInCache;    // the canonical path: an alias resolves to it
     long                        slideInCache;
-    const closure::Image*       image;
+    const closure::Image*       image;          // null for a split cache and for a cache with an older image format
+    uint32_t                    cacheImageIndex;// position in the cache's image table, kNoCacheImageIndex when not found
 };
 
 bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dylibPathToFind, SharedCacheFindDylibResults* results);
