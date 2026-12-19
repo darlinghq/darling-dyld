@@ -48,6 +48,7 @@
 #include "dyld_cache_format.h"
 #include "dyld_cache_ranges.h"
 #include "dyld_cache_split.h"
+#include "dyld_cache_select.h"
 #include "SharedCacheRuntime.h"
 #include "Loading.h"
 #include "BootArgs.h"
@@ -1458,6 +1459,42 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
 #endif // DARLING
 
 
+#if defined(DARLING)
+static_assert(kDyldSelectCpuTypeArm64 == CPU_TYPE_ARM64, "dyld_cache_select.h CPU type");
+static_assert(kDyldSelectCpuSubtypeMask == CPU_SUBTYPE_MASK, "dyld_cache_select.h subtype mask");
+static_assert(kDyldSelectSubtypeArm64All == CPU_SUBTYPE_ARM64_ALL, "dyld_cache_select.h subtype");
+static_assert(kDyldSelectSubtypeArm64V8 == CPU_SUBTYPE_ARM64_V8, "dyld_cache_select.h subtype");
+static_assert(kDyldSelectSubtypeArm64E == CPU_SUBTYPE_ARM64E, "dyld_cache_select.h subtype");
+
+// Only a file that is certainly missing from a directory that exists counts as missing: a directory that cannot be read
+// is a mistake in the setup, and a file that cannot be looked at is for the mapper to report.
+static bool splitCacheFileMayExist(const char* dir, const char* path)
+{
+    struct stat statBuf;
+    if ( dyld3::stat(dir, &statBuf) != 0 )
+        return true;
+    return (dyld3::stat(path, &statBuf) == 0) || (errno != ENOENT);
+}
+
+const char* splitCacheMainFile(const char* dir, uint32_t cputype, uint32_t cpusubtype, char* path, size_t pathSize,
+                               dyld_select_file_result* result)
+{
+    const char* names[2];
+    const unsigned count = dyld_select_arch_names(cputype, cpusubtype, names);
+    *result = (count == 0) ? kDyldSelectNoCacheForArch : kDyldSelectNoFile;
+    for (unsigned i = 0; i != count; ++i) {
+        if ( const char* error = dyld_select_main_file_path(dir, names[i], path, pathSize) )
+            return error;
+        if ( splitCacheFileMayExist(dir, path) ) {
+            *result = kDyldSelectFile;
+            break;
+        }
+    }
+    return nullptr;
+}
+#endif // DARLING split cache file selection
+
+
 bool loadDyldCache(const SharedCacheOptions& options, SharedCacheLoadInfo* results)
 {
     results->loadAddress        = 0;
@@ -1489,18 +1526,22 @@ bool loadDyldCache(const SharedCacheOptions& options, SharedCacheLoadInfo* resul
 
 bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dylibPathToFind, SharedCacheFindDylibResults* results)
 {
+    results->cacheImageIndex = kNoCacheImageIndex;
     if ( loadInfo.loadAddress == nullptr )
         return false;
 
     if ( (loadInfo.loadAddress->header.formatVersion != dyld3::closure::kFormatVersion)
-      || (loadInfo.loadAddress->header.dylibsImageArrayAddr == 0) ) {
-        // support for older cache with a different Image* format
+      || (loadInfo.loadAddress->header.dylibsImageArrayAddr == 0)
+      || loadInfo.loadAddress->isSplitCache() ) {
+        // support for older cache with a different Image* format, and for split caches, which have no closures
 #if TARGET_OS_IPHONE
         uint64_t hash = 0;
         for (const char* s=dylibPathToFind; *s != '\0'; ++s)
                 hash += hash*4 + *s;
 #endif
-        const dyld_cache_image_info* const start = (dyld_cache_image_info*)((uint8_t*)loadInfo.loadAddress + loadInfo.loadAddress->header.imagesOffset);
+        uint32_t imagesCount;
+        const dyld_cache_image_info* const start = loadInfo.loadAddress->imageTable(imagesCount);
+        const dyld_cache_image_info* const end = &start[imagesCount];
         // The path trie can outlive the dyld3 ImageArray format. Use recorded
         // aliases (including framework Current paths), not guessed versions.
         if ( loadInfo.loadAddress->header.mappingCount > 0
@@ -1512,18 +1553,18 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
             if ( mappings[0].fileOffset == 0 ) {
                 uint32_t aliasIndex = 0;
                 if ( loadInfo.loadAddress->hasImagePath(dylibPathToFind, aliasIndex)
-                  && aliasIndex < loadInfo.loadAddress->header.imagesCount ) {
+                  && aliasIndex < imagesCount ) {
                     const dyld_cache_image_info* p = &start[aliasIndex];
                     results->mhInCache = (const mach_header*)(p->address + loadInfo.slide);
                     results->pathInCache = (const char*)loadInfo.loadAddress + p->pathFileOffset;
                     results->slideInCache = loadInfo.slide;
                     results->image = nullptr;
+                    results->cacheImageIndex = aliasIndex;
                     return true;
                 }
                 return false;
             }
         }
-        const dyld_cache_image_info* const end = &start[loadInfo.loadAddress->header.imagesCount];
         for (const dyld_cache_image_info* p = start; p != end; ++p) {
 #if TARGET_OS_IPHONE
             // on iOS, inode is used to hold hash of path
@@ -1536,6 +1577,7 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
                 results->pathInCache  = aPath;
                 results->slideInCache = loadInfo.slide;
                 results->image        = nullptr;
+                results->cacheImageIndex = (uint32_t)(p - start);
                 return true;
             }
         }
@@ -1555,6 +1597,7 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
     results->mhInCache    = (const mach_header*)((uintptr_t)loadInfo.loadAddress + results->image->cacheOffset());
     results->pathInCache  = results->image->path();
     results->slideInCache = loadInfo.slide;
+    results->cacheImageIndex = imageIndex;
     return true;
 }
 
@@ -1567,6 +1610,155 @@ bool pathIsInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* d
     uint32_t imageIndex;
     return loadInfo.loadAddress->hasImagePath(dylibPathToFind, imageIndex);
 }
+
+// Leaf libraries that come from the cache while Darling's libSystem family stays on disk. libz was first;
+// libexpat follows as a leaf whose data holds hundreds of PAC-signed pointers (Darling ships its own copy).
+static const char* const kSharedCacheServedOverDisk[] = {
+    "/usr/lib/libz.1.dylib",
+    "/usr/lib/libexpat.1.dylib",
+};
+// The list in force when DYLD_SHARED_CACHE_SPLIT_POLICY is unset: the two entries above, whatever a policy file says
+// elsewhere. A policy file REPLACES it exactly (once, at start up): to serve libz and libexpat under a policy, list them.
+static SharedCacheAllowList sSharedCacheAllowList = { kSharedCacheServedOverDisk,
+                                                      sizeof(kSharedCacheServedOverDisk)/sizeof(kSharedCacheServedOverDisk[0]) };
+
+const SharedCacheAllowList& sharedCacheAllowList()
+{
+    return sSharedCacheAllowList;
+}
+
+bool sharedCachePathIsAllowListed(const char* canonicalPath, const SharedCacheAllowList& allowList)
+{
+    if ( canonicalPath == nullptr )
+        return false;
+    for (size_t i = 0; i < allowList.count; ++i) {
+        if ( strcmp(canonicalPath, allowList.paths[i]) == 0 )
+            return true;
+    }
+    return false;
+}
+
+SharedCacheLoadSource chooseSharedCacheLoadSource(bool isSplitCache, bool inCache, bool existsOnDisk,
+                                                  const char* canonicalPath, const SharedCacheAllowList& allowList)
+{
+    if ( !isSplitCache )
+        return ( inCache && !existsOnDisk ) ? kSharedCacheLoadFromCache : kSharedCacheLoadFromDisk;
+    if ( !inCache )
+        return kSharedCacheLoadFromDisk;
+    if ( sharedCachePathIsAllowListed(canonicalPath, allowList) )
+        return kSharedCacheLoadFromCache;
+    return existsOnDisk ? kSharedCacheLoadFromDisk : kSharedCacheLoadFromCache;
+}
+
+bool pathIsPinnedToSharedCache(const SharedCacheLoadInfo& loadInfo, const SharedCacheFindDylibResults& found)
+{
+    if ( (loadInfo.loadAddress == nullptr) || !loadInfo.loadAddress->isSplitCache() || (found.cacheImageIndex == kNoCacheImageIndex) )
+        return false;
+    return sharedCachePathIsAllowListed(found.pathInCache, sharedCacheAllowList());
+}
+
+#if defined(DARLING) && !TARGET_OS_SIMULATOR
+// ---- the cache policy file (DYLD_SHARED_CACHE_SPLIT_POLICY) ----
+// Text, one line per record, each ended by a line feed. Line 1 is the header, every other line one canonical install
+// name, matched exactly. Zero names is valid and serves nothing over a disk copy. Anything else is an error: the
+// caller halts, because a half-read policy must never turn into a broader one.
+static const size_t kSplitPolicyMaxFileSize = 256 * 1024;
+static const size_t kSplitPolicyMaxLine     = 1024;
+static const size_t kSplitPolicyMaxEntries  = 4096;
+static const char   kSplitPolicyHeader[]    = "darling-dyld-cache-policy 1";
+
+// Ends every line of text with a NUL and stores the install names (pointers into text) in entries.
+// On an error, *errorLine is the 1-based line it is on.
+static const char* parseSplitCachePolicy(char* text, size_t length, const char** entries, size_t* count, size_t* errorLine)
+{
+    *count = 0;
+    *errorLine = 0;
+    if ( length == 0 )
+        return "the file is empty";
+    size_t position = 0;
+    while ( position < length ) {
+        ++*errorLine;
+        char* line = text + position;
+        size_t lineLength = 0;
+        while ( (position + lineLength < length) && (line[lineLength] != '\n') ) {
+            const unsigned char c = (unsigned char)line[lineLength];
+            if ( (c < 0x20) || (c == 0x7f) )
+                return "the line contains a control character";
+            if ( ++lineLength > kSplitPolicyMaxLine )
+                return "the line is too long";
+        }
+        if ( position + lineLength == length )
+            return "the last line has no line feed";
+        line[lineLength] = '\0';
+        position += lineLength + 1;
+        if ( *errorLine == 1 ) {
+            if ( strcmp(line, kSplitPolicyHeader) != 0 )
+                return "the first line is not the policy header";
+            continue;
+        }
+        if ( line[0] != '/' )   // an empty line is caught here too
+            return "the install name is not an absolute path";
+        for (size_t i = 0; i != *count; ++i) {
+            if ( strcmp(entries[i], line) == 0 )
+                return "the install name is listed twice";
+        }
+        if ( *count == kSplitPolicyMaxEntries )
+            return "the policy lists too many install names";
+        entries[(*count)++] = line;
+    }
+    *errorLine = 0;
+    return nullptr;
+}
+
+const char* loadSplitCachePolicy(const char* path, size_t* errorLine)
+{
+    *errorLine = 0;
+    if ( path[0] != '/' )
+        return "the policy path is not an absolute path";
+    // O_NONBLOCK: opening a FIFO with no writer must fail the check below, not block the process forever
+    const int fd = dyld3::open(path, O_RDONLY | O_NONBLOCK, 0);
+    if ( fd == -1 ) {
+        // static texts, so that a missing file and a refused one read differently
+        if ( errno == ENOENT )
+            return "the policy file does not exist";
+        if ( (errno == EACCES) || (errno == EPERM) )
+            return "the policy file is not readable (permission denied)";
+        return "the policy file cannot be opened";
+    }
+    const char* error = nullptr;
+    char* text = nullptr;
+    const char** entries = nullptr;
+    size_t count = 0;
+    struct stat statBuf;
+    if ( ::fstat(fd, &statBuf) != 0 )
+        error = "the policy file cannot be inspected";
+    else if ( !S_ISREG(statBuf.st_mode) )
+        error = "the policy file is not a regular file";
+    else if ( (uint64_t)statBuf.st_size > kSplitPolicyMaxFileSize )
+        error = "the policy file is too large";
+    else {
+        const size_t length = (size_t)statBuf.st_size;
+        text = (char*)::malloc(length + 1);
+        entries = (const char**)::malloc(kSplitPolicyMaxEntries * sizeof(char*));
+        if ( (text == nullptr) || (entries == nullptr) )
+            error = "out of memory reading the policy file";
+        else if ( !splitPreadAll(fd, 0, text, length) )
+            error = "the policy file cannot be read";
+        else
+            error = parseSplitCachePolicy(text, length, entries, &count, errorLine);
+    }
+    ::close(fd);
+    if ( error != nullptr ) {
+        ::free(text);
+        ::free(entries);
+        return error;
+    }
+    // kept for the life of the process: the allow-list points into them
+    sSharedCacheAllowList.paths = entries;
+    sSharedCacheAllowList.count = count;
+    return nullptr;
+}
+#endif // DARLING && !TARGET_OS_SIMULATOR
 
 void deallocateExistingSharedCache()
 {
