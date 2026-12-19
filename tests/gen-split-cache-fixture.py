@@ -33,7 +33,7 @@ VARIANTS = [
     "sub_first_mapping_offset", "bad_alignment", "sub_bad_magic", "sub_bad_platform", "sub_wx_prot", "sub_bad_prot_bits",
     "main_wx", "slide_outside_file", "sub_outside_region", "chain_start_unaligned", "main_count_mismatch", "page_starts_range",
     "page_starts_truncated", "chain_leaves_page", "chain_start_outside", "unknown_slide_version",
-    "target_outside_region", "bad_page_size", "data_second_mapping", "auth_target_outside_region",
+    "target_outside_region", "bad_page_size", "data_second_mapping", "auth_target_outside_region", "two_slid_mappings",
 ]
 
 
@@ -167,6 +167,15 @@ def build(base, variant):
         data[:HEADER_SIZE] = h2
         data[0x280:0x280 + 112] = (struct.pack("<QQQQQQII", data_addr, PAGE, 0, 0, 0, 0, 1, 1)
                                    + struct.pack("<QQQQQQII", data_addr + PAGE, len(data) - PAGE, PAGE, slide_off, len(slide), 1, 3, 3))
+    elif v == "two_slid_mappings":
+        # two data mappings, each with the slide info of its own pages
+        first = struct.pack("<IIIIQ", version, page_size, 2, 0, value_add) + struct.pack("<2H", *starts[:2])
+        slide = first + struct.pack("<IIIIQ", version, page_size, 2, 0, value_add) + struct.pack("<2H", *starts[2:])
+        struct.pack_into("<II", h2, H_MAPPING_OFF, HEADER_SIZE, 2)
+        struct.pack_into("<II", h2, H_MAPSLIDE_OFF, 0x280, 2)
+        data[:HEADER_SIZE] = h2
+        data[0x280:0x280 + 112] = (struct.pack("<QQQQQQII", data_addr, 2 * PAGE, 0, slide_off, len(first), 1, 3, 3)
+                                   + struct.pack("<QQQQQQII", data_addr + 2 * PAGE, 2 * PAGE, 2 * PAGE, slide_off + len(first), len(slide) - len(first), 1, 3, 3))
     else:
         data[0x280:0x280 + 56] = struct.pack("<QQQQQQII", data_addr, len(data), 0, slide_off, len(slide), 1, 3, 3)
     f2 = bytearray(data) + (b"" if v == "slide_outside_file" else slide)
@@ -236,7 +245,7 @@ def build(base, variant):
             expect.append((data_addr + off, (value_add + (raw & (2 ** 34 - 1))) | (((raw >> 34) & 0xFF) << 56)))
     manifest = ["base 0x%x" % base,
                 "image 0x%x %s" % (image_addr, INSTALL_NAME.decode()),
-                "stats files=3 mappings=%d pages=3 plain=%d auth=%d" % (4 if v == "data_second_mapping" else 3, plain_n, auth_n),
+                "stats files=3 mappings=%d pages=3 plain=%d auth=%d" % (4 if v in ("data_second_mapping", "two_slid_mappings") else 3, plain_n, auth_n),
                 "region 0x%x 0x%x" % (base, REGION_SIZE)]
     manifest += ["expect 0x%x 0x%x" % (a, val) for a, val in expect] + auth_lines
     manifest += ["untouched 0x%x 0x%x" % (a, val) for a, val in sorted(slots.items())]

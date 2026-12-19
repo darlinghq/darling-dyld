@@ -300,8 +300,8 @@ int main()
 
     // ---- the host check on an auxiliary vector (AT_HWCAP = 16, HWCAP_PACA = bit 30)
     {
-        const char* none = "split cache has authenticated pointers but the host has no pointer authentication (HWCAP_PACA is not set)";
-        const char* missing = "split cache has authenticated pointers but the host auxiliary vector has no AT_HWCAP";
+        const char* none = "pointers must be signed but the host has no pointer authentication (HWCAP_PACA is not set)";
+        const char* missing = "pointers must be signed but the host auxiliary vector has no AT_HWCAP";
         const uint64_t paca[] = { 33, 0x1000, 16, 1ULL << 30, 0, 0 };
         const uint64_t others[] = { 16, ~(1ULL << 30), 0, 0 };
         const uint64_t bit29[] = { 16, 1ULL << 29, 0, 0 };
