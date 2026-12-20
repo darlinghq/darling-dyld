@@ -47,31 +47,10 @@ HAND = {
   '_signal' => [0x2, 0, 0, 1, 2, 0],                       # sig_t signal(int, sig_t)
   '__Block_copy' => [0x0, 0, 0, 2, 1, 0],                  # void* _Block_copy(const void*)
   '__tlv_atexit' => [0x1, 0, 0, 0, 2, 1],                  # (void (*termFunc)(void*), void* objAddr); not in the T0 lists
-  # callback-taking exports that the T0 lists lack: libcxxabi's cxxabi.h (found by the report mode) and the SDK headers
-  '___cxa_throw' => [0x4, 0, 0, 0, 3, 0],                  # (thrown_exception, tinfo, void (*dest)(void*))
-  '___cxa_thread_atexit' => [0x1, 0, 0, 0, 3, 1],          # (void (*)(void*), void*, void*)
-  '_heapsort' => [0x8, 0, 0, 0, 4, 1],                     # stdlib.h (base, nel, width, compar)
-  '_psort' => [0x8, 0, 0, 0, 4, 1],
-  '_tsearch' => [0x4, 0, 0, 0, 3, 1],                      # search.h (key, rootp, compar)
-  '_tfind' => [0x4, 0, 0, 0, 3, 1],
-  '_tdelete' => [0x4, 0, 0, 0, 3, 1],
-  '_twalk' => [0x2, 0, 0, 0, 2, 1],                        # (root, action)
-  '_lfind' => [0x10, 0, 0, 0, 5, 1],                       # (key, base, nelp, width, compar)
-  '_lsearch' => [0x10, 0, 0, 0, 5, 1],
-  '_ftw' => [0x2, 0, 0, 0, 3, 1],                          # ftw.h (path, fn, nfds)
-  '_nftw' => [0x2, 0, 0, 0, 4, 1],                         # (path, fn, nfds, flags)
-  '_dispatch_barrier_async_f' => [0x4, 0, 0, 0, 3, 1],     # dispatch/queue.h (queue, context, work)
-  '_dispatch_barrier_sync_f' => [0x4, 0, 0, 0, 3, 1],
-  '_dispatch_async_and_wait_f' => [0x4, 0, 0, 0, 3, 1],
-  '_dispatch_group_notify_f' => [0x8, 0, 0, 0, 4, 1],      # dispatch/group.h (group, queue, context, work)
-  '_heapsort_b' => [0, 0, 0, 0, 0, 3],                     # block comparators
-  '_psort_b' => [0, 0, 0, 0, 0, 3],
-  '_sigset' => [0, 0, 0, 0, 0, 3],                         # returns a disposition, takes SIG_HOLD
-  '_objc_retainBlock' => [0, 0, 0, 0, 0, 3],               # returns a stored block
 }.freeze
 # The callback-taking imports of the C++ runtime, ObjC and Foundation closures from the T0 facts scan: class, public prototype note.
 FIXTURE = File.readlines(File.join(root, 'tests/darling-arm64e-callback-imports.tsv'), chomp: true).drop(1).map { |l| l.split("\t") }
-              .to_h { |sym, cls, note, present| [sym, [cls, note, present]] }
+              .to_h { |sym, cls, note, present, source| [sym, [cls, note, present, source]] }
 UNWIND = %w[__Unwind_RaiseException __Unwind_Resume __Unwind_DeleteException].freeze
 
 # What the facts say a symbol needs, derived here from the prototype note and not from the table
@@ -84,7 +63,7 @@ def derived(sym, cls, note)
 end
 
 SPEC = HAND.dup
-FIXTURE.each { |sym, (cls, note, present)| SPEC[sym] ||= derived(sym, cls, note) if present == 'OK' }
+FIXTURE.each { |sym, (cls, note, present, _source)| SPEC[sym] ||= derived(sym, cls, note) if present == 'OK' }
 SPEC.freeze
 # the symbols the L4 set and the L2 probe import
 L4_AND_L2 = %w[___cxa_atexit _atexit _pthread_key_create _pthread_create _pthread_once __tlv_atexit _qsort _dispatch_async
