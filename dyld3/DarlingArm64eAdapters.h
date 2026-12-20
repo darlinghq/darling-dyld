@@ -138,6 +138,10 @@ uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 // its result) and declares such a result is refused too. dyld validates the table before it binds the first reverse thunk and,
 // when it fails, binds no reverse row and says which row and why. These flags are declared per row by hand: neither the
 // mangled names nor the sweep of Darling's builds checks them.
+// A refused table warns and runs unadapted, so a plain code pointer that reaches an arm64e callee still traps there later;
+// that is deliberate, and trapping at the first bind is the alternative. The forward table (validateAdapterRows) is still
+// validated only in the tests, and the forward call thunk also returns x0 alone: the same check at first use and the v0 and
+// x0:x1 refusal there are a known follow-up, left out of this change because it would re-stack every branch from the table up.
 struct ReverseRow {
 	const char*		symbol;			// Mach-O name, with the leading underscore
 	uint8_t			signMask;		// bit i: argument i is a code pointer to sign (IA, discriminator 0)
