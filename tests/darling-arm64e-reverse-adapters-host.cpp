@@ -315,6 +315,34 @@ static void checkFunctionStarts()
 	CHECK(!functionStartsContain(wrapping, sizeof(wrapping), 0xfffffffffffffff8ULL), "a table whose offsets overflow matched a wrapped offset");
 }
 
+// A row with nothing to do after the call branches to the real function after signing, so the thunk's frame (which has no
+// unwind information) is gone when the callee throws: a plain image's C++ throw through ___cxa_throw reaches its catch.
+static uint64_t throwingCallee(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) { throw 42; }
+static Fn8 gThrowThunk;
+static void throwThroughThunk()
+{
+	try {
+		gThrowThunk(0, 0, goodCode(5), 0, 0, 0, 0, 0);
+	}
+	catch (int value) {
+		_exit(value == 42 ? 0 : 3);
+	}
+	_exit(4);
+}
+
+static void checkExceptionCrossesThunk()
+{
+	gThrowThunk = (Fn8)reverseAdaptedTarget("___cxa_throw", (uint64_t)&throwingCallee, true, &isEntry);
+	CHECK((uint64_t)gThrowThunk != (uint64_t)&throwingCallee, "___cxa_throw was not adapted");
+	fflush(stdout);
+	const pid_t pid = fork();
+	if ( pid == 0 )
+		throwThroughThunk();
+	int status = 0;
+	waitpid(pid, &status, 0);
+	CHECK(WIFEXITED(status) && (WEXITSTATUS(status) == 0), "an exception thrown behind the ___cxa_throw thunk did not reach the caller's catch (status 0x%x)", status);
+}
+
 static void checkArgPositions()
 {
 	// the dest of __cxa_throw is argument 2; the others pass; the result is not touched (a typeinfo pointer is data)
@@ -438,7 +466,7 @@ int main(int argc, char** argv)
 		const ReverseRow* row = findReverseRow(argv[2]);
 		if ( row == nullptr )
 			return 2;
-		uint32_t w[24];
+		uint32_t w[40];
 		const size_t n = emitReverseThunk(w, row, 0x1122334455667788ULL, &isEntry);
 		printf("ROWADDR %016llx FORWARD_HELPER %016llx PREDICATE %016llx\n", (unsigned long long)(uint64_t)row, (unsigned long long)callThunkHelperAddress(), (unsigned long long)(uint64_t)&isEntry);
 		for (size_t i = 0; i != n; ++i)
@@ -454,6 +482,7 @@ int main(int argc, char** argv)
 	checkRingIsolation();
 	checkFunctionStarts();
 	checkArgPositions();
+	checkExceptionCrossesThunk();
 	checkEveryRow();
 	checkPolicy();
 	checkReport();

@@ -212,10 +212,55 @@ size_t emitCallThunk(uint32_t* words, const AdapterRow* row, uint64_t real)
 	return emitCallThunkWith(words, row, real, 0, callThunkHelperAddress());
 }
 
+// The same save and helper call, but the helper only rewrites the saved arguments; the thunk then reloads them, pops its
+// frame and branches to the real function with the caller's link register. The thunk page has no unwind information, so
+// a C++ exception thrown by the real function (___cxa_throw throws by design) must not find the thunk's frame on the stack:
+// after the branch there is none.
+static size_t emitTailCallThunkWith(uint32_t* words, const void* row, uint64_t real, uint64_t aux, uint64_t helper)
+{
+	static const uint32_t kTemplate[20] = {
+		0xA9BB7BFD,		// stp x29, x30, [sp, #-80]!
+		0x910003FD,		// mov x29, sp
+		0xA90107E0,		// stp x0, x1, [sp, #16]
+		0xA9020FE2,		// stp x2, x3, [sp, #32]
+		0xA90317E4,		// stp x4, x5, [sp, #48]
+		0xA9041FE6,		// stp x6, x7, [sp, #64]
+		0x910043E0,		// add x0, sp, #16
+		0x580001A1,		// ldr x1, row
+		0x580001C2,		// ldr x2, real
+		0x580001E3,		// ldr x3, aux
+		0x58000210,		// ldr x16, helper
+		0xD63F0200,		// blr x16
+		0xA94107E0,		// ldp x0, x1, [sp, #16]
+		0xA9420FE2,		// ldp x2, x3, [sp, #32]
+		0xA94317E4,		// ldp x4, x5, [sp, #48]
+		0xA9441FE6,		// ldp x6, x7, [sp, #64]
+		0xA8C57BFD,		// ldp x29, x30, [sp], #80
+		0x580000B0,		// ldr x16, real
+		0xD61F0200,		// br x16
+		0xD503201F,		// nop: the literals are 8 aligned
+	};
+	memcpy(words, kTemplate, sizeof(kTemplate));
+	putLiteral(&words[20], (uint64_t)row);
+	putLiteral(&words[22], real);
+	putLiteral(&words[24], aux);
+	putLiteral(&words[26], helper);
+	return 28;
+}
+
 static uint64_t callReverseRow(uint64_t* regs, const ReverseRow* row, uint64_t real, FunctionEntryPredicate isEntry);
+static uint64_t signReverseArguments(uint64_t* regs, const ReverseRow* row, uint64_t real, FunctionEntryPredicate isEntry);
+
+// A row with nothing to do after the call (no handler to authenticate on the way back) is a tail call, so exceptions cross it.
+static bool reverseRowIsTailCall(const ReverseRow* row)
+{
+	return !row->authReturn;
+}
 
 size_t emitReverseThunk(uint32_t* words, const ReverseRow* row, uint64_t real, FunctionEntryPredicate isEntry)
 {
+	if ( reverseRowIsTailCall(row) )
+		return emitTailCallThunkWith(words, row, real, (uint64_t)isEntry, (uint64_t)&signReverseArguments);
 	return emitCallThunkWith(words, row, real, (uint64_t)isEntry, (uint64_t)&callReverseRow);
 }
 
@@ -814,18 +859,25 @@ const char* validateReverseRows(const ReverseRow* rows, size_t count)
 //
 // isEntry is the predicate the caller of reverseAdaptedTarget gave when this thunk was made; it travels in the thunk's own
 // literals, so two predicates never see each other's thunks.
+// signs the masked arguments in place; the tail-call thunk reloads them from regs
+static uint64_t signReverseArguments(uint64_t* regs, const ReverseRow* row, uint64_t, FunctionEntryPredicate isEntry)
+{
+	for (unsigned i = 0; i != 8; ++i) {
+		if ( ((row->signMask >> i) & 1) == 0 )
+			continue;
+		if ( regs[i] == 0 )
+			continue;
+		if ( ((isEntry != nullptr) && isEntry(regs[i])) || wasHandedBack(regs[i]) )
+			regs[i] = AdapterSign::signPointer(regs[i], nullptr, false, 0, 0);
+	}
+	return 0;
+}
+
 static uint64_t callReverseRow(uint64_t* regs, const ReverseRow* row, uint64_t real, FunctionEntryPredicate isEntry)
 {
 	uint64_t a[8];
 	memcpy(a, regs, sizeof(a));
-	for (unsigned i = 0; i != 8; ++i) {
-		if ( ((row->signMask >> i) & 1) == 0 )
-			continue;
-		if ( a[i] == 0 )
-			continue;
-		if ( ((isEntry != nullptr) && isEntry(a[i])) || wasHandedBack(a[i]) )
-			a[i] = AdapterSign::signPointer(a[i], nullptr, false, 0, 0);
-	}
+	signReverseArguments(a, row, real, isEntry);
 	uint64_t result = ((Call8)real)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
 	if ( row->authReturn && !isSpecialHandler(result) ) {
 		const uint64_t authenticatedResult = authenticateIA(result, 0);

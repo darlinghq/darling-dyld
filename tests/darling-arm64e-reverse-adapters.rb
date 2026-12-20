@@ -30,6 +30,12 @@ end
 TEMPLATE = ['stp x29, x30, [sp, #-80]!', 'mov x29, sp', 'stp x0, x1, [sp, #16]', 'stp x2, x3, [sp, #32]', 'stp x4, x5, [sp, #48]', 'stp x6, x7, [sp, #64]',
             'add x0, sp, #16', 'ldr x1, #28', 'ldr x2, #32', 'ldr x3, #36', 'ldr x16, #40', 'blr x16', 'ldp x29, x30, [sp], #80', 'ret'].freeze
 
+# the tail-call template of a row with nothing to do after the call: the helper signs the saved arguments, which are
+# reloaded before the branch to the real function, so no thunk frame is left for an exception to unwind through
+TAIL_TEMPLATE = ['stp x29, x30, [sp, #-80]!', 'mov x29, sp', 'stp x0, x1, [sp, #16]', 'stp x2, x3, [sp, #32]', 'stp x4, x5, [sp, #48]', 'stp x6, x7, [sp, #64]',
+                 'add x0, sp, #16', 'ldr x1, #52', 'ldr x2, #56', 'ldr x3, #60', 'ldr x16, #64', 'blr x16', 'ldp x0, x1, [sp, #16]', 'ldp x2, x3, [sp, #32]',
+                 'ldp x4, x5, [sp, #48]', 'ldp x6, x7, [sp, #64]', 'ldp x29, x30, [sp], #80', 'ldr x16, #20', 'br x16', 'nop'].freeze
+
 # returns [row address, forward helper, predicate, words] of the reverse thunk of `sym`
 def reverse_thunk(exe, sym)
   lines = AdapterSupport.run(exe, 'reverse-thunk', sym)[0].lines
@@ -73,31 +79,37 @@ Dir.mktmpdir('rev-adapters') do |dir|
   if HAVE_MC
     want = mc_words(TEMPLATE.join("\n"))
     lit = ->(v) { [v & 0xffffffff, v >> 32] }
-    %w[__ZSt13set_terminatePFvvE __ZSt13get_terminatev ___cxa_throw].each do |sym|
+    %w[__ZSt13set_terminatePFvvE __ZSt13get_terminatev].each do |sym|
       row, forward_helper, predicate, got = reverse_thunk(exe, sym)
       helper = got[20] | (got[21] << 32)
       check("reverse thunk of #{sym} is the template and its literals (its own predicate; the helper is not the forward one)",
             want && got.size == 22 && got[0, 14] == want && got[14, 2] == lit[row] && got[16, 2] == lit[0x1122334455667788] && got[18, 2] == lit[predicate] && helper != 0 && helper != forward_helper,
             got.map { |w| format('%08x', w) }.join(' ')[0, 200])
     end
+    tail = mc_words(TAIL_TEMPLATE.join("\n"))
+    row, forward_helper, predicate, got = reverse_thunk(exe, '___cxa_throw')
+    helper = got[26].to_i | (got[27].to_i << 32)
+    check('reverse thunk of ___cxa_throw is the tail-call template and its literals (no frame left when it throws)',
+          tail && got.size == 28 && got[0, 20] == tail && got[20, 2] == lit[row] && got[22, 2] == lit[0x1122334455667788] && got[24, 2] == lit[predicate] && helper != 0 && helper != forward_helper,
+          got.map { |w| format('%08x', w) }.join(' ')[0, 240])
   else
     puts 'SKIP thunk bytes: llvm-mc not found'
   end
 
   # mutation probes
   adapters = File.read(File.join(root, 'dyld3/DarlingArm64eAdapters.cpp'))
-  sign_line = 'a[i] = AdapterSign::signPointer(a[i], nullptr, false, 0, 0);'
-  entry_test = '((isEntry != nullptr) && isEntry(a[i])) || wasHandedBack(a[i])'
+  sign_line = 'regs[i] = AdapterSign::signPointer(regs[i], nullptr, false, 0, 0);'
+  entry_test = '((isEntry != nullptr) && isEntry(regs[i])) || wasHandedBack(regs[i])'
   mutants = {
     'signing is skipped' => [sign_line, ';'],
-    'signing uses the IB key' => [sign_line, 'a[i] = AdapterSign::signPointer(a[i], nullptr, false, 0, 1);'],
-    'signing uses a non-zero discriminator' => [sign_line, 'a[i] = AdapterSign::signPointer(a[i], nullptr, false, 1, 0);'],
-    'signing is address diversified' => [sign_line, 'a[i] = AdapterSign::signPointer(a[i], &a[i], true, 0, 0);'],
+    'signing uses the IB key' => [sign_line, 'regs[i] = AdapterSign::signPointer(regs[i], nullptr, false, 0, 1);'],
+    'signing uses a non-zero discriminator' => [sign_line, 'regs[i] = AdapterSign::signPointer(regs[i], nullptr, false, 1, 0);'],
+    'signing is address diversified' => [sign_line, 'regs[i] = AdapterSign::signPointer(regs[i], &regs[i], true, 0, 0);'],
     'the entry check is removed' => ["if ( #{entry_test} )", 'if ( true )'],
-    'the entry check is replaced by the handed-back ring only' => [entry_test, 'wasHandedBack(a[i])'],
-    'the handed-back ring is removed' => [entry_test, '((isEntry != nullptr) && isEntry(a[i]))'],
+    'the entry check is replaced by the handed-back ring only' => [entry_test, 'wasHandedBack(regs[i])'],
+    'the handed-back ring is removed' => [entry_test, '((isEntry != nullptr) && isEntry(regs[i]))'],
     'the handed-back ring accepts any value' => ['return ringHolds(sHandedBack, pointer);', 'return pointer != 0;'],
-    'a missing predicate signs' => ['((isEntry != nullptr) && isEntry(a[i]))', '((isEntry == nullptr) || isEntry(a[i]))'],
+    'a missing predicate signs' => ['((isEntry != nullptr) && isEntry(regs[i]))', '((isEntry == nullptr) || isEntry(regs[i]))'],
     'the authenticated handler is not remembered' => ['recordHandedBack(authenticatedResult);', ';'],
     # (removing the NULL skip is an equivalent mutant: signPointer returns 0 for 0)
     'the returned handler is stripped instead of authenticated' => ['const uint64_t authenticatedResult = authenticateIA(result, 0);', 'const uint64_t authenticatedResult = stripCode(result);'],
@@ -106,8 +118,9 @@ Dir.mktmpdir('rev-adapters') do |dir|
     'a failed authentication is stripped and returned' => ["__builtin_trap();\n\t\t}\n\t\trecordHandedBack(authenticatedResult);\n\t\tresult = authenticatedResult;", "result = stripCode(result);\n\t\t}\n\t\trecordHandedBack(authenticatedResult);\n\t\tresult = stripCode(result);"],
     'a failed authentication stops without naming the symbol' => ['it is not handed to plain code\\n", row->symbol);', 'it is not handed to plain code\\n", "?");'],
     'special values are authenticated' => ['if ( row->authReturn && !isSpecialHandler(result) )', 'if ( row->authReturn )'],
-    'every result is authenticated' => ['if ( row->authReturn && !isSpecialHandler(result) )', 'if ( !isSpecialHandler(result) )'],
-    'the mask bit is read from the wrong argument' => ["if ( ((row->signMask >> i) & 1) == 0 )\n\t\t\tcontinue;\n\t\tif ( a[i] == 0 )", "if ( ((row->signMask >> (i + 1)) & 1) == 0 )\n\t\t\tcontinue;\n\t\tif ( a[i] == 0 )"],
+    # (dropping row->authReturn from the result check is an equivalent mutant: a row that does not authenticate its result
+    # is a tail call and never reaches callReverseRow)
+    'the mask bit is read from the wrong argument' => ["if ( ((row->signMask >> i) & 1) == 0 )\n\t\t\tcontinue;\n\t\tif ( regs[i] == 0 )", "if ( ((row->signMask >> (i + 1)) & 1) == 0 )\n\t\t\tcontinue;\n\t\tif ( regs[i] == 0 )"],
     'the thunk calls the forward helper' => ['return emitCallThunkWith(words, row, real, (uint64_t)isEntry, (uint64_t)&callReverseRow);', 'return emitCallThunkWith(words, row, real, (uint64_t)isEntry, callThunkHelperAddress());'],
     'the thunk does not carry its predicate' => ['putLiteral(&words[18], aux);', 'putLiteral(&words[18], 0);'],
     'the thunk cache ignores the predicate' => ['(sThunks[i].row == row) && (sThunks[i].real == real) && (sThunks[i].aux == aux)', '(sThunks[i].row == row) && (sThunks[i].real == real)'],
@@ -123,6 +136,9 @@ Dir.mktmpdir('rev-adapters') do |dir|
     'a delta that overflows the address is accepted' => ['if ( delta > UINT64_MAX - address )', 'if ( false )'],
     'the validator accepts a row that does nothing' => ["\t\tif ( !acts )\n\t\t\treturn \"a row does nothing\";\n\t\tif ( r.argCount > 8 )", "\t\tif ( r.argCount > 8 )"],
     'the validator accepts an unsupported row with an action' => ["\t\t\tif ( acts )\n\t\t\t\treturn \"a row without an adapter has an action\";\n\t\t\tcontinue;\n\t\t}\n\t\tif ( r.status == AdapterStatus::HandledElsewhere )", "\t\t\tcontinue;\n\t\t}\n\t\tif ( r.status == AdapterStatus::HandledElsewhere )"],
+    'every row keeps its thunk frame during the call' => ["static bool reverseRowIsTailCall(const ReverseRow* row)\n{\n\treturn !row->authReturn;", "static bool reverseRowIsTailCall(const ReverseRow* row)\n{\n\treturn false && !row->authReturn;"],
+    'a row that authenticates its result is a tail call' => ["static bool reverseRowIsTailCall(const ReverseRow* row)\n{\n\treturn !row->authReturn;", "static bool reverseRowIsTailCall(const ReverseRow* row)\n{\n\treturn true || !row->authReturn;"],
+    'the tail-call thunk does not reload the signed arguments' => ["0xA9420FE2,\t\t// ldp x2, x3, [sp, #32]", "0xD503201F,\t\t// ldp x2, x3, [sp, #32]"],
   }
   killed = 0
   mutants.each do |name, (from, to)|

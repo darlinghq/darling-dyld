@@ -126,7 +126,12 @@ uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 // unsigned vtables; that needs a design decision, not a row); (b) plain code reading or writing the handler data exports
 // (___cxa_terminate_handler, ___cxa_unexpected_handler, ___cxa_new_handler) directly; (c) dlsym by a plain caller, which returns
 // the raw address; (d) arguments beyond register 8 or on the stack; (e) struct arguments: no row in this table copies a struct
-// (money_get::__do_get, whose deleter lives in one, is an unsupported row).
+// (money_get::__do_get, whose deleter lives in one, is an unsupported row); (f) C++ exceptions through a thunk that keeps its
+// frame during the call. The thunk page has no unwind information, so an unwinder that meets the thunk's frame stops there and
+// calls std::terminate. A row with nothing to do after the call (___cxa_throw, __call_once, the stream manipulators,
+// strstreambuf, register_callback) signs its arguments and branches to the real function with no frame left, so exceptions
+// cross it; a row that authenticates its result (set_terminate, set_unexpected, set_new_handler and the getters) keeps its
+// frame, and an exception thrown from the real function through it terminates. Those functions are noexcept or do not throw.
 struct ReverseRow {
 	const char*		symbol;			// Mach-O name, with the leading underscore
 	uint8_t			signMask;		// bit i: argument i is a code pointer to sign (IA, discriminator 0)
