@@ -125,7 +125,7 @@ DRIVER = File.read("#{ROOT}/tests/dyld-introspection-host.cpp")
 
 def build_run(dir, definitions)
   File.write("#{dir}/run.cpp", source(:native, definitions, DRIVER))
-  out, status = Open3.capture2e('clang++', '-std=c++17', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', "#{dir}/run.cpp", '-o', "#{dir}/run")
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O2', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', "#{dir}/run.cpp", '-o', "#{dir}/run")
   return [false, "build failed:\n#{out}"] unless status.success?
   out, status = Open3.capture2e("#{dir}/run")
   [status.success? && out.include?("ok\n"), out]
@@ -134,7 +134,7 @@ end
 # the symbols an arm64 Mach-O object exports: global, in __TEXT,__text, not weak and not hidden
 def exported(dir, definitions, c_linkage: true)
   File.write("#{dir}/sym.cpp", source(:macho, definitions, c_linkage: c_linkage))
-  out, status = Open3.capture2e('clang++', '-std=c++17', '-fblocks', '-target', 'aarch64-apple-darwin20', '-c', "#{dir}/sym.cpp", '-o', "#{dir}/sym.o")
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O2', '-fblocks', '-target', 'aarch64-apple-darwin20', '-c', "#{dir}/sym.cpp", '-o', "#{dir}/sym.o")
   return [nil, "build failed:\n#{out}"] unless status.success?
   out, status = Open3.capture2e('llvm-nm', '-m', "#{dir}/sym.o")
   return [nil, "llvm-nm failed:\n#{out}"] unless status.success?
