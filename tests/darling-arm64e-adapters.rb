@@ -229,6 +229,19 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     'a row of the facts (_dispatch_after_f) has the wrong argument' => ['{ "_dispatch_after_f", 0x8,', '{ "_dispatch_after_f", 0x4,', :rows],
     'a block-taking import of the facts (_dispatch_after) is made a shape-only strip' => [/\{ "_dispatch_after", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported/, '{ "_dispatch_after", 0x4, 0, 0, ReturnFix::None, 3, AdapterStatus::ShapeOnly', :rows],
     'the _Unwind_Resume row is unsupported (it would warn on every C++ program)' => [/\{ "__Unwind_Resume", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::HandledElsewhere/, '{ "__Unwind_Resume", 0x0, 0, 0, ReturnFix::None, 0, AdapterStatus::Unsupported', :rows],
+    'Block_copy leaves the copy of a zero-signature block unsigned' => ['else if ( (row->ret == ReturnFix::ResignCopiedBlock) && (a[0] != 0) ) {', 'else if ( false ) {'],
+    'a signed copy helper does not mark a block' => ['return stripCode(copyHelper) != copyHelper;', 'return false;'],
+    'a signed descriptor pointer does not mark a block' => ["if ( stripData(descriptor) != descriptor )\n\t\treturn true;", "if ( false )\n\t\treturn true;"],
+    'a small descriptor is read as a classic one' => [' || (block->flags & kBlockSmallDescriptor) )', ' )'],
+    'every block counts as made by arm64e' => ["static bool blockMadeByArm64e(const BlockLiteral* block)\n{\n", "static bool blockMadeByArm64e(const BlockLiteral* block)\n{\n\treturn true;\n"],
+    'a block row hands plain code a signed descriptor pointer' => ['block->descriptor = (void*)stripData((uint64_t)block->descriptor);', ''],
+    'a global block mirror keeps the signed descriptor pointer' => ['copy->descriptor = (void*)stripData((uint64_t)block->descriptor);', ''],
+    'Block_copy hands the plain Block_copy a signed descriptor pointer' => ['block->descriptor = (void*)stripData(originalDescriptor);', ''],
+    'Block_copy leaves the copy\'s descriptor pointer stripped' => ['copy->descriptor = (void*)descriptorOfCopy(', '(void)descriptorOfCopy('],
+    'Block_copy keeps a small descriptor pointer signed for the original' => ["if ( (original->flags & kBlockSmallDescriptor) == 0 )\n\t\treturn descriptor;", "return descriptor;"],
+    'a repeat pass refreshes the published global block mirror in place' => ['BlockLiteral* published = entry->copy;', "BlockLiteral* published = entry->copy;\n\t\t*published = *block;\n\t\tpublished->invoke = (void*)plainInvoke;\n\t\tpublished->descriptor = (void*)stripData((uint64_t)block->descriptor);"],
+    'a new global block at a reused address gets the old mirror' => ['(entry != nullptr) && (entry->invoke == block->invoke) && ', '(entry != nullptr) && '],
+    'a global block mirror keeps the signed isa' => ['copy->isa = (void*)stripData((uint64_t)block->isa);', ''],
   }
   killed = 0
   mutants.each_with_index do |(desc, (from, to, where)), i|
