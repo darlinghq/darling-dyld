@@ -563,22 +563,32 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 // ------------------------------------------------------------------------------------------ bind time
 
 // report mode: a symbol is named once, by a 64-bit FNV-1a hash (a name pointer may not outlive its image; a collision only
-// loses a line of a diagnostic)
+// loses a line of a diagnostic). dlsym reaches this without dyld's lock, so the list is guarded by the thunk cache's lock.
 static uint64_t sReported[2048];
 static unsigned sReportedCount;
+
+static bool firstReport(uint64_t hash)
+{
+	for (unsigned i = 0; i != sReportedCount; ++i) {
+		if ( sReported[i] == hash )
+			return false;
+	}
+	if ( sReportedCount == sizeof(sReported) / sizeof(sReported[0]) )
+		return false;
+	sReported[sReportedCount++] = hash;
+	return true;
+}
 
 static void reportMissingRow(const char* symbol)
 {
 	uint64_t hash = 1469598103934665603ULL;
 	for (const char* c = symbol; *c != '\0'; ++c)
 		hash = (hash ^ (uint8_t)*c) * 1099511628211ULL;
-	for (unsigned i = 0; i != sReportedCount; ++i) {
-		if ( sReported[i] == hash )
-			return;
-	}
-	if ( sReportedCount == sizeof(sReported) / sizeof(sReported[0]) )
+	while ( __sync_lock_test_and_set(&sThunkLock, 1) ) { }
+	const bool first = firstReport(hash);
+	__sync_lock_release(&sThunkLock);
+	if ( !first )
 		return;
-	sReported[sReportedCount++] = hash;
 	dyld::warn("arm64e adapters: %s is bound by an arm64e image to a plain function and has no row\n", symbol);
 }
 
