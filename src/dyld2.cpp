@@ -2019,7 +2019,8 @@ static void overrideSplitCacheGotSlots()
 			const ImageLoader* foundIn;
 			uintptr_t found;
 			if ( image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) ) {
-				// the importer is a cache image; in an arm64e cache a callback-taking export of a plain image gets a thunk
+				// the importer is a cache image; in an arm64e cache a callback-taking export of a plain image gets a thunk. found is
+				// the exporter's own definition, so unlike a resolved bind it can never be an interposer's address
 				*address = found;
 				if ( cacheIsArm64e )
 					*address = dyld3::darling::adaptedTarget(symbol, found, dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype));

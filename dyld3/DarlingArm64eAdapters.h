@@ -55,13 +55,24 @@ enum class ReturnFix : uint8_t {
 struct AdapterRow {
 	const char*		symbol;			// Mach-O name, with the leading underscore
 	uint8_t			authMask;		// bit i: argument i is a code pointer to authenticate
-	uint8_t			blockArg;		// argument number + 1 of a block pointer whose invoke is authenticated (its descriptor pointer stripped), 0 for none; a block with copy and dispose helpers is refused with a message and a trap
+	uint8_t			blockArg;		// argument number + 1 of a block pointer whose invoke is authenticated (its descriptor pointer stripped), 0 for none (see Blocks below)
 	uint8_t			structArg;		// argument number + 1 of a pointer to a struct whose first word is a signal handler, followed by the out struct of the old one (sigaction), 0 for none
 	ReturnFix		ret;
 	uint8_t			argCount;		// register arguments up to the last one the row touches; at most 8 (a call thunk takes no FP or stack arguments)
 	AdapterStatus	status;
 	const char*		evidence;		// the probe check or the reason; never empty
 };
+
+// Blocks. A stack block with plain captures and a global block run, with the descriptor pointer stripped for plain code.
+// A heap block, and any block with copy and dispose helpers (arm64e signs those pointers with the address of the
+// descriptor field, and plain code calls them unsigned), make
+// the adapter stop with SIGTRAP and a message naming the symbol and the arm64e shim. So dispatch_async or dispatch_once of
+// a block that captures an object or a __block variable, or of a heap block, stops here; most Objective-C dispatch_async
+// calls are in that group, and so is a heap block that the adapted _Block_copy made and that is then dispatched. That is
+// deliberate: rewriting a shared block corrupts it for its other users, and a proxy block needs code compiled for arm64e.
+// It is the concrete evidence that the arm64e shim (decision Q3 option B) is needed from L5.
+//
+// SIG_HOLD (5) is not special: only sigset takes it, and sigset has no adapter (an unsupported row).
 
 inline bool cpusubtypeIsArm64e(cpu_subtype_t subtype)
 {
