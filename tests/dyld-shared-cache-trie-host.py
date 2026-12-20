@@ -11,7 +11,6 @@ Usage: python3 -I tests/dyld-shared-cache-trie-host.py [checkout]
 import os
 import re
 import subprocess
-import shutil
 import sys
 import tempfile
 root = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -60,16 +59,13 @@ struct SharedCacheLoadInfo { const DyldSharedCache* loadAddress; long slide; };
 ''' + res + '''
 }
 ''' + table + "\n" + split + "\n" + has + "\nnamespace dyld3 {\n" + find + "\n}\n"
-body=body.replace("dyld3::SharedCacheLoadInfo info{};","dyld3::SharedCacheLoadInfo info{};")
 src=prelude+"\nnamespace dyld { void log(const char*, ...) {} }\n"+body
-d=tempfile.mkdtemp()
-open(d+"/t.cpp","w").write(src)
-r=subprocess.run([os.environ.get("CXX","c++"),"-std=c++17","-O0","-I",root+"/dyld3/shared-cache","-o",d+"/t",d+"/t.cpp"],capture_output=True,text=True)
-if r.returncode != 0:
-    shutil.rmtree(d)
-    sys.exit("FAIL: the cut-out sources did not compile\n" + r.stderr[:3000])
-run = subprocess.run([d + "/t"], capture_output=True, text=True)
+with tempfile.TemporaryDirectory() as d:
+    open(d+"/t.cpp","w").write(src)
+    r=subprocess.run([os.environ.get("CXX","c++"),"-std=c++17","-O0","-I",root+"/dyld3/shared-cache","-o",d+"/t",d+"/t.cpp"],capture_output=True,text=True)
+    if r.returncode != 0:
+        sys.exit("FAIL: the cut-out sources did not compile\n" + r.stderr[:3000])
+    run = subprocess.run([d + "/t"], capture_output=True, text=True)
 sys.stdout.write(run.stdout)
 sys.stderr.write(run.stderr)
-shutil.rmtree(d)
 sys.exit(run.returncode)
