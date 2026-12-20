@@ -254,7 +254,7 @@ static void checkTable()
 	const AdapterRow* rows = adapterRows(&n);
 	const char* error = validateAdapterRows(rows, n);
 	CHECK(error == nullptr, "built-in table: %s", error ? error : "");
-	CHECK(n >= 13, "rows: %zu", n);
+	CHECK(n >= 100, "rows: %zu", n);
 
 	auto bad = [](const AdapterRow r, const char* why) {
 		AdapterRow two[2] = { { "_ok", 1, 0, 0, ReturnFix::None, 1, AdapterStatus::Probed, "e" }, r };
@@ -437,7 +437,7 @@ static void checkAuthRows()
 			}
 		}
 	}
-	CHECK(rowsRun >= 8, "only %d authenticating rows ran", rowsRun);
+	CHECK(rowsRun >= 20, "only %d authenticating rows ran", rowsRun);
 
 	// the same thing as a call: the good pointer runs, the others kill the child
 	const uint64_t target = (uint64_t)&callArg0;
@@ -879,10 +879,8 @@ static void checkBind()
 	CHECK(c != a, "another target needs its own thunk");
 
 	CHECK(adaptedTarget("__Unwind_Resume", 0x1234, false) == 0x1234 && gWarnings.empty(), "a handled-elsewhere row changed the binding or warned: '%s'", gWarnings.c_str());
-	if ( findAdapterRow("_atexit_b") != nullptr ) {
-		CHECK(adaptedTarget("_atexit_b", 0x1234, false) == 0x1234, "an unsupported row changed the binding");
-		CHECK(gWarnings.find("_atexit_b") != std::string::npos && gWarnings.find("no adapter") != std::string::npos, "an unsupported row did not warn loudly: '%s'", gWarnings.c_str());
-	}
+	CHECK(adaptedTarget("_atexit_b", 0x1234, false) == 0x1234, "an unsupported row changed the binding");
+	CHECK(gWarnings.find("_atexit_b") != std::string::npos && gWarnings.find("no adapter") != std::string::npos, "an unsupported row did not warn loudly: '%s'", gWarnings.c_str());
 
 	setAdaptersEnabled(false);
 	CHECK(adaptedTarget("_atexit", 0x7000, false) == 0x7000, "the kill switch did not turn the adapters off");
