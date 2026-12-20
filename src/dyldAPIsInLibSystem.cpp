@@ -2252,7 +2252,8 @@ void dyld_shared_cache_for_each_file(dyld_shared_cache_t cache, void (^block)(co
 }
 
 // The mapped cache is never unmapped, so its image objects are built once and stay valid for the process lifetime, as snapshot
-// images do until their snapshot is disposed. DyldSharedCache::forEachImage walks the table (and handles aliases and split caches).
+// images do until their snapshot is disposed. DyldSharedCache::forEachImage walks the table; it reads only the legacy image table until
+// the split-cache stack's fix lands, which covers split caches.
 static dyld_image_s*  sCacheImages = nullptr;
 static uint32_t       sCacheImageCount = 0;
 static pthread_once_t sCacheImagesOnce = PTHREAD_ONCE_INIT;
@@ -2270,8 +2271,10 @@ static void introspectionBuildCacheImages(void)
             ++count;
     });
     sCacheImages = (dyld_image_s*)malloc((count + 1) * sizeof(dyld_image_s));
-    if ( sCacheImages == nullptr )
+    if ( sCacheImages == nullptr ) {
+        _simple_dprintf(STDERR_FILENO, "dyld: cannot allocate the shared cache image list\n");
         return;
+    }
     __block uint32_t filled = 0;
     cache->forEachImage(^(const mach_header* mh, const char* installName) {
         if ( (mh->magic == MH_MAGIC_64) && (filled < count) ) {

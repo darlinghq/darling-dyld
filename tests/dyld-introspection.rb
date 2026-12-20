@@ -60,6 +60,7 @@ MACHO_TYPES = <<~'CPP'
   #define KERN_RESOURCE_SHORTAGE 6
   #define KERN_FAILURE 5
   #define VM_PROT_READ 1
+  #define STDERR_FILENO 2
   typedef int boolean_t;
   #define MH_MAGIC 0xfeedface
   #define MH_MAGIC_64 0xfeedfacf
@@ -83,6 +84,7 @@ MACHO_TYPES = <<~'CPP'
     intptr_t _dyld_get_image_vmaddr_slide(uint32_t index);
     const void* _dyld_get_shared_cache_range(size_t* length);
     bool _dyld_get_shared_cache_uuid(uuid_t uuid);
+    int _simple_dprintf(int fd, const char* format, ...);
   }
 CPP
 

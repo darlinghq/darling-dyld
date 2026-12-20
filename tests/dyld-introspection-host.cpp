@@ -79,6 +79,7 @@ static size_t gRangeLength = 0;
 static unsigned char gCacheUUID[16];
 extern "C" {
   const void* _dyld_get_shared_cache_range(size_t* length) { *length = gRange != NULL ? gRangeLength : 0; return gRange; }
+  int _simple_dprintf(int, const char*, ...) { return 0; }
   bool _dyld_get_shared_cache_uuid(uuid_t uuid) { if ( gRange == NULL ) return false; memcpy(uuid, gCacheUUID, 16); return true; }
 }
 
