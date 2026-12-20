@@ -82,7 +82,6 @@ Source is http://burtleburtle.net/bob/c/perfect.c
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <optional>
 #ifdef CLOSURE_SELOPT_WRITE
 #include "Array.h"
 #include "Map.h"
@@ -159,24 +158,26 @@ protected:
         return checkbyte(key, strlen(key));
     }
 
-    std::optional<uint32_t> tryGetIndex(const char* key) const {
+    // C++14: libobjc includes this header from a gnu++14 translation unit.
+    bool tryGetIndex(const char* key, uint32_t& index) const {
         size_t   keylen = strlen(key);
         uint32_t h      = hash(key, keylen);
 
         CheckByteType h_check   = checkbytes()[h];
         CheckByteType key_check = checkbyte(key, keylen);
         if ( h_check != key_check )
-            return {};
+            return false;
 
         StringOffset offset = offsets()[h];
         if ( offset == 0 )
-            return {};
+            return false;
 
         const char* result = (const char*)this + offset;
         if ( 0 != strcmp(key, result) )
-            return {};
+            return false;
 
-        return h;
+        index = h;
+        return true;
     }
 };
 
@@ -190,8 +191,9 @@ public:
     using StringHashTable::tryGetIndex;
 
     const char* get(const char* key) const {
-        if ( std::optional<uint32_t> index = tryGetIndex(key) )
-            return getEntryForIndex(*index);
+        uint32_t index;
+        if ( tryGetIndex(key, index) )
+            return getEntryForIndex(index);
         return nullptr;
     }
 
@@ -476,8 +478,8 @@ struct objc_selopt_t : objc::SelectorHashTable {
 
     // Names kept for the version-15 readers.
     uint32_t getIndexForKey(const char *key) const {
-        std::optional<uint32_t> index = tryGetIndex(key);
-        return index.has_value() ? *index : INDEX_NOT_FOUND;
+        uint32_t index;
+        return tryGetIndex(key, index) ? index : INDEX_NOT_FOUND;
     }
 
     uint32_t getSentinelIndex() const {
