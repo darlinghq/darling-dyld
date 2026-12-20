@@ -41,6 +41,12 @@ enum class ReturnFix : uint8_t {
 	ResignCopiedBlock
 };
 
+// Known limits of the block rows. A longjmp or a C++ exception out of the callee (a dispatch_once body, say) skips the
+// restore after the call, so a stack block keeps its authenticated invoke and stripped descriptor pointer, and arm64e code
+// that calls it again faults. The heap copy that the Block_copy row hands back has the arm64e shape (signed invoke and
+// descriptor pointer), so plain code that reaches it outside the rows (_Block_signature, Block_size) reads a signed
+// descriptor pointer and faults.
+
 // Argument numbers are counts from 0, one integer register each. Code pointers that arm64e code passes were signed with
 // key IA and discriminator 0 by its compiler (L2 README: the pointers `hand` records, and check 19 calling one it signed
 // that way): they are authenticated, so that a corrupted or unsigned pointer faults. 0, 1 and -1 pass unchanged (NULL

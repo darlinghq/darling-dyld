@@ -277,34 +277,56 @@ static uint64_t emitThunk(const AdapterRow* row, uint64_t real)
 // ------------------------------------------------------------------------------------------ the call thunk's work
 
 // The mirror of a global block: its literal can be read-only, so plain code gets a copy with the invoke authenticated
-// and the descriptor pointer stripped.
-// Global blocks are never freed, so the mirrors are kept, one per block address, and refreshed on every use.
-struct Mirror { const BlockLiteral* original; BlockLiteral* copy; };
-static Mirror sMirrors[256];
+// and the descriptor pointer and isa stripped (arm64e signs the isa with a data key: libclosure's
+// __ptrauth_objc_isa_pointer, which Darling's plain libclosure defines empty). A global block's literal never changes while its image is loaded, so each mirror
+// is built once, completely, before the table publishes it, and never written again: plain code may be running or
+// copying it on another thread when the same block is passed again. An entry also keeps the literal's signed invoke and
+// descriptor pointer: a different block at the same address (its image was unloaded and another one loaded there) gets a
+// new mirror, and the old one is leaked, since a worker may still hold it. The mirrors never move; only the array of
+// entries grows, so a published mirror stays valid.
+struct Mirror { const BlockLiteral* original; const void* invoke; const void* descriptor; BlockLiteral* copy; };
+static Mirror* sMirrors;
 static size_t sMirrorCount;
+static size_t sMirrorCapacity;
 static volatile int sMirrorLock;
 
 static BlockLiteral* mirrorOfGlobalBlock(const BlockLiteral* block, uint64_t plainInvoke)
 {
 	while ( __sync_lock_test_and_set(&sMirrorLock, 1) ) { }
-	BlockLiteral* copy = nullptr;
+	Mirror* entry = nullptr;
 	for (size_t i = 0; i != sMirrorCount; ++i) {
 		if ( sMirrors[i].original == block ) {
-			copy = sMirrors[i].copy;
+			entry = &sMirrors[i];
 			break;
 		}
 	}
-	if ( copy == nullptr ) {
-		if ( sMirrorCount == sizeof(sMirrors) / sizeof(sMirrors[0]) ) {
-			dyld::warn("arm64e adapters: more than %lu distinct global blocks passed to plain code\n", (unsigned long)(sizeof(sMirrors) / sizeof(sMirrors[0])));
+	if ( (entry != nullptr) && (entry->invoke == block->invoke) && (entry->descriptor == block->descriptor) ) {
+		BlockLiteral* published = entry->copy;
+		__sync_lock_release(&sMirrorLock);
+		return published;
+	}
+	if ( (entry == nullptr) && (sMirrorCount == sMirrorCapacity) ) {
+		const size_t capacity = sMirrorCapacity ? 2 * sMirrorCapacity : 64;
+		Mirror* grown = (Mirror*)realloc(sMirrors, capacity * sizeof(Mirror));
+		if ( grown == nullptr ) {
+			dyld::warn("arm64e adapters: no memory for the mirrors of %lu global blocks\n", (unsigned long)capacity);
 			__builtin_trap();
 		}
-		copy = (BlockLiteral*)malloc(sizeof(BlockLiteral));
-		sMirrors[sMirrorCount++] = { block, copy };
+		sMirrors = grown;
+		sMirrorCapacity = capacity;
+	}
+	BlockLiteral* copy = (BlockLiteral*)malloc(sizeof(BlockLiteral));
+	if ( copy == nullptr ) {
+		dyld::warn("arm64e adapters: no memory for the mirror of a global block\n");
+		__builtin_trap();
 	}
 	*copy = *block;
 	copy->invoke = (void*)plainInvoke;
 	copy->descriptor = (void*)stripData((uint64_t)block->descriptor);
+	copy->isa = (void*)stripData((uint64_t)block->isa);
+	if ( entry == nullptr )
+		entry = &sMirrors[sMirrorCount++];
+	*entry = { block, block->invoke, block->descriptor, copy };
 	__sync_lock_release(&sMirrorLock);
 	return copy;
 }
