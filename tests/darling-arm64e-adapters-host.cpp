@@ -8,9 +8,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
+#include <algorithm>
 #include <string>
 
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -150,6 +153,8 @@ static void makeGlobalBlock()
 	Block* page = (Block*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	*page = { nullptr, kGlobal, 0, (void*)oracleSign(signedCodeFrom(0x0000000100004000ULL, (uint64_t)&page->invoke), (uint64_t)&page->invoke), nullptr };
 	page->descriptor = (void*)oracleSignData(dataSignedApart((uint64_t)&page->descriptor, 1), (uint64_t)&page->descriptor);
+	// arm64e signs the isa with a data key (libclosure's __ptrauth_objc_isa_pointer)
+	page->isa = (void*)oracleSignData(dataSignedApart((uint64_t)&page->isa, 1), (uint64_t)&page->isa);
 	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the global block's page stays writable");
 	gGlobalBlock = page;
 }
@@ -673,6 +678,7 @@ static void checkDispatch()
 		const Block* mirror = (const Block*)gSeen[1];
 		CHECK(mirror->flags == kGlobal && (uint64_t)mirror->invoke == oracleStrip((uint64_t)gGlobalBlock->invoke), "%s: mirror", name);
 		CHECK((uint64_t)mirror->descriptor == oracleStripData((uint64_t)gGlobalBlock->descriptor) && mirror->descriptor != gGlobalBlock->descriptor, "%s: the mirror's descriptor pointer is not stripped", name);
+		CHECK((uint64_t)mirror->isa == oracleStripData((uint64_t)gGlobalBlock->isa) && mirror->isa != gGlobalBlock->isa, "%s: the mirror's isa is not stripped", name);
 		CHECK(gGlobalBlock->invoke == globalBefore, "%s: the global literal was written", name);
 		const uint64_t firstMirror = gSeen[1];
 		t(0x1010, (uint64_t)gGlobalBlock, 0, 0, 0, 0, 0, 0);
@@ -683,6 +689,132 @@ static void checkDispatch()
 		CHECK(gSeen[1] == 0, "%s: NULL block", name);
 		gHook = nullptr;
 	}
+}
+
+// A global block's mirror is shared: while some threads pass the same block again, others read the mirror as plain code
+// that runs or copies it would, and must never see the signed invoke or descriptor pointer. A repeat pass writes nothing
+// into the published mirror, which the reserved word shows deterministically; the threads show the window it would open.
+static Fn8 gRaceThunk;
+static const Block* volatile gRaceMirror;
+static pthread_barrier_t gRaceStart;
+static volatile int gRaceDispatchers;
+static volatile int gRaceStop;
+static volatile long gRaceSigned;
+static volatile long gRaceReadsInFlight;
+// on a loaded host the readers may get little time while the dispatches run: these keep going until the readers report
+// enough reads, or for at most 30 seconds
+static void* raceDispatcher(void*)
+{
+	pthread_barrier_wait(&gRaceStart);
+	const time_t deadline = time(nullptr) + 30;
+	for (int i = 0; (i < 20000) || ((__atomic_load_n(&gRaceReadsInFlight, __ATOMIC_RELAXED) < 1000) && (time(nullptr) < deadline)); ++i)
+		gRaceThunk(0x1010, (uint64_t)gGlobalBlock, 0, 0, 0, 0, 0, 0);
+	__sync_fetch_and_sub(&gRaceDispatchers, 1);
+	return nullptr;
+}
+static void* raceReader(void*)
+{
+	const uint64_t invoke = oracleStrip((uint64_t)gGlobalBlock->invoke), descriptor = oracleStripData((uint64_t)gGlobalBlock->descriptor);
+	pthread_barrier_wait(&gRaceStart);
+	while ( !gRaceStop ) {
+		const volatile Block* mirror = gRaceMirror;
+		if ( ((uint64_t)mirror->invoke != invoke) || ((uint64_t)mirror->descriptor != descriptor) )
+			__sync_fetch_and_add(&gRaceSigned, 1);
+		if ( gRaceDispatchers != 0 )
+			__atomic_fetch_add(&gRaceReadsInFlight, 1, __ATOMIC_RELAXED);
+	}
+	return nullptr;
+}
+static void checkMirrorRace()
+{
+	gRaceThunk = thunkFor("_dispatch_async");
+	gHook = nullptr;
+	gFakeResult = 0;
+	gRaceThunk(0x1010, (uint64_t)gGlobalBlock, 0, 0, 0, 0, 0, 0);
+	Block* mirror = (Block*)gSeen[1];
+	gRaceMirror = mirror;
+	mirror->reserved = 0x5a5a;
+	gRaceThunk(0x1010, (uint64_t)gGlobalBlock, 0, 0, 0, 0, 0, 0);
+	CHECK(gSeen[1] == (uint64_t)mirror && mirror->reserved == 0x5a5a, "a repeat pass rewrote the published mirror of a global block");
+	// all five start together, so that the readers overlap the dispatches instead of running before or after them
+	pthread_barrier_init(&gRaceStart, nullptr, 5);
+	gRaceDispatchers = 3;
+	pthread_t threads[5];
+	for (int i = 0; i != 5; ++i)
+		pthread_create(&threads[i], nullptr, (i < 3) ? raceDispatcher : raceReader, nullptr);
+	for (int i = 0; i != 3; ++i)
+		pthread_join(threads[i], nullptr);
+	gRaceStop = 1;
+	for (int i = 3; i != 5; ++i)
+		pthread_join(threads[i], nullptr);
+	pthread_barrier_destroy(&gRaceStart);
+	CHECK(gRaceSigned == 0, "readers of a global block's mirror saw a signed invoke or descriptor pointer %ld times while the block was passed again", gRaceSigned);
+	CHECK(gRaceReadsInFlight >= 1000, "the readers read the mirror only %ld times while the block was being passed again", gRaceReadsInFlight);
+}
+
+// A big app passes more distinct global blocks than the table first holds (every capture-less dispatch_once block is one):
+// each gets a working mirror, and a mirror published before the table grew stays where it is, unchanged.
+static void checkManyGlobalBlocks()
+{
+	Fn8 t = thunkFor("_dispatch_async");
+	gHook = nullptr;
+	gFakeResult = 0;
+	const size_t count = 600, bytes = (count * sizeof(Block) + 4095) & ~(size_t)4095;
+	Block* blocks = (Block*)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	for (size_t i = 0; i != count; ++i)
+		blocks[i] = { nullptr, kGlobal, 0, (void*)oracleSign(signedCodeFrom(codeAddress(1), (uint64_t)&blocks[i].invoke), (uint64_t)&blocks[i].invoke), nullptr };
+	CHECK(mprotect(blocks, bytes, PROT_READ) == 0, "the global blocks' pages stay writable");
+	std::vector<uint64_t> mirrors(count);
+	size_t bad = 0, firstBad = 0;
+	for (int round = 0; round != 2; ++round) {
+		for (size_t i = 0; i != count; ++i) {
+			t(0x1010, (uint64_t)&blocks[i], 0, 0, 0, 0, 0, 0);
+			const Block* mirror = (const Block*)gSeen[1];
+			const bool works = (mirror != &blocks[i]) && (mirror->flags == kGlobal) && ((uint64_t)mirror->invoke == oracleStrip((uint64_t)blocks[i].invoke)) && (round == 0 || gSeen[1] == mirrors[i]);
+			if ( !works && (bad++ == 0) )
+				firstBad = i;
+			mirrors[i] = gSeen[1];
+		}
+	}
+	CHECK(bad == 0, "%zu passes of %zu distinct global blocks got no working mirror or a moved one, the first for block %zu", bad, count, firstBad);
+	std::vector<uint64_t> sorted = mirrors;
+	std::sort(sorted.begin(), sorted.end());
+	CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(), "two distinct global blocks share a mirror");
+}
+
+// After an arm64e image is unloaded, another one can put a different global block at the same address: it gets a new
+// mirror, and the old mirror, which a worker may still hold, is left as it was.
+static void checkReusedGlobalAddress()
+{
+	Fn8 t = thunkFor("_dispatch_async");
+	gHook = nullptr;
+	gFakeResult = 0;
+	Block* page = (Block*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	const uint64_t first = signedCodeFrom(codeAddress(1), (uint64_t)&page->invoke);
+	const uint64_t second = signedCodeFrom(first + 0x40, (uint64_t)&page->invoke);
+	*page = { nullptr, kGlobal, 0, (void*)oracleSign(first, (uint64_t)&page->invoke), nullptr };
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the reused global block's page stays writable");
+	t(0x1010, (uint64_t)page, 0, 0, 0, 0, 0, 0);
+	const Block* old = (const Block*)gSeen[1];
+	const Block oldContents = *old;
+
+	CHECK(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0, "the reused global block's page stays read-only");
+	page->invoke = (void*)oracleSign(second, (uint64_t)&page->invoke);
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the reused global block's page stays writable");
+	t(0x1010, (uint64_t)page, 0, 0, 0, 0, 0, 0);
+	const Block* fresh = (const Block*)gSeen[1];
+	CHECK(fresh != old && (uint64_t)fresh->invoke == second, "a new global block at a reused address got the old mirror (invoke 0x%llx)", (unsigned long long)(uint64_t)fresh->invoke);
+	CHECK(memcmp(old, &oldContents, sizeof(Block)) == 0, "the old mirror of a reused global block address was rewritten");
+
+	// the same invoke with another descriptor pointer is another block too
+	CHECK(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0, "the reused global block's page stays read-only");
+	page->descriptor = (void*)oracleSignData(dataSignedApart((uint64_t)&page->descriptor, 1), (uint64_t)&page->descriptor);
+	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the reused global block's page stays writable");
+	t(0x1010, (uint64_t)page, 0, 0, 0, 0, 0, 0);
+	const Block* third = (const Block*)gSeen[1];
+	CHECK(third != fresh && (uint64_t)third->descriptor == oracleStripData((uint64_t)page->descriptor) && fresh->descriptor == nullptr, "a new descriptor pointer at a reused global block address got the old mirror");
+	t(0x1010, (uint64_t)page, 0, 0, 0, 0, 0, 0);
+	CHECK(gSeen[1] == (uint64_t)third, "the new mirror of a reused global block address was not reused");
 }
 
 static void checkSigaction()
@@ -795,6 +927,9 @@ int main(int argc, char** argv)
 	checkSignal();
 	checkBlockCopy();
 	checkDispatch();
+	checkMirrorRace();
+	checkManyGlobalBlocks();
+	checkReusedGlobalAddress();
 	checkSigaction();
 	checkBind();
 	checkSeal();
