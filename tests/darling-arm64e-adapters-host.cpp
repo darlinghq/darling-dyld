@@ -280,6 +280,12 @@ static bool childSurvives(void (*body)())
 	return WIFEXITED(status) && (WEXITSTATUS(status) == 0);
 }
 
+// A block with copy and dispose helpers, passed in the block argument of every block row (0 for Block_copy, 1 for dispatch)
+static Fn8 gRefusingThunk;
+static Block gHelperBlock;
+static void passHelperBlock() { gRefusingThunk((uint64_t)&gHelperBlock, (uint64_t)&gHelperBlock, 0, 0, 0, 0, 0, 0); }
+static const int32_t kCopyDispose = 1 << 25;
+
 static Fn8 gCallingThunk;
 static void callGoodPointer() { gCallingThunk(oracleSign((uint64_t)&touch, 0), 0, 0, 0, 0, 0, 0, 0); }
 static void callCorruptedPointer() { gCallingThunk(corrupted(oracleSign((uint64_t)&touch, 0)), 0, 0, 0, 0, 0, 0, 0); }
@@ -431,6 +437,16 @@ static void checkBlockCopy()
 	gFakeResult = (uint64_t)gReadOnlyHeapBlock;
 	CHECK(t((uint64_t)gReadOnlyHeapBlock, 0, 0, 0, 0, 0, 0, 0) == (uint64_t)gReadOnlyHeapBlock, "Block_copy: a retained block");
 
+	// a block with copy and dispose helpers stops the process before the plain Block_copy calls its signed helpers; the
+	// same block without them is copied
+	gRefusingThunk = t;
+	gHelperBlock = original;
+	gHelperBlock.flags = kCopyDispose;
+	gFakeResult = (uint64_t)&gHeapResult;
+	CHECK(!childSurvives(passHelperBlock), "Block_copy: a block with copy and dispose helpers was passed on");
+	gHelperBlock.flags = 0;
+	CHECK(childSurvives(passHelperBlock), "Block_copy: the control block without helpers was refused");
+
 	// a global block comes back as it is (its literal is read-only), and NULL stays NULL
 	CHECK(gGlobalBlock->invoke != (void*)oracleStrip((uint64_t)gGlobalBlock->invoke), "the global block of this test is not signed");
 	const void* signedInvoke = gGlobalBlock->invoke;
@@ -446,6 +462,13 @@ static void checkDispatch()
 		Fn8 t = thunkFor(name);
 		gFakeResult = 0;
 		gHook = snapshotBlock;
+
+		// a block with copy and dispose helpers stops the process before plain code gets it; the same block without them runs
+		gRefusingThunk = t;
+		gHelperBlock = { nullptr, kCopyDispose, 0, (void*)oracleSign(codeWithSignature((uint64_t)&gHelperBlock.invoke), (uint64_t)&gHelperBlock.invoke), nullptr };
+		CHECK(!childSurvives(passHelperBlock), "%s: a block with copy and dispose helpers was passed on", name);
+		gHelperBlock.flags = 0;
+		CHECK(childSurvives(passHelperBlock), "%s: the control block without helpers was refused", name);
 
 		// a stack block: authenticated during the call, its own signature back afterwards
 		Block stack = { nullptr, 0, 0, nullptr, nullptr };
