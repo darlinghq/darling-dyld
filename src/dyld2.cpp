@@ -2006,6 +2006,8 @@ static void overrideSplitCacheGotSlots()
 	if ( !cacheImageLoaded )
 		return;
 	const bool verbose = gLinkContext.verboseMapping;
+	// the importers are the cache's images, so the cache's architecture says whether they sign the pointers they pass
+	const bool cacheIsArm64e = (strcmp(cache->archName(), "arm64e") == 0);
 	uint64_t exporters = 0, newUnexplained = 0;
 	for (const DiskOverrideOfCacheImage& record : sDiskOverridesOfCacheImages) {
 		const ImageLoader* image = record.image;
@@ -2017,8 +2019,10 @@ static void overrideSplitCacheGotSlots()
 			const ImageLoader* foundIn;
 			uintptr_t found;
 			if ( image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found) ) {
-				// the importer is a cache image, which is arm64e; a callback-taking export of a plain image gets a thunk
-				*address = dyld3::darling::adaptedTarget(symbol, found, dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype));
+				// the importer is a cache image; in an arm64e cache a callback-taking export of a plain image gets a thunk
+				*address = found;
+				if ( cacheIsArm64e )
+					*address = dyld3::darling::adaptedTarget(symbol, found, dyld3::darling::cpusubtypeIsArm64e(foundIn->machHeader()->cpusubtype));
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());
 				return true;

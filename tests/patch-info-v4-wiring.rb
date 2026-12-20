@@ -69,6 +69,8 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       struct PatchOverrideStats { uint64_t exports, slots, patched, unexplained, missingExports, missingSlots; bool alreadyApplied; };
       typedef void (*DataConstLogFunc)(const char*, ...);
       bool patchInfo = true;
+      std::string arch = "arm64e";
+      const char *archName() const { return arch.c_str(); }
       std::vector<std::string> images = {"/usr/lib/libSystem.B.dylib", "/usr/lib/system/libsystem_kernel.dylib", "/usr/lib/system/libsystem_c.dylib", "/usr/lib/libz.1.dylib", "/usr/lib/system/libsystem_malloc.dylib"};
       mutable std::vector<uint32_t> calls; mutable std::set<uint32_t> applied;
       const char *error = nullptr;                 // what overridePatchGotSlots returns for index 2
@@ -126,7 +128,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.error = nullptr; cache.patchInfo = true; cache.arch = "arm64e"; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -197,6 +199,10 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
       overrideSplitCacheGotSlots();
       CHECK(cache.lastAddress["_open"] == (0x1000 | dyld3::darling::kThunkBit));   // the control: the same exporter as a plain image
+      // a cache that is not arm64e has plain importers, so nothing is wrapped
+      reset(cache); cache.arch = "arm64"; sAllImages.push_back(image("/usr/lib/libz.1.dylib", true)); shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress["_open"] == 0x1000 && cache.lastAddress["_close"] == 0x2000);
       // a symbol the recorded image re-exports belongs to the image that defines it, and its subtype is the one that counts
       reset(cache); sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
       ImageLoader *definer = image("/usr/lib/system/libsystem_c.dylib"); definer->header.cpusubtype = 2;
