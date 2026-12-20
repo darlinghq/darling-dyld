@@ -2147,16 +2147,13 @@ extern "C" int _dyld_func_lookup(const char* name, void** address);
 // produces both signatures from compiler-signed function pointers (src/dyldLibSystemGlue.c re-signs them "from dyld's
 // 0-discriminator"). This dyld is plain arm64, so it signs with the hint-space pacia1716, as src/threadLocalVariables.c does
 // for the TLV thunk: the stored pointer is a wrapper whose result is signed.
+#if __arm64__ && !__has_feature(ptrauth_calls)
 static void* signForArm64eLibdyld(void* pointer)
 {
-#if __arm64__ && !__has_feature(ptrauth_calls)
 	register uint64_t value __asm__("x17") = (uint64_t)pointer;
 	register uint64_t discriminator __asm__("x16") = 0;
 	__asm__ volatile("hint #8" : "+r"(value) : "r"(discriminator));
 	return (void*)value;
-#else
-	return pointer;
-#endif
 }
 
 static int dyldFuncLookupSigned(const char* name, void** address)
@@ -2166,6 +2163,7 @@ static int dyldFuncLookupSigned(const char* name, void** address)
 		*address = signForArm64eLibdyld(*address);
 	return found;
 }
+#endif
 
 static void* dyldFuncLookupForImage(const macho_header* mh)
 {
