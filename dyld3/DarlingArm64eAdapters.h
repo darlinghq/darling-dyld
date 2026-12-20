@@ -1,8 +1,8 @@
 // DARLING arm64e compat: callback-taking exports of Darling's plain arm64 libraries, as seen by arm64e importers.
 //
-// An arm64e image hands PAC-signed code pointers to a plain callee, which calls them with a plain BLR and faults
-// (tests/arm64e-link/abi/README.md in the abi-probe branch). The loader knows at bind time that the importer is arm64e
-// and that the resolved target is a plain image, so it binds a small thunk instead: it authenticates the signature on
+// An arm64e image hands PAC-signed code pointers to a plain callee, which calls them with a plain BLR and faults. The
+// loader knows at bind time that the importer is arm64e and that the resolved target is a plain image, so it binds a
+// small thunk instead: it authenticates the signature on
 // the way in (a pointer that does not authenticate stays unusable) and, for the few exports that hand a pointer back, signs
 // it on the way out. A table of rows says which.
 #ifndef DarlingArm64eAdapters_h
@@ -30,8 +30,14 @@ enum class ReturnFix : uint8_t {
 	SignInstalledHandler,
 	// _Block_copy(): when a copy was made, its invoke is signed for the copy's own address (IA, address diversified,
 	// discriminator 0) from the original's invoke, which is authenticated first; a failed authentication leaves the copy as is.
-	// A block with copy and dispose helpers (not a global one) is refused with a message and a trap: arm64e signs the
-	// helpers and the plain blocks runtime calls them unsigned.
+	// A block with copy and dispose helpers that an arm64e image made (not a global one) is refused with a message and a
+	// trap: arm64e signs the helpers and the plain blocks runtime calls them unsigned. A block that plain code made has an
+	// invoke with no signature bits and plain helpers, and is copied. The plain Block_copy gets an arm64e stack block's
+	// descriptor pointer stripped; the copy gets it back as the arm64e Block_copy would leave it (a classic one as it was,
+	// a small one authenticated and re-signed for the copy's address).
+	// Accepted trade-off: an arm64e block without helpers whose invoke signature is zero looks plain, so its copy is signed
+	// whenever signing the invoke at the original's address gives it back unchanged. A block that plain code made meets that
+	// test too, by chance (one in 2^n for an n-bit signature, about 1/256), and plain code that calls its copy then faults.
 	ResignCopiedBlock
 };
 
@@ -42,7 +48,7 @@ enum class ReturnFix : uint8_t {
 struct AdapterRow {
 	const char*		symbol;			// Mach-O name, with the leading underscore
 	uint8_t			authMask;		// bit i: argument i is a code pointer to authenticate
-	uint8_t			blockArg;		// argument number + 1 of a block pointer whose invoke is authenticated, 0 for none; a block with copy and dispose helpers is refused with a message and a trap
+	uint8_t			blockArg;		// argument number + 1 of a block pointer whose invoke is authenticated (its descriptor pointer stripped), 0 for none; a block with copy and dispose helpers is refused with a message and a trap
 	uint8_t			structArg;		// argument number + 1 of a pointer to a struct whose first word is a signal handler (sigaction), 0 for none
 	ReturnFix		ret;
 	uint8_t			argCount;		// register arguments up to the last one the row touches; at most 8 (a call thunk takes no FP or stack arguments)
