@@ -30,6 +30,8 @@ enum class ReturnFix : uint8_t {
 	SignInstalledHandler,
 	// _Block_copy(): when a copy was made, its invoke is signed for the copy's own address (IA, address diversified,
 	// discriminator 0) from the original's invoke, which is authenticated first; a failed authentication leaves the copy as is.
+	// A block with copy and dispose helpers (not a global one) is refused with a message and a trap: arm64e signs the
+	// helpers and the plain blocks runtime calls them unsigned.
 	ResignCopiedBlock
 };
 
@@ -40,7 +42,7 @@ enum class ReturnFix : uint8_t {
 struct AdapterRow {
 	const char*		symbol;			// Mach-O name, with the leading underscore
 	uint8_t			authMask;		// bit i: argument i is a code pointer to authenticate
-	uint8_t			blockArg;		// argument number + 1 of a block pointer whose invoke is authenticated, 0 for none
+	uint8_t			blockArg;		// argument number + 1 of a block pointer whose invoke is authenticated, 0 for none; a block with copy and dispose helpers is refused with a message and a trap
 	uint8_t			structArg;		// argument number + 1 of a pointer to a struct whose first word is a signal handler (sigaction), 0 for none
 	ReturnFix		ret;
 	uint8_t			argCount;		// register arguments up to the last one the row touches; at most 8 (a call thunk takes no FP or stack arguments)
