@@ -98,6 +98,7 @@ module SplitCacheHarness
       uint64_t mappedSize() const;
       uint64_t unslidLoadAddress() const;
       #{log_func}
+      void changeDataConstPermissions(mach_port_t, uint32_t, DataConstLogFunc) const;
       #{patch_decls}
     };
     #{image_helper}
