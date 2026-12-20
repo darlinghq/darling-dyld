@@ -30,7 +30,7 @@ def check(desc, ok, detail = nil)
   end
 end
 
-# What the table must say, written from the Darwin prototypes and the L2 probe (tests/arm64e-link/abi), not from the table:
+# What the table must say, written from the Darwin prototypes and the L2 probe, not from the table:
 # symbol => [auth mask, block arg + 1, struct arg + 1, return fix (0 none, 1 signal handler, 2 re-sign copied block), argc,
 #            status (0 probed, 1 shape only, 2 handled elsewhere, 3 unsupported)]
 HAND = {
@@ -65,7 +65,7 @@ end
 SPEC = HAND.dup
 FIXTURE.each { |sym, (cls, note, present)| SPEC[sym] ||= derived(sym, cls, note) if present == 'OK' }
 SPEC.freeze
-# the symbols the L4 set and the L2 probe import (plan shared-cache-m3-l4.md Q1)
+# the symbols the L4 set and the L2 probe import
 L4_AND_L2 = %w[___cxa_atexit _atexit _pthread_key_create _pthread_create _pthread_once __tlv_atexit _qsort _dispatch_async
                _dispatch_once __dyld_register_func_for_add_image _signal _sigaction __Block_copy].freeze
 
