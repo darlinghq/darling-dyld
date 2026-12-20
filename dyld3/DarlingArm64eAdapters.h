@@ -79,7 +79,7 @@ const char* validateAdapterRows(const AdapterRow* rows, size_t count);
 // The caller has checked that the importer is arm64e. Interposing: an interposer's own address is not wrapped (the hook
 // compares it with the target image); the replacee of an interpose tuple in an arm64e image binds to the same thunk as
 // every other arm64e importer's reference to that symbol, so those match each other, but a plain image's direct reference
-// is the raw function and is not interposed by an arm64e interposer (not tested under a guest). Safe to call from several threads (the thunk cache has its own lock).
+// is the raw function and is not interposed by an arm64e interposer (not tested under a guest). Safe to call from several threads (the thunk cache and the report-mode list share one lock).
 uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e);
 
 // DYLD_DARLING_ARM64E_ADAPTERS: off binds the raw targets, as before the adapters existed. report also warns, once per
