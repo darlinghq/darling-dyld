@@ -57,7 +57,7 @@ Dir.mktmpdir('rev-adapters') do |dir|
   rows, = AdapterSupport.run(exe, 'rows')
   table = rows.lines.map { |l| s, m, ret, c, status = l.split; [s, [m.to_i(16), ret == '1', c.to_i, status.to_i]] }.to_h
   outs = rows.lines.to_h { |l| f = l.split; [f[0], f[8].to_i] }
-  structs = rows.lines.map { |l| f = l.split; [f[0], [f[5].to_i, f[6].to_i, f[7].to_i(16)]] }.to_h
+  structs = rows.lines.map { |l| f = l.split; [f[0], [f[5].to_i, f[6].to_i, f[7].to_i(16), f[9].to_i]] }.to_h
   check('the table has 65 rows, 3 of them unsupported', table.size == 65 && table.values.count { |v| v[3] == 3 } == 3, table.size.to_s)
   # the C exports found by the sweep of every plain image against the arm64e set (tests/darling-arm64e-reverse-callback-imports.tsv, the
   # argument numbers from the DWARF of the exporter): R and RS have a row signing exactly those arguments, U an unsupported row, and
@@ -81,7 +81,7 @@ Dir.mktmpdir('rev-adapters') do |dir|
   check('every row of a C export is in the sweep file',
         table.keys.reject { |n| n.start_with?('__Z', '___cxa_throw') || %w[__libc_initializer __dyld_func_lookup].include?(n) }.all? { |n| sweep_by_symbol.key?(n) },
         table.keys.reject { |n| n.start_with?('__Z', '___cxa_throw') || %w[__libc_initializer __dyld_func_lookup].include?(n) || sweep_by_symbol.key?(n) }.inspect)
-  check('the tls_private_key_create struct is argument 0 (desc, structArg 1): words 2 and 3 of 4 (rsa sign and decrypt, or ecdsa curve and sign)', structs['_tls_private_key_create'] == [1, 4, 0xC], structs['_tls_private_key_create'].inspect)
+  check('the tls_private_key_create struct is argument 0 (desc, structArg 1): words 2 and 3 of 4 (rsa sign and decrypt, or ecdsa curve and sign)', structs['_tls_private_key_create'] == [1, 4, 0xC, 0], structs['_tls_private_key_create'].inspect)
   cache = (ENV['CACHE_EXPORTS'] ? File.readlines(ENV['CACHE_EXPORTS'], chomp: true) : [])
   expected_pf = cache.select { |n| n.include?('PF') && !n.include?('money_get') }
   check('every cache export with a function-pointer parameter has a supported row (skipped without the export list)',
@@ -94,7 +94,7 @@ Dir.mktmpdir('rev-adapters') do |dir|
     elsif sym =~ /set_(terminate|unexpected|new_handler)P/
       check("#{sym}: sets sign argument 0 and authenticate the old handler", mask == 1 && auth_return && argc == 1)
     elsif sym == '__libc_initializer'
-      check('__libc_initializer signs no argument and returns no handler, but the words of its argument 0 struct: version, then 5 code pointers (struct _libc_functions)', mask == 0 && !auth_return && argc == 1 && structs[sym] == [1, 6, 0x3E])
+      check('__libc_initializer signs no argument and returns no handler, but the words of its argument 0 struct: version, then 5 code pointers (struct _libc_functions), the last from version 2', mask == 0 && !auth_return && argc == 1 && structs[sym] == [1, 6, 0x3E, 2])
     elsif sym == '__dyld_func_lookup'
       check('__dyld_func_lookup signs nothing and returns no handler, but authenticates its argument 1 out parameter (void** address)', mask == 0 && !auth_return && argc == 2 && outs[sym] == 2)
     elsif sweep_by_symbol.key?(sym)
@@ -150,16 +150,17 @@ Dir.mktmpdir('rev-adapters') do |dir|
   # the rows file: a mutant of the __libc_initializer row must change what the driver reports
   rows_file = File.read(File.join(root, 'dyld3/DarlingArm64eReverseRows.inc'))
   {
-    'the __libc_initializer row signs the version word and no dirhelper' => ['0x3E },', '0x1F },'],
-    'the __libc_initializer row misses atfork_failed' => ['1, 6, 0x3E },', '1, 5, 0x1E },'],
-    'the __libc_initializer row has no struct' => ['1, 6, 0x3E },', '0, 0, 0 },'],
+    'the __libc_initializer row signs the version word and no dirhelper' => ['0x3E, 0, 2 },', '0x1F, 0, 2 },'],
+    'the __libc_initializer row misses atfork_failed' => ['1, 6, 0x3E, 0, 2 },', '1, 5, 0x1E, 0, 2 },'],
+    'the __libc_initializer row has no struct' => ['1, 6, 0x3E, 0, 2 },', '0, 0, 0 },'],
+    'the __libc_initializer row copies 6 words from a version 1 struct' => ['1, 6, 0x3E, 0, 2 },', '1, 6, 0x3E },'],
     'the __libc_initializer row is dropped' => [/^\t\{ "__libc_initializer",.*\n/, ''],
   }.each do |name, (from, to)|
     check("rows mutant applies: #{name}", rows_file.scan(from).size == 1)
     rexe, = AdapterSupport.build(root, dir, 'rowsmutant', driver, reverse_rows_text: rows_file.sub(from, to))
     rout, = rexe ? AdapterSupport.run(rexe, 'rows') : ['', nil]
     row = rout.lines.map(&:split).find { |f| f[0] == '__libc_initializer' }
-    check("rows probe killed: #{name}", rexe.nil? || row.nil? || row[5..7] != ['1', '6', '3e'])
+    check("rows probe killed: #{name}", rexe.nil? || row.nil? || row.values_at(5, 6, 7, 9) != ['1', '6', '3e', '2'])
   end
 
   {
@@ -254,9 +255,13 @@ Dir.mktmpdir('rev-adapters') do |dir|
     'the struct words are signed without the entry check' => ['calleeStruct[i] = signPlainCode(calleeStruct[i], isEntry);', 'calleeStruct[i] = AdapterSign::signPointer(calleeStruct[i], nullptr, false, 0, 0);'],
     'every struct word is signed whatever the mask says' => ['if ( (row->structSignMask >> i) & 1 )', 'if ( true )'],
     'the struct mask is read off by one word' => ['if ( (row->structSignMask >> i) & 1 )', 'if ( (row->structSignMask >> (i + 1)) & 1 )'],
-    'only the first word of the struct is copied' => ['row->structWords * sizeof(uint64_t))', 'sizeof(uint64_t))'],
+    'only the first word of the struct is copied' => ['memcpy(calleeStruct, callerStruct, words * sizeof(uint64_t));', 'memcpy(calleeStruct, callerStruct, sizeof(uint64_t));'],
+    'an older versioned struct is copied whole' => ['const unsigned words = shortStruct ? row->structWords - 1u : row->structWords;', 'const unsigned words = row->structWords;'],
+    'the struct version is compared off by one' => ['(callerStruct[0] < row->structLastWordVersion)', '(callerStruct[0] <= row->structLastWordVersion)'],
+    'the validator accepts a versioned struct with only its version' => ['if ( (r.structLastWordVersion != 0) && (r.structWords < 2) )', 'if ( false )'],
+    'the validator accepts a version for no struct' => ['|| (r.structSignMask != 0) || (r.structLastWordVersion != 0)) )', '|| (r.structSignMask != 0)) )'],
     'a struct argument is ignored' => ["if ( (row->structArg != 0) && (a[row->structArg - 1] != 0) ) {\n\t\t// a plain memcpy", "if ( false ) {\n\t\t// a plain memcpy"],
-    'the struct argument is read from the wrong register' => ['a[row->structArg - 1], row->structWords', 'a[row->structArg], row->structWords'],
+    'the struct argument is read from the wrong register' => ['const uint64_t* callerStruct = (const uint64_t*)a[row->structArg - 1];', 'const uint64_t* callerStruct = (const uint64_t*)a[row->structArg];'],
     'the validator accepts a struct mask outside the words' => ['((r.structSignMask >> r.structWords) != 0)', 'false'],
     'the validator accepts a struct argument that is also masked' => ['if ( (r.signMask >> (r.structArg - 1)) & 1 )', 'if ( false )'],
     'the validator accepts a struct argument past the row\'s arguments' => ['if ( r.structArg > r.argCount )', 'if ( false )'],

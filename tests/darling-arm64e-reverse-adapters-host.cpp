@@ -146,7 +146,7 @@ static void checkTable()
 	tailFp[0].wideReturn = true;
 	CHECK(validateReverseRows(tailFp, 1) == nullptr, "a tail-call row with a v0 or x0:x1 result was refused");
 	const AdapterStatus st = AdapterStatus::ShapeOnly;
-	ReverseRow okStruct[1] = { { "_a", 0, false, 1, st, "e", 1, 6, 0x3E } };
+	ReverseRow okStruct[1] = { { "_a", 0, false, 1, st, "e", 1, 6, 0x3E, 0, 2 } };
 	ReverseRow okOut[1] = { { "_a", 0, false, 2, st, "e", 0, 0, 0, 2 } };
 	CHECK(validateReverseRows(okOut, 1) == nullptr, "a valid out-argument row was refused");
 	ReverseRow badOuts[] = {
@@ -164,6 +164,8 @@ static void checkTable()
 		{ "_a", 0, false, 1, st, "e", 1, 6, 0x40 },		// a sign mask outside the words
 		{ "_a", 0, false, 1, st, "e", 1, 6, 0 },		// a struct that signs nothing
 		{ "_a", 1, false, 1, st, "e", 1, 6, 0x3E },		// the struct argument is also masked
+		{ "_a", 0, false, 1, st, "e", 1, 1, 0x1, 0, 2 },	// a versioned struct with no word besides the version
+		{ "_a", 1, false, 1, st, "e", 0, 0, 0, 0, 2 },		// a version for no struct
 		{ "_a", 1, false, 1, st, "e", 0, 6, 0x3E },		// a struct described for no argument
 	};
 	for (const ReverseRow& bad : badStructs)
@@ -463,6 +465,26 @@ static void checkStructArgument()
 	callWith(f, args);
 	CHECK(gSeen[0] == 0, "a NULL struct pointer was changed");
 	munmap(page, 4096);
+
+	// Darling's libSystem passes version 1, which has no atfork_failed: its 5 words end the page here, and a 6-word read faults
+	const size_t pageSize = (size_t)sysconf(_SC_PAGESIZE);
+	uint8_t* two = (uint8_t*)mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(two != MAP_FAILED, "no pages for the version 1 struct");
+	if ( two == MAP_FAILED )
+		return;
+	const uint64_t v1[5] = { 1, goodCode(1), goodCode(2), goodCode(3), goodCode(4) };
+	uint8_t* v1At = two + pageSize - sizeof(v1);
+	memcpy(v1At, v1, sizeof(v1));
+	CHECK(mprotect(two, pageSize, PROT_READ) == 0 && mprotect(two + pageSize, pageSize, PROT_NONE) == 0, "could not make the version 1 struct read-only with an inaccessible page after it");
+	args[0] = (uint64_t)v1At;
+	gCaptureWords = 6;
+	callWith(f, args);
+	gCaptureWords = 0;
+	CHECK(gCaptured[0] == 1, "the version 1 word changed: %llx", (unsigned long long)gCaptured[0]);
+	for (int i = 1; i != 5; ++i)
+		CHECK(gCaptured[i] == oracleSign(v1[i], 0), "version 1 word %d came out as %llx, not signed (IA, 0)", i, (unsigned long long)gCaptured[i]);
+	CHECK(gCaptured[5] == 0, "a word past a version 1 struct was copied: %llx", (unsigned long long)gCaptured[5]);
+	munmap(two, 2 * pageSize);
 }
 
 // tls_private_key_create(desc, ctx, ctx_release): desc (argument 0) is { type, union { rsa { size, sign, decrypt }, ecdsa { size, curve, sign } } }, so
@@ -644,7 +666,7 @@ int main(int argc, char** argv)
 	if ( argc >= 2 && strcmp(argv[1], "rows") == 0 ) {
 		size_t n = 0; const ReverseRow* rows = reverseRows(&n);
 		for (size_t i = 0; i != n; ++i)
-			printf("%s %x %d %d %d %u %u %x %u\n", rows[i].symbol, rows[i].signMask, rows[i].authReturn, rows[i].argCount, (int)rows[i].status, rows[i].structArg, rows[i].structWords, rows[i].structSignMask, rows[i].outCodeArg);
+			printf("%s %x %d %d %d %u %u %x %u %u\n", rows[i].symbol, rows[i].signMask, rows[i].authReturn, rows[i].argCount, (int)rows[i].status, rows[i].structArg, rows[i].structWords, rows[i].structSignMask, rows[i].outCodeArg, rows[i].structLastWordVersion);
 		return 0;
 	}
 	// binds each symbol as a plain importer of an arm64e export would, then prints the warnings

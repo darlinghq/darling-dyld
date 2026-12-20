@@ -835,7 +835,7 @@ const char* validateReverseRows(const ReverseRow* rows, size_t count)
 		if ( (r.evidence == nullptr) || (r.evidence[0] == '\0') )
 			return "a row has no evidence";
 		const bool acts = (r.signMask != 0) || r.authReturn || (r.structArg != 0) || (r.outCodeArg != 0);
-		if ( (r.structArg == 0) && ((r.structWords != 0) || (r.structSignMask != 0)) )
+		if ( (r.structArg == 0) && ((r.structWords != 0) || (r.structSignMask != 0) || (r.structLastWordVersion != 0)) )
 			return "a row without a struct argument describes a struct";
 		if ( r.status == AdapterStatus::Unsupported ) {
 			if ( acts )
@@ -861,6 +861,8 @@ const char* validateReverseRows(const ReverseRow* rows, size_t count)
 				return "a struct argument is out of range";
 			if ( (r.structWords == 0) || (r.structWords > 8) || (r.structSignMask == 0) || ((r.structSignMask >> r.structWords) != 0) )
 				return "a struct has no words, more than eight, or a sign mask outside them";
+			if ( (r.structLastWordVersion != 0) && (r.structWords < 2) )
+				return "a versioned struct has no word besides its version";
 			if ( (r.signMask >> (r.structArg - 1)) & 1 )
 				return "the struct argument is also in the sign mask";
 		}
@@ -910,11 +912,15 @@ static uint64_t callReverseRow(uint64_t* regs, const ReverseRow* row, uint64_t r
 	uint64_t a[8];
 	memcpy(a, regs, sizeof(a));
 	signReverseArguments(a, row, real, isEntry);
-	uint64_t calleeStruct[8];
+	uint64_t calleeStruct[8] = {};
 	if ( (row->structArg != 0) && (a[row->structArg - 1] != 0) ) {
 		// a plain memcpy: the callee reads the same struct itself, so a pointer that cannot be read faults there anyway
-		memcpy(calleeStruct, (const void*)a[row->structArg - 1], row->structWords * sizeof(uint64_t));
-		for (unsigned i = 0; i != row->structWords; ++i) {
+		const uint64_t* callerStruct = (const uint64_t*)a[row->structArg - 1];
+		// an older caller's struct ends before the word its version does not have yet: reading it would read past its end
+		const bool shortStruct = (row->structLastWordVersion != 0) && (callerStruct[0] < row->structLastWordVersion);
+		const unsigned words = shortStruct ? row->structWords - 1u : row->structWords;
+		memcpy(calleeStruct, callerStruct, words * sizeof(uint64_t));
+		for (unsigned i = 0; i != words; ++i) {
 			if ( (row->structSignMask >> i) & 1 )
 				calleeStruct[i] = signPlainCode(calleeStruct[i], isEntry);
 		}

@@ -125,8 +125,8 @@ uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 // libc++abi (a plain image throwing a class through the cache's __cxa_throw: the cache's catch matching calls through plain,
 // unsigned vtables; that needs a design decision, not a row); (b) plain code reading or writing the handler data exports
 // (___cxa_terminate_handler, ___cxa_unexpected_handler, ___cxa_new_handler) directly; (c) dlsym by a plain caller, which returns
-// the raw address; (d) arguments beyond register 8 or on the stack; (e) struct arguments: no row in this table copies a struct
-// (money_get::__do_get, whose deleter lives in one, is an unsupported row); (f) C++ exceptions through a thunk that keeps its
+// the raw address; (d) arguments beyond register 8 or on the stack; (e) structs other than the read-only callback tables the
+// struct rows below copy (money_get::__do_get, whose deleter lives in a struct the callee keeps, is an unsupported row); (f) C++ exceptions through a thunk that keeps its
 // frame during the call. The thunk page has no unwind information, so an unwinder that meets the thunk's frame stops there and
 // calls std::terminate. A row with nothing to do after the call (___cxa_throw, __call_once, the stream manipulators,
 // strstreambuf, register_callback) signs its arguments and branches to the real function with no frame left, so exceptions
@@ -160,6 +160,9 @@ struct ReverseRow {
 	// callee wrote it, the pointer is authenticated and stored back raw; one that does not authenticate stops the process like a
 	// handler result does. 0, 1 and -1 stay as they are.
 	uint8_t			outCodeArg = 0;		// argument number + 1, 0 for none
+	// Nonzero when word 0 is a version and the last word exists only from this version on: an older struct has structWords - 1
+	// words, and its copy reads no further (struct _libc_functions: Darling's version 2 adds atfork_failed after version 1's five).
+	uint8_t			structLastWordVersion = 0;
 	bool			indirectResult = false;	// the function returns a struct through x8 (refused, note (g))
 	bool			fpArgs = false;			// the function takes floating-point or SIMD arguments in v0-v7 (refused, note (g))
 	bool			fpReturn = false;		// the function returns in v0 (only through the tail-call thunk, note (g))
