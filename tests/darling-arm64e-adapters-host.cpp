@@ -90,6 +90,14 @@ static uint64_t signedCodeFrom(uint64_t start, uint64_t modifier)
 			return p;
 }
 static uint64_t codeWithSignature(uint64_t modifier) { return signedCodeFrom(codeAddress(1), modifier); }
+// A code address whose signatures for two modifiers are neither zero nor equal to each other, so that a pointer re-signed
+// for the second modifier can never equal the one made for the first by luck
+static uint64_t codeSignedApart(uint64_t first, uint64_t second)
+{
+	for (uint64_t p = codeAddress(1);; p += 0x40)
+		if ( (oracleSign(p, first) != p) && (oracleSign(p, second) != p) && (oracleSign(p, first) != oracleSign(p, second)) )
+			return p;
+}
 
 // A signed pointer with the lowest bit of its signature field flipped, which cannot authenticate even when the signature
 // was zero. A signature of just that bit would flip to an unsigned pointer, which plain code may pass, so the next bit is
@@ -419,7 +427,7 @@ static void checkBlockCopy()
 
 	// the original's signature is checked first: a corrupted one is not turned into a valid signature for the copy
 	Block bad = original;
-	bad.invoke = (void*)corrupted(oracleSign(plainTarget, (uint64_t)&bad.invoke));
+	bad.invoke = (void*)corrupted(oracleSign(codeSignedApart((uint64_t)&bad.invoke, (uint64_t)&gHeapResult.invoke), (uint64_t)&bad.invoke));
 	gHeapResult = bad;
 	gHeapResult.flags = kHeap;
 	t((uint64_t)&bad, 0, 0, 0, 0, 0, 0, 0);
@@ -427,7 +435,7 @@ static void checkBlockCopy()
 
 	// so is an invoke that was never signed (a block that plain code made)
 	Block unsignedBlock = { nullptr, 0, 0, nullptr, nullptr };
-	unsignedBlock.invoke = (void*)codeWithSignature((uint64_t)&unsignedBlock.invoke);
+	unsignedBlock.invoke = (void*)codeSignedApart((uint64_t)&unsignedBlock.invoke, (uint64_t)&gHeapResult.invoke);
 	gHeapResult = unsignedBlock;
 	gHeapResult.flags = kHeap;
 	t((uint64_t)&unsignedBlock, 0, 0, 0, 0, 0, 0, 0);
