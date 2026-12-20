@@ -891,20 +891,19 @@ void DyldSharedCache::forEachPatchableUseOfExport(uint32_t imageIndex, uint32_t 
 #if (BUILDING_LIBDYLD || BUILDING_DYLD)
 void DyldSharedCache::changeDataConstPermissions(mach_port_t machTask, uint32_t permissions,
                                                  DataConstLogFunc logFunc) const {
-    // forEachRegion reads the main file's mappings only, and a split cache is mapped read-only and never patched yet
-    if ( isSplitCache() )
-        return;
+    if ( (permissions & VM_PROT_WRITE) != 0 )
+        permissions |= VM_PROT_COPY;
 
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     uintptr_t slide = (uintptr_t)this - (uintptr_t)(mappings[0].address);
-
-    if ( (permissions & VM_PROT_WRITE) != 0 )
-        permissions |= VM_PROT_COPY;
 
     forEachRegion(^(const void *, uint64_t vmAddr, uint64_t size,
                     uint32_t initProt, uint32_t maxProt, uint64_t flags) {
         void* content = (void*)(vmAddr + slide);
         if ( ( flags & DYLD_CACHE_MAPPING_CONST_DATA) == 0 )
+            return;
+        // forEachRegion also walks the sub-caches of a split cache; a mapping writable from the start keeps its access
+        if ( isSplitCache() && ((initProt & VM_PROT_WRITE) != 0) )
             return;
         if ( logFunc != nullptr ) {
             logFunc("dyld: marking shared cache range 0x%x permissions: 0x%09lX -> 0x%09lX\n",

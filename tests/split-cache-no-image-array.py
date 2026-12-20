@@ -6,7 +6,7 @@ changeDataConstPermissions and getIndexedImagePath. Synthetic data only, no Appl
 The members are cut out of dyld3/shared-cache/DyldSharedCache.cpp and compiled with the host C++ compiler against a small
 stand-in for the rest of the class, the closure types and the Mach-O analyzer. Blocks need a runtime that the host may not
 have, so the harness supplies the few symbols a block that never escapes uses. For each member the test checks the split
-cache (no image array: nothing is found, nothing is read through a null array, the legacy region walk is not entered) and
+cache (no image array: nothing is found, nothing is read through a null array, a mapping writable from the start is not protected) and
 the same code on a cache that has an image array, so that a guard that blocks too much fails too.
 
 Needs clang (blocks). Usage: python3 -I tests/split-cache-no-image-array.py [checkout]
@@ -124,7 +124,8 @@ int main()
         gRegionWalks = gProtectCalls = 0;
         f.cache()->changeDataConstPermissions(0, 3, nullptr);
         f.cache()->changeDataConstPermissions(0, 1, nullptr);
-        CHECK(gRegionWalks == 0 && gProtectCalls == 0);
+        // forEachRegion walks a split cache's files too; its one mapping is writable from the start, so nothing is protected
+        CHECK(gRegionWalks == 2 && gProtectCalls == 0);
         dyld_cache_image_info* t = (dyld_cache_image_info*)(f.bytes + 0x400);
         t[0].pathFileOffset = 0x800; t[1].pathFileOffset = 0x840;
         strcpy(f.bytes + 0x800, "/usr/lib/a.dylib"); strcpy(f.bytes + 0x840, "/usr/lib/b.dylib");
