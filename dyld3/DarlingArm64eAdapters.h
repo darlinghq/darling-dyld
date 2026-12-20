@@ -133,7 +133,11 @@ uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 // cross it; a row that authenticates its result (set_terminate, set_unexpected, set_new_handler and the getters) keeps its
 // frame, and an exception thrown from the real function through it terminates. Those functions are noexcept or do not throw.
 // (g) A struct returned through x8 or floating-point and SIMD arguments in v0-v7: the thunks save only x0-x7 across the helper
-// call, which may clobber x8 and v0-v7, so the validator refuses a supported row that declares either.
+// call, which may clobber x8 and v0-v7, so the validator refuses a supported row that declares either. A result in v0 or in
+// x0:x1 crosses only the tail-call thunk: the call thunk hands back x0 alone, so a row that needs it (one that authenticates
+// its result) and declares such a result is refused too. dyld validates the table before it binds the first reverse thunk and,
+// when it fails, binds no reverse row and says which row and why. These flags are declared per row by hand: neither the
+// mangled names nor the sweep of Darling's builds checks them.
 struct ReverseRow {
 	const char*		symbol;			// Mach-O name, with the leading underscore
 	uint8_t			signMask;		// bit i: argument i is a code pointer to sign (IA, discriminator 0)
@@ -143,6 +147,8 @@ struct ReverseRow {
 	const char*		evidence;		// never empty
 	bool			indirectResult = false;	// the function returns a struct through x8 (refused, note (g))
 	bool			fpArgs = false;			// the function takes floating-point or SIMD arguments in v0-v7 (refused, note (g))
+	bool			fpReturn = false;		// the function returns in v0 (only through the tail-call thunk, note (g))
+	bool			wideReturn = false;		// the function returns 128 bits in x0:x1 (only through the tail-call thunk, note (g))
 };
 
 // true when `address` may be signed for an arm64e callee: a function entry of a loaded plain image

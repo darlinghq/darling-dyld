@@ -96,6 +96,26 @@ Dir.mktmpdir('rev-adapters') do |dir|
     puts 'SKIP thunk bytes: llvm-mc not found'
   end
 
+  # A table that fails validation binds no reverse row and says once which row and why; a good table binds. The mutant drops
+  # the check from the bind path.
+  rows_text = File.read(File.join(root, 'dyld3/DarlingArm64eReverseRows.inc'))
+  dup = rows_text[/^\t\{ "__ZNSt3__111__call_onceERVmPvPFvS2_E",.*\n/]
+  check('the __call_once row is there to duplicate', !dup.nil?)
+  bad_rows = rows_text.sub(dup) { dup + dup }
+  good_out, = AdapterSupport.run(exe, 'bind', '__ZNSt3__111__call_onceERVmPvPFvS2_E')
+  check('a good table binds a reverse thunk and warns of nothing', good_out == "ADAPTED __ZNSt3__111__call_onceERVmPvPFvS2_E\n", good_out)
+  src = File.read(File.join(root, 'dyld3/DarlingArm64eAdapters.cpp'))
+  gate = "\tif ( !reverseTableIsUsable() )\n\t\treturn target;\n"
+  check('the table check is in the bind path exactly once', src.scan(gate).size == 1)
+  [['as written', src], ['mutant: the bind path does not check the table', src.sub(gate, '')]].each do |name, text|
+    bexe, berr = AdapterSupport.build(root, dir, 'badtable', driver, adapters_text: text, reverse_rows_text: bad_rows)
+    bout, = bexe ? AdapterSupport.run(bexe, 'bind', '__ZNSt3__111__call_onceERVmPvPFvS2_E', '__ZSt13set_terminatePFvvE') : ["build failed: #{berr}", nil]
+    refused = bout.start_with?("RAW __ZNSt3__111__call_onceERVmPvPFvS2_E\nRAW __ZSt13set_terminatePFvvE\n") &&
+              bout.scan(/the reverse table is refused at __ZNSt3__111__call_onceERVmPvPFvS2_E \(a symbol has two reverse rows\); no reverse row is bound/).size == 1
+    check(name == 'as written' ? 'a bad table binds no reverse row and warns once, naming the row and the reason' : "mutation probe killed: #{name}",
+          name == 'as written' ? refused : !refused, bout[0, 300])
+  end
+
   # mutation probes
   adapters = File.read(File.join(root, 'dyld3/DarlingArm64eAdapters.cpp'))
   sign_line = 'regs[i] = AdapterSign::signPointer(regs[i], nullptr, false, 0, 0);'
@@ -125,8 +145,8 @@ Dir.mktmpdir('rev-adapters') do |dir|
     'the thunk does not carry its predicate' => ['putLiteral(&words[18], aux);', 'putLiteral(&words[18], 0);'],
     'the thunk cache ignores the predicate' => ['(sThunks[i].row == row) && (sThunks[i].real == real) && (sThunks[i].aux == aux)', '(sThunks[i].row == row) && (sThunks[i].real == real)'],
     'the reverse path accepts what the forward ring handed out' => ['return ringHolds(sHandedBack, pointer);', 'return ringHolds(sHandedBack, pointer) || ringHolds(sHandedOut, pointer);'],
-    'a plain exporter is adapted' => ["if ( (sMode == AdapterMode::Off) || !targetIsArm64e )\n\t\treturn target;\n\tconst ReverseRow* row", "if ( (sMode == AdapterMode::Off) )\n\t\treturn target;\n\tconst ReverseRow* row"],
-    'the kill switch does nothing in this direction' => ["if ( (sMode == AdapterMode::Off) || !targetIsArm64e )\n\t\treturn target;\n\tconst ReverseRow* row", "if ( !targetIsArm64e )\n\t\treturn target;\n\tconst ReverseRow* row"],
+    'a plain exporter is adapted' => ["if ( (sMode == AdapterMode::Off) || !targetIsArm64e )\n\t\treturn target;\n\tif ( !reverseTableIsUsable() )", "if ( (sMode == AdapterMode::Off) )\n\t\treturn target;\n\tif ( !reverseTableIsUsable() )"],
+    'the kill switch does nothing in this direction' => ["if ( (sMode == AdapterMode::Off) || !targetIsArm64e )\n\t\treturn target;\n\tif ( !reverseTableIsUsable() )", "if ( !targetIsArm64e )\n\t\treturn target;\n\tif ( !reverseTableIsUsable() )"],
     'an unsupported row is bound as if supported' => ["if ( row->status == AdapterStatus::Unsupported ) {\n\t\tdyld::warn(\"arm64e adapters: %s is bound by a plain image", "if ( false ) {\n\t\tdyld::warn(\"arm64e adapters: %s is bound by a plain image"],
     'report mode is always on in this direction' => [/if \( sMode == AdapterMode::Report \)\s+reportMissingRow\(symbol, "a plain image"/, 'reportMissingRow(symbol, "a plain image"'],
     'a thunk page of this direction is left writable' => ['PROT_READ | PROT_EXEC) == 0', 'PROT_READ | PROT_WRITE | PROT_EXEC) == 0'],
@@ -137,6 +157,9 @@ Dir.mktmpdir('rev-adapters') do |dir|
     'the validator accepts a row that returns through x8 or takes FP arguments' => ['if ( r.indirectResult || r.fpArgs )', 'if ( false )'],
     'the validator checks only the x8 result' => ['if ( r.indirectResult || r.fpArgs )', 'if ( r.indirectResult )'],
     'the validator checks only the FP arguments' => ['if ( r.indirectResult || r.fpArgs )', 'if ( r.fpArgs )'],
+    'the validator accepts a call-thunk row with a v0 or x0:x1 result' => ['if ( (r.fpReturn || r.wideReturn) && !reverseRowIsTailCall(&r) )', 'if ( false )'],
+    'the validator checks only the v0 result' => ['if ( (r.fpReturn || r.wideReturn) && !reverseRowIsTailCall(&r) )', 'if ( r.fpReturn && !reverseRowIsTailCall(&r) )'],
+    'the validator refuses a tail-call row with a v0 or x0:x1 result' => ['if ( (r.fpReturn || r.wideReturn) && !reverseRowIsTailCall(&r) )', 'if ( r.fpReturn || r.wideReturn )'],
     'the validator accepts a row that does nothing' => ["\t\tif ( !acts )\n\t\t\treturn \"a row does nothing\";\n\t\tif ( r.argCount > 8 )", "\t\tif ( r.argCount > 8 )"],
     'the validator accepts an unsupported row with an action' => ["\t\t\tif ( acts )\n\t\t\t\treturn \"a row without an adapter has an action\";\n\t\t\tcontinue;\n\t\t}\n\t\tif ( r.status == AdapterStatus::HandledElsewhere )", "\t\t\tcontinue;\n\t\t}\n\t\tif ( r.status == AdapterStatus::HandledElsewhere )"],
     'every row keeps its thunk frame during the call' => ["static bool reverseRowIsTailCall(const ReverseRow* row)\n{\n\treturn !row->authReturn;", "static bool reverseRowIsTailCall(const ReverseRow* row)\n{\n\treturn false && !row->authReturn;"],

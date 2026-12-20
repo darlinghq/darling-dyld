@@ -121,6 +121,17 @@ static void checkTable()
 	ReverseRow plainFp[1] = { { "_a", 0, false, 1, AdapterStatus::Unsupported, "e" } };
 	plainFp[0].fpArgs = true;
 	CHECK(validateReverseRows(plainFp, 1) == nullptr, "an unsupported row (no thunk) that takes floating-point arguments was refused");
+	// a result in v0 or x0:x1 comes back only through the tail-call thunk; the call thunk returns x0 alone
+	ReverseRow callFp[1] = { { "_a", 0, true, 0, AdapterStatus::Probed, "e" } };
+	callFp[0].fpReturn = true;
+	CHECK(validateReverseRows(callFp, 1) != nullptr, "a call-thunk row with a v0 result was accepted");
+	ReverseRow callWide[1] = { { "_a", 0, true, 0, AdapterStatus::Probed, "e" } };
+	callWide[0].wideReturn = true;
+	CHECK(validateReverseRows(callWide, 1) != nullptr, "a call-thunk row with an x0:x1 result was accepted");
+	ReverseRow tailFp[1] = { { "_a", 1, false, 1, AdapterStatus::Probed, "e" } };
+	tailFp[0].fpReturn = true;
+	tailFp[0].wideReturn = true;
+	CHECK(validateReverseRows(tailFp, 1) == nullptr, "a tail-call row with a v0 or x0:x1 result was refused");
 }
 
 static void checkSetHandler()
@@ -470,6 +481,13 @@ int main(int argc, char** argv)
 		size_t n = 0; const ReverseRow* rows = reverseRows(&n);
 		for (size_t i = 0; i != n; ++i)
 			printf("%s %x %d %d %d\n", rows[i].symbol, rows[i].signMask, rows[i].authReturn, rows[i].argCount, (int)rows[i].status);
+		return 0;
+	}
+	// binds each symbol as a plain importer of an arm64e export would, then prints the warnings
+	if ( argc >= 3 && strcmp(argv[1], "bind") == 0 ) {
+		for (int i = 2; i != argc; ++i)
+			printf("%s %s\n", reverseAdaptedTarget(argv[i], (uint64_t)&fakeCallee, true, &isEntry) == (uint64_t)&fakeCallee ? "RAW" : "ADAPTED", argv[i]);
+		printf("%s", gWarnings.c_str());
 		return 0;
 	}
 	if ( argc >= 3 && strcmp(argv[1], "reverse-thunk") == 0 ) {

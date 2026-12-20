@@ -843,6 +843,8 @@ const char* validateReverseRows(const ReverseRow* rows, size_t count)
 			return "the opposite direction has no HandledElsewhere rows";
 		if ( r.indirectResult || r.fpArgs )
 			return "a reverse thunk does not keep x8 or v0-v7 across its helper call";
+		if ( (r.fpReturn || r.wideReturn) && !reverseRowIsTailCall(&r) )
+			return "the call thunk returns only x0, so a result in v0 or x0:x1 needs a row that tail-calls";
 		if ( !acts )
 			return "a row does nothing";
 		if ( r.argCount > 8 )
@@ -893,9 +895,32 @@ static uint64_t callReverseRow(uint64_t* regs, const ReverseRow* row, uint64_t r
 	return result;
 }
 
+// The table is validated once, before the first reverse thunk is bound. A table that fails binds no reverse row at all, and
+// one warning names the first bad row and the reason; the process goes on with the raw targets.
+static bool reverseTableIsUsable()
+{
+	static enum { Unchecked, Usable, Refused } sState = Unchecked;
+	if ( sState == Unchecked ) {
+		size_t count = 0;
+		const ReverseRow* rows = reverseRows(&count);
+		const char* error = validateReverseRows(rows, count);
+		sState = (error == nullptr) ? Usable : Refused;
+		if ( error != nullptr ) {
+			size_t bad = 1;
+			while ( (bad < count) && (validateReverseRows(rows, bad) == nullptr) )
+				++bad;
+			const char* symbol = rows[bad - 1].symbol;
+			dyld::warn("arm64e adapters: the reverse table is refused at %s (%s); no reverse row is bound\n", (symbol != nullptr) ? symbol : "a row with no symbol", error);
+		}
+	}
+	return sState == Usable;
+}
+
 uint64_t reverseAdaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e, FunctionEntryPredicate isEntry)
 {
 	if ( (sMode == AdapterMode::Off) || !targetIsArm64e )
+		return target;
+	if ( !reverseTableIsUsable() )
 		return target;
 	const ReverseRow* row = findReverseRow(symbol);
 	if ( row == nullptr ) {
