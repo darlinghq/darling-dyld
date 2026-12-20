@@ -1176,7 +1176,21 @@ static void checkOldActionSigning()
 	oldWritten = plainOld;
 	act(17, (uint64_t)&installB, (uint64_t)&old, 0, 0, 0, 0, 0);
 	CHECK(old.handler == plainOld, "old action: a handler that only the ring accepted was signed (0x%llx)", (unsigned long long)old.handler);
+
+	// a query (no act) installs nothing, so it keeps the record: the handler arm64e code installed comes back signed from
+	// the query and from the signal() after it
+	Fn8 sig = thunkFor("_signal");
+	oldWritten = 0;
+	act(16, (uint64_t)&installA, 0, 0, 0, 0, 0, 0);
+	oldWritten = plainA;
+	old.handler = 0;
+	act(16, 0, (uint64_t)&old, 0, 0, 0, 0, 0);
+	CHECK(old.handler != plainA && oracleAuth(old.handler, 0) == plainA, "old action: a query returned the installed handler unsigned (0x%llx)", (unsigned long long)old.handler);
 	gHook = nullptr;
+	gFakeResult = plainA;
+	const uint64_t back = sig(16, handlerB, 0, 0, 0, 0, 0, 0);
+	CHECK(back != plainA && oracleAuth(back, 0) == plainA, "old action: a query cleared the record, signal() returned the handler unsigned (0x%llx)", (unsigned long long)back);
+	gFakeResult = 0;
 }
 
 static void checkSigaction()

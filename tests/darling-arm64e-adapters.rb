@@ -194,6 +194,7 @@ Dir.mktmpdir('darling-arm64e-adapters-') do |dir|
     'sigaction copies the old action out after a failed call' => ['if ( (row->structArg != 0) && ((int)result == 0) ) {', 'if ( row->structArg != 0 ) {'],
     'the old action is signed whatever it is' => ['if ( wasInstalledHere(sig, oldCopy[0]) )', 'if ( true )'],
     'the old action is never signed' => ['if ( wasInstalledHere(sig, oldCopy[0]) )', 'if ( false )'],
+    'a sigaction query (no act) clears the installed handler' => ['if ( actCopied )', 'if ( true )'],
     'the handed out ring keeps one entry' => ['__atomic_fetch_add(&sHandedOutNext, 1, __ATOMIC_RELAXED) % kHandedOutCount', '0'],
     'the signal number is the whole register' => ['return (int32_t)reg;', 'return (reg >> 32) ? 0 : (int32_t)reg;'],
     'the last signal number is out of range' => ['(sig < kSignalCount)', '(sig <= kSignalCount)'],
