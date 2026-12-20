@@ -31,6 +31,7 @@ struct BlockLiteral {
 	void*		descriptor;
 };
 static_assert(sizeof(BlockLiteral) == 32, "block literal layout");
+static const int32_t kBlockSmallDescriptor = 1 << 22;
 static const int32_t kBlockNeedsFree = 1 << 24;
 static const int32_t kBlockHasCopyDispose = 1 << 25;
 static const int32_t kBlockIsGlobal  = 1 << 28;
@@ -41,6 +42,13 @@ static inline uint64_t stripCode(uint64_t pointer)
 {
 	uint64_t stripped;
 	__asm__("mov x17, %1\n\t.inst 0xDAC143F1\n\tmov %0, x17" : "=r"(stripped) : "r"(pointer) : "x17");	// xpaci x17
+	return stripped;
+}
+
+static inline uint64_t stripData(uint64_t pointer)
+{
+	uint64_t stripped;
+	__asm__("mov x17, %1\n\t.inst 0xDAC147F1\n\tmov %0, x17" : "=r"(stripped) : "r"(pointer) : "x17");	// xpacd x17
 	return stripped;
 }
 
@@ -56,6 +64,16 @@ static inline uint64_t authenticateIA(uint64_t pointer, uint64_t modifier)
 static inline bool authenticated(uint64_t result)
 {
 	return result == stripCode(result);
+}
+
+// AUTDA: a small block descriptor's pointer is signed with key DA and blend(&descriptor, 0xC0BB) (libclosure's
+// _Block_get_descriptor), which signPointer(..., true, kDescriptorDiscriminator, 2) makes
+static const uint16_t kDescriptorDiscriminator = 0xC0BB;
+static inline uint64_t authenticateDA(uint64_t pointer, uint64_t modifier)
+{
+	uint64_t result;
+	__asm__("mov x17, %1\n\tmov x16, %2\n\t.inst 0xDAC11A11\n\tmov %0, x17" : "=r"(result) : "r"(pointer), "r"(modifier) : "x16", "x17");	// autda x17, x16
+	return result;
 }
 
 static inline bool isSpecialHandler(uint64_t value)
@@ -258,7 +276,8 @@ static uint64_t emitThunk(const AdapterRow* row, uint64_t real)
 
 // ------------------------------------------------------------------------------------------ the call thunk's work
 
-// The mirror of a global block: its literal can be read-only, so plain code gets a copy with the invoke authenticated.
+// The mirror of a global block: its literal can be read-only, so plain code gets a copy with the invoke authenticated
+// and the descriptor pointer stripped.
 // Global blocks are never freed, so the mirrors are kept, one per block address, and refreshed on every use.
 struct Mirror { const BlockLiteral* original; BlockLiteral* copy; };
 static Mirror sMirrors[256];
@@ -285,6 +304,7 @@ static BlockLiteral* mirrorOfGlobalBlock(const BlockLiteral* block, uint64_t pla
 	}
 	*copy = *block;
 	copy->invoke = (void*)plainInvoke;
+	copy->descriptor = (void*)stripData((uint64_t)block->descriptor);
 	__sync_lock_release(&sMirrorLock);
 	return copy;
 }
@@ -324,6 +344,39 @@ static void refuseBlock(const AdapterRow* row, const char* what)
 	__builtin_trap();
 }
 
+// Only an arm64e image signs a block's invoke, its descriptor pointer and its helpers. A block that plain code made
+// (Foundation's completion handlers) has none of them signed, and plain code can call it as it is. An invoke whose signature
+// happens to be zero looks unsigned, so a block also counts as arm64e-made when its descriptor pointer carries signature
+// bits (data key; an arm64e small descriptor always has them) or, in the classic layout, when its copy helper does. A small
+// descriptor's helpers are relative offsets, which carry no signature, so its copy field is not read.
+struct BlockDescriptorWithHelpers { uint64_t reserved; uint64_t size; uint64_t copy; uint64_t dispose; };
+static bool blockMadeByArm64e(const BlockLiteral* block)
+{
+	if ( stripCode((uint64_t)block->invoke) != (uint64_t)block->invoke )
+		return true;
+	const uint64_t descriptor = (uint64_t)block->descriptor;
+	if ( stripData(descriptor) != descriptor )
+		return true;
+	if ( ((block->flags & kBlockHasCopyDispose) == 0) || (descriptor == 0) || (block->flags & kBlockSmallDescriptor) )
+		return false;
+	const uint64_t copyHelper = ((const BlockDescriptorWithHelpers*)descriptor)->copy;
+	return stripCode(copyHelper) != copyHelper;
+}
+
+// Plain libclosure reads the descriptor pointer as it is (no ptrauth: _Block_get_descriptor), in either layout, so plain
+// code gets it stripped. The arm64e Block_copy keeps a classic descriptor pointer as it is in the copy and re-signs a
+// small one for the copy's address after authenticating it; this does the same for what the plain Block_copy made.
+static uint64_t descriptorOfCopy(const BlockLiteral* original, uint64_t descriptor, BlockLiteral* copy)
+{
+	if ( (original->flags & kBlockSmallDescriptor) == 0 )
+		return descriptor;
+	const uint64_t modifier = ((uint64_t)&original->descriptor & 0x0000FFFFFFFFFFFFULL) | ((uint64_t)kDescriptorDiscriminator << 48);
+	const uint64_t plain = authenticateDA(descriptor, modifier);
+	if ( plain != stripData(plain) )
+		return plain;	// failed: unusable, as the invoke of a block that fails authentication
+	return AdapterSign::signPointer(plain, &copy->descriptor, true, kDescriptorDiscriminator, 2);
+}
+
 typedef uint64_t (*Call8)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
@@ -338,23 +391,31 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 	// An address-diversified invoke is authenticated with the address of its own field. A stack block that the callee
 	// copies or runs before it returns gets its signature back afterwards; a heap block stays authenticated, so arm64e
 	// code that calls that same object itself later faults (not shown by the probe: L2 checks 07-09 use stack and global blocks).
-	// A block with copy or dispose helpers is refused, since plain code would call its signed helpers.
+	// A block with copy or dispose helpers is refused, since plain code would call its signed helpers. A block that plain
+	// code made goes through as it is, and an invoke that fails authentication is never written into the caller's block: it
+	// stays signed, so plain code that calls it faults. The descriptor pointer is stripped and restored with the invoke.
 	void** restoreSlot = nullptr;
 	void* restoreValue = nullptr;
-	if ( (row->blockArg != 0) && (a[row->blockArg - 1] != 0) ) {
+	void* restoreDescriptor = nullptr;
+	if ( (row->blockArg != 0) && (a[row->blockArg - 1] != 0) && blockMadeByArm64e((const BlockLiteral*)a[row->blockArg - 1]) ) {
 		BlockLiteral* block = (BlockLiteral*)a[row->blockArg - 1];
+		// refused before any authentication, which with FPAC would stop the process without the message
+		if ( ((block->flags & kBlockIsGlobal) == 0) && (block->flags & kBlockHasCopyDispose) )
+			refuseBlock(row, "a block with copy and dispose helpers");
 		const uint64_t plainInvoke = authenticateIA((uint64_t)block->invoke, (uint64_t)&block->invoke);
 		if ( block->flags & kBlockIsGlobal ) {
 			a[row->blockArg - 1] = (uint64_t)mirrorOfGlobalBlock(block, plainInvoke);
 		}
 		else {
-			if ( block->flags & kBlockHasCopyDispose )
-				refuseBlock(row, "a block with copy and dispose helpers");
-			if ( (block->flags & kBlockNeedsFree) == 0 ) {
-				restoreSlot = &block->invoke;
-				restoreValue = block->invoke;
+			if ( authenticated(plainInvoke) ) {
+				if ( (block->flags & kBlockNeedsFree) == 0 ) {
+					restoreSlot = &block->invoke;
+					restoreValue = block->invoke;
+					restoreDescriptor = block->descriptor;
+				}
+				block->invoke = (void*)plainInvoke;
+				block->descriptor = (void*)stripData((uint64_t)block->descriptor);
 			}
-			block->invoke = (void*)plainInvoke;
 		}
 	}
 
@@ -367,20 +428,40 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 	}
 
 	// Block_copy: the original's signature is checked before anything is signed for the copy
-	uint64_t originalBlock = 0, originalInvoke = 0;
-	if ( (row->ret == ReturnFix::ResignCopiedBlock) && (a[0] != 0) ) {
-		const BlockLiteral* block = (const BlockLiteral*)a[0];
+	uint64_t originalBlock = 0, originalInvoke = 0, originalDescriptor = 0;
+	// (a block that plain code made is copied by the plain Block_copy as it is: nothing is authenticated or signed)
+	if ( (row->ret == ReturnFix::ResignCopiedBlock) && (a[0] != 0) && blockMadeByArm64e((const BlockLiteral*)a[0]) ) {
+		BlockLiteral* block = (BlockLiteral*)a[0];
 		if ( (block->flags & kBlockHasCopyDispose) && ((block->flags & kBlockIsGlobal) == 0) )
 			refuseBlock(row, "a block with copy and dispose helpers");
 		originalBlock = a[0];
 		originalInvoke = authenticateIA((uint64_t)block->invoke, (uint64_t)&block->invoke);
+		// the plain Block_copy reads the descriptor of a stack block only (it retains a heap block, returns a global one)
+		if ( (block->flags & (kBlockIsGlobal | kBlockNeedsFree)) == 0 ) {
+			originalDescriptor = (uint64_t)block->descriptor;
+			block->descriptor = (void*)stripData(originalDescriptor);
+		}
+	}
+	else if ( (row->ret == ReturnFix::ResignCopiedBlock) && (a[0] != 0) ) {
+		// An arm64e block without helpers whose invoke signature at its own address is zero looks plain; its copy still needs
+		// a signature for the copy's address. Signing never faults, and arm64e code holds the copy that Block_copy returns.
+		const BlockLiteral* block = (const BlockLiteral*)a[0];
+		const uint64_t invoke = (uint64_t)block->invoke;
+		if ( ((block->flags & kBlockHasCopyDispose) == 0) && (AdapterSign::signPointer(invoke, (void*)&block->invoke, true, 0, 0) == invoke) ) {
+			originalBlock = a[0];
+			originalInvoke = invoke;
+		}
 	}
 
 	// the handler that signal() replaces is looked up before this call records the new one
 	uint64_t result = ((Call8)real)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
 
-	if ( restoreSlot != nullptr )
+	if ( restoreSlot != nullptr ) {
 		*restoreSlot = restoreValue;
+		((BlockLiteral*)a[row->blockArg - 1])->descriptor = restoreDescriptor;
+	}
+	if ( originalDescriptor != 0 )
+		((BlockLiteral*)originalBlock)->descriptor = (void*)originalDescriptor;
 	if ( row->structArg != 0 ) {
 		// sigaction returned 0: the handler in act is the one installed
 		if ( ((int)result == 0) && (a[row->structArg - 1] != 0) )
@@ -400,6 +481,8 @@ static uint64_t callRow(uint64_t* regs, const AdapterRow* row, uint64_t real)
 			if ( (originalBlock != 0) && (result != 0) && (result != originalBlock) && authenticated(originalInvoke) ) {
 				BlockLiteral* copy = (BlockLiteral*)result;
 				copy->invoke = (void*)AdapterSign::signPointer(originalInvoke, &copy->invoke, true, 0, 0);
+				if ( originalDescriptor != 0 )
+					copy->descriptor = (void*)descriptorOfCopy((const BlockLiteral*)originalBlock, originalDescriptor, copy);
 			}
 			break;
 	}
