@@ -80,6 +80,28 @@ static const uint64_t kSentinel[8] = { 0x1111111111111111, 0x2222222222222222, 0
 
 static uint64_t codeAddress(int n) { return 0x0000000100003000ULL + 0x40 * n; }
 
+// A signature has few bits, so it can be zero (the signed pointer equals the plain one) or equal to the one made with
+// another modifier. Every signed input below is chosen so that neither can happen.
+// The first code address from start whose signature for this modifier is not zero
+static uint64_t signedCodeFrom(uint64_t start, uint64_t modifier)
+{
+	for (uint64_t p = start;; p += 0x40)
+		if ( oracleSign(p, modifier) != p )
+			return p;
+}
+static uint64_t codeWithSignature(uint64_t modifier) { return signedCodeFrom(codeAddress(1), modifier); }
+
+// A signed pointer with the lowest bit of its signature field flipped, which cannot authenticate even when the signature
+// was zero. A signature of just that bit would flip to an unsigned pointer, which plain code may pass, so the next bit is
+// flipped too.
+static uint64_t corrupted(uint64_t signedPointer)
+{
+	const uint64_t field = 0xFF7F000000000000ULL ^ oracleStrip(0xFF7F000000000000ULL);
+	const uint64_t low = field & -field, next = (field & ~low) & -(field & ~low);
+	const uint64_t once = signedPointer ^ low;
+	return (oracleStrip(once) != once) ? once : (once ^ next);
+}
+
 static std::vector<uint64_t> gThunkAddresses;
 static Fn8 thunkFor(const char* symbol)
 {
@@ -97,7 +119,7 @@ static const Block* gGlobalBlock;
 static void makeGlobalBlock()
 {
 	Block* page = (Block*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	*page = { nullptr, kGlobal, 0, (void*)oracleSign(0x0000000100004000ULL, (uint64_t)&page->invoke), nullptr };
+	*page = { nullptr, kGlobal, 0, (void*)oracleSign(signedCodeFrom(0x0000000100004000ULL, (uint64_t)&page->invoke), (uint64_t)&page->invoke), nullptr };
 	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the global block's page stays writable");
 	gGlobalBlock = page;
 }
@@ -107,7 +129,7 @@ static const Block* gReadOnlyHeapBlock;
 static void makeReadOnlyHeapBlock()
 {
 	Block* page = (Block*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	*page = { nullptr, kHeap, 0, (void*)oracleSign(0x0000000100005000ULL, (uint64_t)&page->invoke), nullptr };
+	*page = { nullptr, kHeap, 0, (void*)oracleSign(signedCodeFrom(0x0000000100005000ULL, (uint64_t)&page->invoke), (uint64_t)&page->invoke), nullptr };
 	CHECK(mprotect(page, 4096, PROT_READ) == 0, "the read-only heap block's page stays writable");
 	gReadOnlyHeapBlock = page;
 }
@@ -117,11 +139,15 @@ static void snapshotBlock(const uint64_t* a) { const Block* b = (const Block*)a[
 
 static void checkPacWorks()
 {
-	const uint64_t p = codeAddress(1), s = oracleSign(p, 0);
+	const uint64_t p = codeWithSignature(0), s = oracleSign(p, 0);
 	CHECK(s != p, "this host does not sign (no pointer authentication): the test cannot say anything");
 	CHECK(oracleStrip(s) == p, "oracle strip");
 	CHECK(oracleAuth(s, 0) == p, "oracle auth");
-	CHECK(oracleAuth(s, 1) != p, "oracle auth with the wrong modifier must not give the pointer back");
+	// signatures are short, so another modifier can give the same one; such a pair authenticates by design
+	uint64_t wrong = 1;
+	while ( oracleSign(p, wrong) == s )
+		++wrong;
+	CHECK(oracleAuth(s, wrong) != p, "oracle auth with the wrong modifier must not give the pointer back");
 }
 
 // "r-xp" for the mapping that holds the address, or "unmapped"
@@ -214,20 +240,6 @@ static void checkTable()
 }
 
 // ---------------------------------------------------------------- helpers for the authentication checks
-// The signature bits of a signed pointer: a copy with one of them flipped cannot authenticate
-static uint64_t corrupted(uint64_t signedPointer)
-{
-	const uint64_t bits = signedPointer ^ oracleStrip(signedPointer);
-	return signedPointer ^ (bits & -bits);
-}
-
-// a code address whose signature for this modifier is not zero, so that the unsigned pointer cannot authenticate by luck
-static uint64_t codeWithSignature(uint64_t modifier)
-{
-	for (uint64_t p = codeAddress(1);; p += 0x40)
-		if ( oracleSign(p, modifier) != p )
-			return p;
-}
 
 static bool gFpac;
 static void touch() { }
@@ -328,7 +340,7 @@ static void checkAuthRows()
 static void checkSignal()
 {
 	Fn8 t = thunkFor("_signal");
-	const uint64_t handlerA = oracleSign(codeWithSignature(0), 0), handlerB = oracleSign(codeWithSignature(0) + 0x400, 0);
+	const uint64_t handlerA = oracleSign(codeWithSignature(0), 0), handlerB = oracleSign(signedCodeFrom(codeWithSignature(0) + 0x400, 0), 0);
 	const uint64_t plainA = oracleStrip(handlerA), plainB = oracleStrip(handlerB), other = codeAddress(20);
 
 	// arm64e code installs A over SIG_DFL: the result 0 stays, A is remembered
@@ -382,7 +394,11 @@ static void checkBlockCopy()
 	Fn8 t = thunkFor("__Block_copy");
 	const uint64_t target = codeWithSignature(0);
 	Block original = { nullptr, 0, 0, nullptr, nullptr };
-	original.invoke = (void*)oracleSign(codeWithSignature((uint64_t)&original.invoke), (uint64_t)&original.invoke);
+	// the original's signature must differ from the one the copy gets, or the stale-signature check below says nothing
+	uint64_t originalTarget = codeWithSignature((uint64_t)&original.invoke);
+	while ( oracleSign(originalTarget, (uint64_t)&original.invoke) == oracleSign(originalTarget, (uint64_t)&gHeapResult.invoke) )
+		originalTarget = signedCodeFrom(originalTarget + 0x40, (uint64_t)&original.invoke);
+	original.invoke = (void*)oracleSign(originalTarget, (uint64_t)&original.invoke);
 	const uint64_t plainTarget = oracleStrip((uint64_t)original.invoke);
 	(void)target;
 
@@ -397,7 +413,7 @@ static void checkBlockCopy()
 
 	// the original's signature is checked first: a corrupted one is not turned into a valid signature for the copy
 	Block bad = original;
-	bad.invoke = (void*)corrupted((uint64_t)original.invoke);
+	bad.invoke = (void*)corrupted(oracleSign(plainTarget, (uint64_t)&bad.invoke));
 	gHeapResult = bad;
 	gHeapResult.flags = kHeap;
 	t((uint64_t)&bad, 0, 0, 0, 0, 0, 0, 0);
@@ -443,7 +459,7 @@ static void checkDispatch()
 
 		// a stack block with a corrupted signature reaches the callee unusable and is left as it was
 		Block badStack = stack;
-		badStack.invoke = (void*)corrupted((uint64_t)original);
+		badStack.invoke = (void*)corrupted(oracleSign(target, (uint64_t)&badStack.invoke));
 		void* badOriginal = badStack.invoke;
 		if ( !gFpac ) {
 			t(0x1010, (uint64_t)&badStack, 0, 0, 0, 0, 0, 0);
@@ -509,7 +525,7 @@ static void checkSigaction()
 	}
 	// a failed sigaction installs nothing
 	gHook = [](const uint64_t* a) { if (a[1]) memcpy(&seen, (const void*)a[1], sizeof(seen)); };
-	Act other = { oracleSign(codeWithSignature(0) + 0x800, 0), 0, 0 };
+	Act other = { oracleSign(signedCodeFrom(codeWithSignature(0) + 0x800, 0), 0), 0, 0 };
 	gFakeResult = 0xffffffffULL;
 	t(27, (uint64_t)&other, 0, 0, 0, 0, 0, 0);
 	gHook = nullptr;
