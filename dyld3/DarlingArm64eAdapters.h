@@ -132,6 +132,8 @@ uint64_t adaptedTarget(const char* symbol, uint64_t target, bool targetIsArm64e)
 // strstreambuf, register_callback) signs its arguments and branches to the real function with no frame left, so exceptions
 // cross it; a row that authenticates its result (set_terminate, set_unexpected, set_new_handler and the getters) keeps its
 // frame, and an exception thrown from the real function through it terminates. Those functions are noexcept or do not throw.
+// (g) A struct returned through x8 or floating-point and SIMD arguments in v0-v7: the thunks save only x0-x7 across the helper
+// call, which may clobber x8 and v0-v7, so the validator refuses a supported row that declares either.
 struct ReverseRow {
 	const char*		symbol;			// Mach-O name, with the leading underscore
 	uint8_t			signMask;		// bit i: argument i is a code pointer to sign (IA, discriminator 0)
@@ -139,6 +141,8 @@ struct ReverseRow {
 	uint8_t			argCount;		// register arguments up to the last one the row touches, at most 8; 0 for a getter
 	AdapterStatus	status;			// Probed, ShapeOnly or Unsupported (HandledElsewhere does not exist in this direction)
 	const char*		evidence;		// never empty
+	bool			indirectResult = false;	// the function returns a struct through x8 (refused, note (g))
+	bool			fpArgs = false;			// the function takes floating-point or SIMD arguments in v0-v7 (refused, note (g))
 };
 
 // true when `address` may be signed for an arm64e callee: a function entry of a loaded plain image

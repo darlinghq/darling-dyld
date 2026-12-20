@@ -841,6 +841,8 @@ const char* validateReverseRows(const ReverseRow* rows, size_t count)
 		}
 		if ( r.status == AdapterStatus::HandledElsewhere )
 			return "the opposite direction has no HandledElsewhere rows";
+		if ( r.indirectResult || r.fpArgs )
+			return "a reverse thunk does not keep x8 or v0-v7 across its helper call";
 		if ( !acts )
 			return "a row does nothing";
 		if ( r.argCount > 8 )

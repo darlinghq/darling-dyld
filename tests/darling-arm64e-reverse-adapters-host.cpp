@@ -111,6 +111,16 @@ static void checkTable()
 	CHECK(validateReverseRows(noev, 1) != nullptr, "a row without evidence was accepted");
 	ReverseRow unsupportedActs[1] = { { "_a", 1, false, 1, AdapterStatus::Unsupported, "e" } };
 	CHECK(validateReverseRows(unsupportedActs, 1) != nullptr, "an unsupported row with an action was accepted");
+	// the thunks keep only x0-x7 across the helper call: x8 (a struct result) and v0-v7 (floating-point arguments) are not kept
+	ReverseRow x8[1] = { { "_a", 1, false, 1, AdapterStatus::Probed, "e" } };
+	x8[0].indirectResult = true;
+	CHECK(validateReverseRows(x8, 1) != nullptr, "a row that returns a struct through x8 was accepted");
+	ReverseRow fp[1] = { { "_a", 1, false, 1, AdapterStatus::Probed, "e" } };
+	fp[0].fpArgs = true;
+	CHECK(validateReverseRows(fp, 1) != nullptr, "a row that takes floating-point arguments was accepted");
+	ReverseRow plainFp[1] = { { "_a", 0, false, 1, AdapterStatus::Unsupported, "e" } };
+	plainFp[0].fpArgs = true;
+	CHECK(validateReverseRows(plainFp, 1) == nullptr, "an unsupported row (no thunk) that takes floating-point arguments was refused");
 }
 
 static void checkSetHandler()
