@@ -133,6 +133,8 @@ int main()
   EXPECT(dyld_process_create_for_task(0x777, &kr) == NULL);
   EXPECT(kr == KERN_FAILURE);
   EXPECT(dyld_process_create_for_task(0x777, NULL) == NULL);
+  kr = -1;
+  EXPECT(dyld_process_create_for_task(0, &kr) == NULL && kr == KERN_FAILURE);   // MACH_PORT_NULL (X71)
   dyld_process_t same2 = dyld_process_create_for_task(mach_task_self(), NULL);
   EXPECT(same2 != NULL);
   kr = -1;
