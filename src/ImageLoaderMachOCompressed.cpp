@@ -968,7 +968,7 @@ uintptr_t ImageLoaderMachOCompressed::resolve(const LinkContext& context, const 
 // neither arm64e nor in the shared cache, and its offset from the mach header is one of the image's own LC_FUNCTION_STARTS.
 // dyld's own text is no image in the list (dyld registers dyld::runAllStaticTerminators with atexit, and its callbacks reach
 // other arm64e exports), so an address that is in no image is checked against dyld's own mach header, __dso_handle, and
-// function starts, within the part of the file before its LINKEDIT. dyld is a plain arm64 image; an arm64e one is refused.
+// function starts; those all lie in dyld's text, so no other address matches. dyld is a plain arm64 image; an arm64e one is refused.
 // Metadata only. findImageContainingAddress reads the image list, and the function starts are read from the image's mapped
 // LINKEDIT, both without dyld's lock, like dladdr (see the residual trust in DarlingArm64eAdapters.h).
 static bool darlingAddressIsPlainFunctionEntry(uint64_t address)
@@ -1006,8 +1006,6 @@ static bool darlingAddressIsPlainFunctionEntry(uint64_t address)
 	if ( (begin < layout.linkeditFileOffset) || (end > (uint64_t)layout.linkeditFileOffset + layout.linkeditFileSize) )
 		return false;
 	const uint64_t linkeditStart = layout.linkeditUnslidVMAddr + layout.slide;
-	if ( (image == NULL) && (address >= linkeditStart) )
-		return false;
 	const uint8_t* blob = (const uint8_t*)linkeditStart + (begin - layout.linkeditFileOffset);
 	return dyld3::darling::functionStartsContain(blob, leInfo.functionStarts->datasize, address - (uint64_t)(uintptr_t)ml);
 }
