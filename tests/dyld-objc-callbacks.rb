@@ -942,6 +942,7 @@ D3_REGISTER_SIG = 'void _dyld_objc_register_callbacks(const struct _dyld_objc_ca
 D3_LOOKUP_SIG = 'const mach_header* _dyld_get_dlopen_image_header(void* handle)'
 MUTABLE_SIG = 'static void markImageMutableImpl(void*, uint32_t objcImageIndex)'
 SKIP_SIG = 'static void logObjCSkip(const char* format, const char* path)'
+LATCH_SIG = 'static void latchObjCRuntime(const void* mappedCallback)'
 REGISTERED_SIG = 'static void logObjCRegistered(unsigned version)'
 DELIVERED_SIG = 'static void logObjCDelivered(const char* kind, const char* path, unsigned refsOptimized)'
 
@@ -964,9 +965,13 @@ REGISTER_PRELUDE = <<~'CPP'
   struct Notifiers { void* mapped = nullptr; void* init = nullptr; void* unmapped = nullptr; };
   static Notifiers dyld2Notifiers, dyld3Notifiers;
 
+  struct ImageLoader { bool inSharedCache() const { return false; } };
+
   namespace dyld {
       bool gLogAPIs = false;
       bool gLogObjCNotifications = false;
+      bool gObjCRuntimeIsSharedCache = false;
+      const ImageLoader* findImageContainingAddress(const void*) { return nullptr; }
       void log(const char*, ...) {}
       [[noreturn]] void halt(const char* message) { throw Halted{message}; }
       template <typename M, typename I, typename U>
@@ -981,6 +986,7 @@ REGISTER_PRELUDE = <<~'CPP'
   __D2_SKIP__
   __D2_REGISTERED__
   __D2_DELIVERED__
+  __D2_LATCH__
   __D2_REGISTER__
   }
 
@@ -1105,6 +1111,7 @@ def register_source
     .sub('__D2_SKIP__', function_text(APIS, SKIP_SIG, 'src/dyldAPIs.cpp'))
     .sub('__D2_REGISTERED__', function_text(APIS, REGISTERED_SIG, 'src/dyldAPIs.cpp'))
     .sub('__D2_DELIVERED__', function_text(APIS, DELIVERED_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D2_LATCH__', function_text(APIS, LATCH_SIG, 'src/dyldAPIs.cpp'))
     .sub('__D2_REGISTER__', function_text(APIS, D3_REGISTER_SIG, 'src/dyldAPIs.cpp'))
     .sub('__D3_MUTABLE__', function_text(D3APIS, MUTABLE_SIG, 'dyld3/APIs.cpp'))
     .sub('__D3_SKIP__', function_text(D3APIS, SKIP_SIG, 'dyld3/APIs.cpp'))
