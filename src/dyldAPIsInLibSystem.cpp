@@ -2086,8 +2086,11 @@ dyld_process_t dyld_process_create_for_current_task(void)
 
 dyld_process_t dyld_process_create_for_task(mach_port_t task, kern_return_t* kr)
 {
-    // a caller may hold a read port of its own task, whose name is not mach_task_self(). KERN_FAILURE is what a Mac answers for a
-    // task it cannot read (probe X71: MACH_PORT_NULL and a bogus port); Darling reads no other task
+    // A caller may hold a read port of its own task, whose name is not mach_task_self(). Darling reads no other task.
+    // QUIRK: for a task the caller cannot read (MACH_PORT_NULL, or a port that names no task) the result is NULL and
+    // KERN_FAILURE. dyld_introspection.h is SPI and documents no error codes. Evidence: black-box observation on
+    // macOS 26.7.3 x86_64 (tier 2), the same for programs linked against the 10.13, 11.0 and 26 SDKs.
+    // Test: tests/dyld-introspection.rb (create_for_task with MACH_PORT_NULL and with a bogus port).
     if ( !mach_task_is_self(task) ) {
         if ( kr != nullptr )
             *kr = KERN_FAILURE;
