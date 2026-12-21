@@ -1400,7 +1400,8 @@ struct ExportMemo {
 // regular ones by Apple's dyld when its objc patching does not apply.
 // A class the process's image lacks would stay the cache's class, in an image that is never loaded and whose classes are never
 // registered with objc: the first message aborts with "no class for metaclass" (darlinghq/darling#3437). Those locations become
-// nil (Apple's dyld writes its bad-root marker there instead). A fail-loud stub, which a missing disk import binds to,
+// nil. Nil is Darling's own policy, not observed on macOS: Apple's dyld writes DYLD_BADROOT_MARKER, or 0 for a weak import (Loader.cpp).
+// A fail-loud stub, which a missing disk import binds to,
 // cannot stand in for a class object, and messaging nil is a no-op. The price is that nil fails silently (isKindOfClass:nil is
 // NO, +alloc returns nil). Only the objc class and metaclass symbols are nilled; other kind 8 exports (Swift metadata,
 // __NSConcrete*Block, __xpc_type_*) the process lacks keep the cache's pointer like a missing regular export.

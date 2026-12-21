@@ -2136,7 +2136,8 @@ static void overrideSplitCacheGotSlots()
 					}
 				}
 			}
-			// only until objc has registered: later the other class may be realized already, and a cache image's uses must not move under it
+			// only until objc has registered: map_images remaps class refs once (remapClassRef) and realizing a class links it into its superclass's
+			// subclass list (addSubclass), so a later redirect leaves realized subclasses on the old class; nil is a state objc already has (missing weak class)
 			const bool mayMoveClass = isClass && (sNotifyObjCMapped == nullptr);
 			// lookups run symbol resolvers before the launch binds: the only resolver exports of the Darling images are the ELF bridge
 			// libraries' (wrapgen), whose arm64 resolvers return a lazy trampoline without reading _elfcalls or any bound slot
