@@ -441,8 +441,10 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       // the other siblings change nothing for a stand-in they do not belong to: a second stand-in keeps its own verdicts
       memoCase(m1, m2, m3);
       ImageLoader *other = image("/usr/lib/system/libsystem_kernel.dylib"); other->exports.clear(); sAllImages.push_back(other); sDiskOverridesOfCacheImages.push_back({other, 2});
+      m1->exports["_open"] = 0x9999;                                  // a changed export tells a kept verdict from a new lookup
       overrideSplitCacheGotSlots();
       CHECK(sGotOverrideVerdicts.size() == 2);
+      CHECK(cache.lastAddress["_open"] == 0x1000 && sGotOverrideVerdicts[m1].hits.size() == 2);   // m1's own verdicts survive
       // unloading an image clears every verdict
       cache.applied.clear(); cache.lastAddress.clear(); m1->exports["_open"] = 0x9999;
       removeImageVerdicts();
