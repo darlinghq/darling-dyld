@@ -52,6 +52,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     #include <string>
     #include <vector>
     #include <map>
+    #include <unordered_map>
     #include <set>
     #include <stdexcept>
     extern "C" { void *_NSConcreteStackBlock[32]; void *_NSConcreteGlobalBlock[32];
