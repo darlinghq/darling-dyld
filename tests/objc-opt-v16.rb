@@ -63,13 +63,19 @@ Dir.mktmpdir('objc-opt-v16-') do |dir|
         *(uint32_t*)(buf + 0)  = 15;    // version
         *(int32_t*)(buf + 8)   = 64;    // selopt offset
         *(int32_t*)(buf + 32)  = 256;   // would be the v16 class table offset
+        *(int32_t*)(buf + 36)  = 320;   // would be the v16 protocol table offset
+        *(int32_t*)(buf + 40)  = 384;   // would be the v16 relative method list base offset
         objc_opt::objc_opt_t* opt = (objc_opt::objc_opt_t*)buf;
         assert(opt->selopt() == NULL);
         assert(((const objc_opt::objc_opt_t*)opt)->selopt() == NULL);
         assert(opt->classOpt() == NULL);
+        assert(opt->protocolOpt() == NULL);
+        assert(opt->relativeMethodListsBaseAddress() == NULL);
         *(uint32_t*)(buf + 0) = 16;
         assert((const uint8_t*)opt->selopt() == buf + 64);
         assert((const uint8_t*)opt->classOpt() == buf + 256);
+        assert((const uint8_t*)opt->protocolOpt() == buf + 320);
+        assert((const uint8_t*)opt->relativeMethodListsBaseAddress() == buf + 384);
     }
 
     // A synthetic class table: capacity 4, mask 3, occupied 3, duplicateCount 7. The duplicate word

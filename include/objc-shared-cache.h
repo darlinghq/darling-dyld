@@ -928,11 +928,13 @@ struct alignas(alignof(void*)) objc_opt_t {
     }
 
     const objc::ProtocolHashTable* protocolOpt() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (largeSharedCachesProtocolOffset == 0) return NULL;
         return (const objc::ProtocolHashTable *)((const uint8_t *)this + largeSharedCachesProtocolOffset);
     }
 
     const void* relativeMethodListsBaseAddress() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (relativeMethodSelectorBaseAddressOffset == 0) return NULL;
         return (const void *)((const uint8_t *)this + relativeMethodSelectorBaseAddressOffset);
     }
