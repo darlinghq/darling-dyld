@@ -116,6 +116,7 @@ extern "C" int __fork();
 #include <algorithm>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 
 #include "dyld2.h"
@@ -1790,6 +1791,18 @@ const std::vector<DiskOverrideOfCacheImage>& diskOverridesOfCacheImages()
 	return sDiskOverridesOfCacheImages;
 }
 
+// What the GOT override found for a stand-in's exports, kept across passes: a pass that brings a new cache client re-enters the exporter, and the
+// cache asks again for every export that client's locations name, each ask walking the export tries of the stand-in and of its re-export siblings.
+// A verdict stays right while the siblings are the same (the exports of the stand-in and of its siblings are fixed, and the first sibling that
+// defines a symbol keeps winning) and no image is unloaded (removeImage clears them: a hit names an address in a loaded image). Objc class names
+// are not kept here: sSplitCacheClassVerdicts has them.
+struct GotOverrideVerdicts {
+	std::vector<const ImageLoader*> siblings;
+	std::unordered_map<const char*, uint64_t> hits;		// keys point into the cache's string table, which stays mapped
+	std::unordered_set<const char*> misses;
+};
+static std::unordered_map<const ImageLoader*, GotOverrideVerdicts> sGotOverrideVerdicts;
+
 //
 // Helper for std::remove_if
 //
@@ -1877,6 +1890,8 @@ void removeImage(ImageLoader* image)
 			break;
 		}
 	}
+
+	sGotOverrideVerdicts.clear();	// a verdict may name an address inside this image
 
 	// a record of a cache image that this image stood in for must not outlive it
 	sDiskOverridesOfCacheImages.erase(std::remove_if(sDiskOverridesOfCacheImages.begin(), sDiskOverridesOfCacheImages.end(),
@@ -2123,6 +2138,10 @@ static void overrideSplitCacheGotSlots()
 		DyldSharedCache::PatchOverrideStats stats;
 		__block std::vector<const ImageLoader*> siblings;
 		__block bool siblingsBuilt = false;
+		// Before libSystem is initialized dyld allocates from a bump allocator that never frees and halts on a block over 200 KB: the launch pass keeps
+		// no verdicts (the saving is in the later dlopen passes)
+		const bool memo = gProcessInfo->libSystemInitialized;
+		GotOverrideVerdicts* verdicts = memo ? &sGotOverrideVerdicts[image] : nullptr;
 		// an exporter that is done is entered again only for the cache images that are new
 		const bool done = (record.cacheImageIndex < sCacheExportersDone.size()) && sCacheExportersDone[record.cacheImageIndex];
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, uint64_t* address) {
@@ -2138,6 +2157,24 @@ static void overrideSplitCacheGotSlots()
 						return verdict->second != 0;
 					}
 				}
+			}
+			if ( memo && !isClass ) {
+				if ( !siblingsBuilt ) {
+					siblings = collectReExportSiblings(image);
+					siblingsBuilt = true;
+					if ( siblings != verdicts->siblings ) {
+						verdicts->hits.clear();
+						verdicts->misses.clear();
+						verdicts->siblings = siblings;
+					}
+				}
+				const auto hit = verdicts->hits.find(symbol);
+				if ( hit != verdicts->hits.end() ) {
+					*address = hit->second;
+					return true;
+				}
+				if ( verdicts->misses.count(symbol) != 0 )
+					return false;
 			}
 			// only until objc has registered: map_images remaps class refs once (remapClassRef) and realizing a class links it into its superclass's
 			// subclass list (addSubclass), so a later redirect leaves realized subclasses on the old class; nil is a state objc already has (missing weak class)
@@ -2156,6 +2193,12 @@ static void overrideSplitCacheGotSlots()
 				resolved = findClassInOtherImages(image, symbol, &foundIn, &found);
 			if ( isClass )
 				sSplitCacheClassVerdicts[record.cacheImageIndex][symbol] = resolved ? found : 0;
+			else if ( memo ) {
+				if ( resolved )
+					verdicts->hits[symbol] = found;
+				else
+					verdicts->misses.insert(symbol);
+			}
 			if ( resolved ) {
 				*address = found;
 				if ( verbose )
