@@ -703,14 +703,14 @@ void throwf(const char* format, ...)
 		_simple_vsprintf(buf, format, list);
 		va_end(list);
 		if ( gLogThrownErrors )
-			log("dyld: error: %s\n", _simple_string(buf));
+			dyld::log("dyld: throw: %s\n", _simple_string(buf));
 		const char*	t = strdup(_simple_string(buf));
 		_simple_sfree(buf);
 		if ( t != NULL )
 			throw t;
 	}
-	if ( gLogThrownErrors )
-		log("dyld: error: throwf, out of memory error\n");
+	if ( gLogThrownErrors && (buf == NULL) )
+		dyld::log("dyld: throw: throwf, out of memory error\n");
 	throw "throwf, out of memory error";
 }
 
