@@ -684,6 +684,188 @@ def build_handle(dir, source, runs = 1)
   run_exe(exe, runs)
 end
 
+# --- _dyld_objc_register_callbacks in the three images, and dyld3's _dyld_get_dlopen_image_header -----
+# The registration functions are cut out of dyld3/APIs.cpp, src/dyldAPIs.cpp and src/dyldAPIsInLibSystem.cpp
+# and run against stubs of the loader state, so dropping the halt on a bad struct, the thunk registration or
+# libdyld's forward to dyld3 changes this run. dyld3's blocks are rewritten to lambdas (the stub is a template).
+D3_REGISTER_SIG = 'void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks* callbacks)'
+D3_LOOKUP_SIG = 'const mach_header* _dyld_get_dlopen_image_header(void* handle)'
+MUTABLE_SIG = 'static void markImageMutableImpl(void*, uint32_t objcImageIndex)'
+
+REGISTER_PRELUDE = <<~'CPP'
+  #include <stddef.h>
+  #include <stdint.h>
+  #include <stdio.h>
+  #include <string.h>
+  #include "DarlingObjCCallbacks.h"
+
+  #define RTLD_NEXT ((void*)-1L)
+  #define RTLD_DEFAULT ((void*)-2L)
+  #define RTLD_SELF ((void*)-3L)
+  #define RTLD_MAIN_ONLY ((void*)-5L)
+  #define DYLD_LOCK_THIS_BLOCK
+  #define __ptrauth_dyld_function_ptr
+  #define log_apis(...) do { } while ( 0 )
+
+  struct Halted { const char* message; };
+  struct Notifiers { void* mapped = nullptr; void* init = nullptr; void* unmapped = nullptr; };
+  static Notifiers dyld2Notifiers, dyld3Notifiers;
+
+  namespace dyld {
+      bool gLogAPIs = false;
+      void log(const char*, ...) {}
+      [[noreturn]] void halt(const char* message) { throw Halted{message}; }
+      template <typename M, typename I, typename U>
+      void registerObjCNotifiers(M m, I i, U u)
+      {
+          dyld2Notifiers = { (void*)m, (void*)i, (void*)u };
+      }
+  }
+
+  namespace dyld2impl {
+  __D2_MUTABLE__
+  __D2_REGISTER__
+  }
+
+  namespace dyld3 {
+      struct alignas(8) MachOLoaded { };
+      struct LoadedImage { };
+      static MachOLoaded mainLoaded, knownLoaded;
+      struct AllImages {
+          const MachOLoaded* mainExecutable() const { return &mainLoaded; }
+          template <typename F> void infoForImageWithLoadAddress(const MachOLoaded* mh, F callback) const
+          {
+              if ( mh == &knownLoaded ) { LoadedImage image; callback(image); }
+          }
+          template <typename M, typename I, typename U>
+          void setObjCNotifiers(M m, I i, U u) { dyld3Notifiers = { (void*)m, (void*)i, (void*)u }; }
+      };
+      static AllImages gAllImages;
+      static void parseDlHandle(void* handle, const MachOLoaded** mh, bool* dontContinue)
+      {
+          *mh = (const MachOLoaded*)((uintptr_t)handle & ~(uintptr_t)3);
+          *dontContinue = false;
+      }
+      [[noreturn]] static void halt(const char* message) { throw Halted{message}; }
+  __D3_MUTABLE__
+  __D3_REGISTER__
+  __D3_LOOKUP__
+  }
+
+  static bool gUseDyld3 = false;
+  static unsigned lookupCalls;
+  static const char* lookedUpName;
+  static void dyld_func_lookup_and_resign(const char* name, void (**address)(const struct _dyld_objc_callbacks*))
+  {
+      ++lookupCalls;
+      lookedUpName = name;
+      *address = dyld2impl::_dyld_objc_register_callbacks;
+  }
+
+  __WRAPPER__
+CPP
+
+REGISTER_DRIVER = <<~'CPP'
+  static int failures;
+  static void expect(const char* what, bool ok)
+  {
+      if ( ok ) { printf("ok %s\n", what); return; }
+      ++failures;
+      printf("FAIL %s\n", what);
+  }
+
+  template <typename F>
+  static const char* haltMessage(F registerIt)
+  {
+      try { registerIt(); } catch ( const Halted& h ) { return h.message; }
+      return nullptr;
+  }
+
+  int main()
+  {
+      _dyld_objc_callbacks_v2 v2 = { 2, nullptr, nullptr, nullptr, nullptr };
+      struct _dyld_objc_callbacks bad = { 5 };
+      const struct _dyld_objc_callbacks* good = reinterpret_cast<const struct _dyld_objc_callbacks*>(&v2);
+      void* mapped = (void*)dyld3::darling::objcMappedThunk;
+      void* init = (void*)dyld3::darling::objcInitThunk;
+      void* unmapped = (void*)dyld3::darling::objcUnmappedThunk;
+
+      expect("dyld2 halts on a bad callbacks struct",
+             haltMessage([&] { dyld2impl::_dyld_objc_register_callbacks(&bad); }) != nullptr);
+      expect("dyld2 halts on a null callbacks struct",
+             haltMessage([&] { dyld2impl::_dyld_objc_register_callbacks(nullptr); }) != nullptr);
+      expect("dyld2 registers nothing for a bad struct", dyld2Notifiers.mapped == nullptr);
+      expect("dyld2 accepts a v2 struct",
+             haltMessage([&] { dyld2impl::_dyld_objc_register_callbacks(good); }) == nullptr);
+      expect("dyld2 registers the three thunks",
+             dyld2Notifiers.mapped == mapped && dyld2Notifiers.init == init && dyld2Notifiers.unmapped == unmapped);
+
+      expect("dyld3 halts on a bad callbacks struct",
+             haltMessage([&] { dyld3::_dyld_objc_register_callbacks(&bad); }) != nullptr);
+      expect("dyld3 registers nothing for a bad struct", dyld3Notifiers.mapped == nullptr);
+      expect("dyld3 accepts a v2 struct",
+             haltMessage([&] { dyld3::_dyld_objc_register_callbacks(good); }) == nullptr);
+      expect("dyld3 registers the three thunks",
+             dyld3Notifiers.mapped == mapped && dyld3Notifiers.init == init && dyld3Notifiers.unmapped == unmapped);
+
+      dyld2Notifiers = Notifiers();
+      dyld3Notifiers = Notifiers();
+      gUseDyld3 = true;
+      _dyld_objc_register_callbacks(good);
+      expect("libdyld forwards a registration to dyld3 when dyld3 drives",
+             dyld3Notifiers.mapped == mapped && dyld2Notifiers.mapped == nullptr && lookupCalls == 0);
+      gUseDyld3 = false;
+      dyld3Notifiers = Notifiers();
+      _dyld_objc_register_callbacks(good);
+      expect("libdyld looks the loader up otherwise",
+             dyld2Notifiers.mapped == mapped && dyld3Notifiers.mapped == nullptr && lookupCalls == 1);
+      expect("the lookup names the SPI",
+             lookedUpName != nullptr && strcmp(lookedUpName, "__dyld_objc_register_callbacks") == 0);
+
+      using dyld3::_dyld_get_dlopen_image_header;
+      expect("dyld3 answers RTLD_MAIN_ONLY with the main executable",
+             (const void*)_dyld_get_dlopen_image_header(RTLD_MAIN_ONLY) == (const void*)&dyld3::mainLoaded);
+      expect("dyld3 answers RTLD_DEFAULT null", _dyld_get_dlopen_image_header(RTLD_DEFAULT) == nullptr);
+      expect("dyld3 answers RTLD_NEXT null", _dyld_get_dlopen_image_header(RTLD_NEXT) == nullptr);
+      expect("dyld3 leaves RTLD_SELF to libdyld", _dyld_get_dlopen_image_header(RTLD_SELF) == nullptr);
+      expect("dyld3 answers a loaded image's header",
+             (const void*)_dyld_get_dlopen_image_header(&dyld3::knownLoaded) == (const void*)&dyld3::knownLoaded);
+      expect("dyld3 answers null for a handle that is not a loaded image",
+             _dyld_get_dlopen_image_header((void*)(uintptr_t)0x12348) == nullptr);
+
+      if ( failures != 0 )
+          return 1;
+      printf("all register cases pass\n");
+      return 0;
+  }
+CPP
+
+def register_source
+  lambdas = ->(text) { text.sub('__block ', '').sub('^(const LoadedImage& foundImage)', '[&](const LoadedImage& foundImage)') }
+  REGISTER_PRELUDE
+    .sub('__D2_MUTABLE__', function_text(APIS, MUTABLE_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D2_REGISTER__', function_text(APIS, D3_REGISTER_SIG, 'src/dyldAPIs.cpp'))
+    .sub('__D3_MUTABLE__', function_text(D3APIS, MUTABLE_SIG, 'dyld3/APIs.cpp'))
+    .sub('__D3_REGISTER__', function_text(D3APIS, D3_REGISTER_SIG, 'dyld3/APIs.cpp'))
+    .sub('__D3_LOOKUP__', lambdas.call(function_text(D3APIS, D3_LOOKUP_SIG, 'dyld3/APIs.cpp')))
+    .sub('__WRAPPER__', function_text(WRAPPERS, D3_REGISTER_SIG, 'src/dyldAPIsInLibSystem.cpp')) + REGISTER_DRIVER
+end
+
+def build_register(dir, source, callbacks_text, block_text)
+  work = File.join(dir, 'register')
+  FileUtils.rm_rf(work)
+  FileUtils.mkdir_p(File.join(work, 'mach-o'))
+  File.write(File.join(work, 'mach-o', 'dyld_priv.h'), SHIM + block_text + "\n")
+  File.write(File.join(work, 'DarlingObjCCallbacks.h'), callbacks_text)
+  File.write(File.join(work, 'test.cpp'), source)
+  exe = File.join(work, 'host')
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O1', '-fblocks', '-Wall', '-Werror', '-I', work,
+                                File.join(work, 'test.cpp'), '-o', exe)
+  return [false, "build failed:\n#{out}"] unless status.success?
+  o, e, st = Open3.capture3('timeout', '20', exe)
+  [st.success?, o + e]
+end
+
 def build_and_run(dir, callbacks_text, block_text, runs = 1)
   work = File.join(dir, 'work')
   FileUtils.rm_rf(work)
@@ -713,6 +895,10 @@ Dir.mktmpdir('dyld-objc-callbacks-') do |dir|
   ok, out = build_handle(dir, handle)
   puts out
   check('dlopen handle replay', ok, out)
+
+  ok, out = build_register(dir, register_source, CALLBACKS, block)
+  puts out
+  check('register and dyld3 handle replay', ok, out)
   next unless RUN_PROBES
 
   probes = [
