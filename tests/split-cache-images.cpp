@@ -37,6 +37,33 @@ template <typename T> static void corruptAndCheck(const DyldSharedCache* cache, 
     }
 }
 
+// Rebuilds the main file's mapping table with n copies of its first entry at a free spot of the header page (the entry at
+// index `moved`, if any, is moved to `address`), returns what the region walk reports, then restores the header.
+static unsigned countWithMainTable(const DyldSharedCache* cache, uint64_t base, uint32_t n, uint32_t moved = ~0u, uint64_t address = 0)
+{
+    const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    uint8_t* header = (uint8_t*)base;
+    if ( mprotect(header, page, PROT_READ | PROT_WRITE) != 0 ) {
+        printf("FAIL cannot write the main header\n");
+        exit(1);
+    }
+    const uint32_t tableOffset = 0x400, savedOffset = *(uint32_t*)(header + 0x138), savedCount = *(uint32_t*)(header + 0x13c);
+    const size_t tableSize = n * 56;
+    std::vector<uint8_t> saved(header + tableOffset, header + tableOffset + tableSize);
+    std::vector<uint8_t> first(header + savedOffset, header + savedOffset + 56);
+    for (uint32_t i = 0; i != n; ++i)
+        memcpy(header + tableOffset + i * 56, first.data(), 56);
+    if ( moved != ~0u )
+        *(uint64_t*)(header + tableOffset + moved * 56) = address;
+    *(uint32_t*)(header + 0x138) = tableOffset;
+    *(uint32_t*)(header + 0x13c) = n;
+    const unsigned count = countRegions(cache);
+    *(uint32_t*)(header + 0x138) = savedOffset;
+    *(uint32_t*)(header + 0x13c) = savedCount;
+    memcpy(header + tableOffset, saved.data(), tableSize);
+    return count;
+}
+
 #define REQUIRE(cond) do { if ( !(cond) ) { printf("FAIL line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
 
 int main(int argc, char** argv)
@@ -106,6 +133,12 @@ int main(int argc, char** argv)
     corruptAndCheck<uint32_t>(cache, base + 0x188, 0x100000, "a sub-cache array far outside the first mapping");
     corruptAndCheck<uint64_t>(cache, base + 0x300 + 16, regionSize, "a sub-cache entry outside the region");
     corruptAndCheck<uint64_t>(cache, base + 0x280 + 16, 0x4000, "a main first mapping not at file offset 0");
+    // the main file's own mappings have to lie in the region as well, and its table may hold 16 entries but not 17
+    REQUIRE(countWithMainTable(cache, base, 2) == 4);
+    REQUIRE(countWithMainTable(cache, base, 2, 1, base + regionSize) == 0);
+    REQUIRE(countWithMainTable(cache, base, 16) == 18);
+    REQUIRE(countWithMainTable(cache, base, 17) == 0);
+    REQUIRE(countRegions(cache) == 3);
     // more sub-caches than the walk allows, all of them well formed (entries pointing back at the main header)
     {
         uint8_t* entries = (uint8_t*)(base + 0x300);
