@@ -21,10 +21,10 @@ runtime_h = open(f"{root}/dyld3/SharedCacheRuntime.h").read()
 cache_src = open(f"{root}/dyld3/shared-cache/DyldSharedCache.cpp").read()
 
 reservation = re.search(r"^class DarlingCacheReservation \{.*?^\};", runtime, re.S | re.M)
-mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif // DARLING$)", runtime, re.S | re.M)
+mapper = re.search(r"^struct SplitCacheFiles \{.*?(?=^#endif // DARLING$)", runtime, re.S | re.M)
 stats = re.search(r"^struct SplitCacheMapStats \{.*?^\};", runtime_h, re.S | re.M)
 auth_mode = re.search(r"^enum SplitCacheAuthMode \{.*?^\};", runtime_h, re.S | re.M)
-helpers = re.search(r"^static const uint32_t kMaxSplitSubCaches.*?^static bool splitCacheTables\(.*?^\}", cache_src, re.S | re.M)
+helpers = re.search(r"^static const uint64_t kMinMappingSize.*?^static bool splitCacheTables\(.*?^\}", cache_src, re.S | re.M)
 functions = [re.search(rf"^[^\n]*\bDyldSharedCache::{name}\(.*?^\}}", cache_src, re.S | re.M)
              for name in ("imageTable", "isSplitCache", "forEachRegion", "mappedSize", "getCodeSignAddress")]
 if not (reservation and mapper and stats and auth_mode and helpers and all(functions)):
@@ -86,10 +86,11 @@ def check(ok, what):
     failures += not ok
 
 
-def run_test(tmp, base):
-    fixture = f"{tmp}/cache-at-{base}"
-    subprocess.run([sys.executable, "-I", f"{root}/tests/gen-split-cache-fixture.py", fixture, "--base", base], check=True, capture_output=True)
-    return subprocess.run([f"{tmp}/test", fixture], capture_output=True, text=True)
+def run_test(tmp, base, variant="valid"):
+    fixture = f"{tmp}/cache-at-{base}-{variant}"
+    subprocess.run([sys.executable, "-I", f"{root}/tests/gen-split-cache-fixture.py", fixture, "--base", base, "--variant", variant],
+                   check=True, capture_output=True)
+    return subprocess.run([f"{tmp}/test", fixture] + ([] if variant == "valid" else [variant]), capture_output=True, text=True)
 
 
 with tempfile.TemporaryDirectory(prefix="split-cache-images-") as tmp:
@@ -101,6 +102,8 @@ with tempfile.TemporaryDirectory(prefix="split-cache-images-") as tmp:
     for base in ("0x180000000", "0x1c0000000"):
         out = run_test(tmp, base)
         check(out.returncode == 0 and out.stdout.endswith("RESULT ok\n"), f"images and regions of the cache at {base} ({out.stdout.strip()[-200:] or out.stderr.strip()[-200:]})")
+    out = run_test(tmp, "0x180000000", "data_second_mapping")
+    check(out.returncode == 0 and out.stdout.endswith("RESULT ok\n"), f"a later mapping outside the region ({out.stdout.strip()[-200:] or out.stderr.strip()[-200:]})")
 
 if failures:
     print(f"FAILED: {failures}")

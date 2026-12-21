@@ -17,7 +17,7 @@ static unsigned countRegions(const DyldSharedCache* cache)
 }
 
 // Overwrites a word of a mapped header (private pages), checks that the region walk gives up, then restores it.
-template <typename T> static void corruptAndCheck(const DyldSharedCache* cache, uint64_t address, T value, const char* what)
+template <typename T> static void corruptAndCheck(const DyldSharedCache* cache, uint64_t address, T value, const char* what, unsigned regions = 3)
 {
     const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
     if ( mprotect((void*)(address & ~(page - 1)), page, PROT_READ | PROT_WRITE) != 0 ) {
@@ -31,7 +31,7 @@ template <typename T> static void corruptAndCheck(const DyldSharedCache* cache, 
         exit(1);
     }
     *(T*)address = saved;
-    if ( countRegions(cache) != 3 ) {
+    if ( countRegions(cache) != regions ) {
         printf("FAIL the region walk did not recover after %s\n", what);
         exit(1);
     }
@@ -41,7 +41,7 @@ template <typename T> static void corruptAndCheck(const DyldSharedCache* cache, 
 
 int main(int argc, char** argv)
 {
-    REQUIRE(argc == 2);
+    REQUIRE(argc == 2 || argc == 3);
     const std::string dir = argv[1];
     FILE* manifest = fopen((dir + "/manifest.txt").c_str(), "r");
     REQUIRE(manifest != nullptr);
@@ -62,6 +62,15 @@ int main(int argc, char** argv)
     REQUIRE(mapSplitCachePrivate((dir + "/cache").c_str(), false, &result, &stats, kSplitCacheAuthLeaveAlone));
     const DyldSharedCache* cache = result.loadAddress;
     REQUIRE((uint64_t)cache == base);
+
+    // a later mapping of a file has to lie inside the cache's region too (the cache of the data_second_mapping variant)
+    if ( argc == 3 ) {
+        REQUIRE(countRegions(cache) == 4);
+        corruptAndCheck<uint64_t>(cache, base + 0x10000 + 0x280 + 56, base + regionSize, "a later mapping outside the region", 4);
+        corruptAndCheck<uint64_t>(cache, base + 0x10000 + 0x280 + 56, base - 0x4000, "a later mapping before the region", 4);
+        printf("RESULT ok\n");
+        return 0;
+    }
 
     // images: the table a split cache has is the one at imagesOffsetSplit
     uint32_t tableCount = 0;
