@@ -63,6 +63,30 @@ check('both images register the old-shape thunks',
 check('libdyld answers RTLD_SELF before dispatching to the loader',
       WRAPPERS.match?(/if \( handle == RTLD_SELF \)\s*\n\s*return _dyld_get_image_header_containing_address\(__builtin_return_address\(0\)\);/))
 
+# --- the ppc dyld is built by GCC (no Blocks): none of the dyld4 callback machinery may reach it -----
+# src/dyldAPIs.cpp is in system_loader_ppc_sources. Its includes are dropped and the conditionals resolved
+# the way the ppc build sees them (-D__ppc__), then no callback name may remain; the callbacks header's
+# include is kept as a marker token.
+PPC_HIDDEN = %w[DarlingObjCCallbacksIncluded objcCallbackState _dyld_objc_register_callbacks markImageMutableImpl objcMappedThunk]
+def preprocessed(text, ppc)
+  Dir.mktmpdir('dyld-ppc-view-') do |dir|
+    src = File.join(dir, 'dyldAPIs.cpp')
+    marked = text.gsub(/^[ \t]*#[ \t]*include "DarlingObjCCallbacks\.h"/, 'DarlingObjCCallbacksIncluded')
+    File.write(src, marked.gsub(/^[ \t]*#[ \t]*include\b.*$/, ''))
+    out, status = Open3.capture2e('g++', '-E', '-P', '-x', 'c++', '-std=gnu++17', '-DDARLING', *(ppc ? ['-D__ppc__=1'] : []), src)
+    abort "preprocessing failed:\n#{out}" unless status.success?
+    out
+  end
+end
+non_ppc = preprocessed(APIS, false)
+check('the non-ppc view carries the callback machinery', PPC_HIDDEN.all? { |name| non_ppc.include?(name) })
+ppc = preprocessed(APIS, true)
+check('the ppc view of dyldAPIs.cpp carries none of the dyld4 callback names',
+      PPC_HIDDEN.none? { |name| ppc.include?(name) }, PPC_HIDDEN.select { |name| ppc.include?(name) }.inspect)
+unguarded = APIS.gsub(/^#if (defined\(DARLING\) && )?!__ppc__( \/\/ the (ppc dyld is built by GCC|dyld4 callbacks hand libobjc).*)?$/, '#if 1')
+check('the ppc check sees the machinery when the guards are removed',
+      PPC_HIDDEN.any? { |name| preprocessed(unguarded, true).include?(name) })
+
 # --- the structs the host driver declares the callbacks with --------------------------------------
 BLOCK_START = '// >>> Darling dyld4 objc callbacks'
 BLOCK_STOP = '// <<< Darling dyld4 objc callbacks'
@@ -101,7 +125,8 @@ DRIVER = <<~'CPP'
       printf("FAIL %s\n", what);
   }
 
-  // A CPU that implements pointer authentication makes xpaci clear the top 16 bits; elsewhere it is a HINT.
+  // A CPU that implements pointer authentication makes xpaci clear the top 16 bits; arm64 without it traps,
+  // so only a PAC host runs this on arm64 (other hosts take the header's mask fallback).
   static bool pacHost()
   {
       const uint64_t probe = 0x12340000FFFFFFFFull;
