@@ -259,6 +259,7 @@ public:
 
     //
     // Iterates over each of the three regions in the cache
+    // A split cache has to be mapped whole (as mapSplitCachePrivate does): the sub-cache headers are read at their VM offsets.
     //
     void                forEachRegion(void (^handler)(const void* content, uint64_t vmAddr, uint64_t size,
                                                       uint32_t initProt, uint32_t maxProt, uint64_t flags)) const;

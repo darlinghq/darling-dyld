@@ -50,6 +50,7 @@
 #include "ClosureFileSystemPhysical.h"
 #include "DyldSharedCache.h"
 #include "dyld_cache_ranges.h"
+#include "dyld_cache_split.h"
 #include "Trie.hpp"
 #include "StringUtils.h"
 
@@ -232,7 +233,7 @@ const T DyldSharedCache::getAddrField(uint64_t addr) const {
 
 uint64_t DyldSharedCache::getCodeSignAddress() const
 {
-    // The main file lists only its own mappings; the address after the last sub-cache is the end of the region.
+    // A split cache's files each have their own signature; this returns the end of the whole region.
     if ( dyld_cache_header_is_split(header) )
         return header.sharedRegionStart + header.sharedRegionSize;
     auto mappings = (const dyld_cache_mapping_info*)((uint8_t*)this + header.mappingOffset);
@@ -243,8 +244,6 @@ uint64_t DyldSharedCache::getCodeSignAddress() const
 // the files' headers (the main header at the cache address, a sub-cache's at its cacheVMOffset). Every table
 // has to lie inside its header's first mapping, which has to start at the header: if any does not, there is
 // no usable answer and false is returned.
-static const uint32_t kMaxSplitSubCaches = 32;       // as in the mapper
-static const uint32_t kMaxSplitFileMappings = 20;    // as for the legacy table in forEachRegion; the mapper accepts fewer
 static const uint64_t kMinMappingSize = 0x1000;      // a header's first table entry is read before its size is known
 
 static bool splitFileMappingTable(const dyld_cache_header* header, uint64_t firstAddress,
@@ -252,7 +251,7 @@ static bool splitFileMappingTable(const dyld_cache_header* header, uint64_t firs
 {
     const uint64_t offset = header->mappingWithSlideOffset;
     *count = header->mappingWithSlideCount;
-    if ( (*count == 0) || (*count > kMaxSplitFileMappings) || (offset % alignof(dyld_cache_mapping_and_slide_info) != 0)
+    if ( (*count == 0) || (*count > kDyldSplitMaxFileMappings) || (offset % alignof(dyld_cache_mapping_and_slide_info) != 0)
       || !dyld_cache_range_contains(0, kMinMappingSize, offset, sizeof(dyld_cache_mapping_and_slide_info)) )
         return false;
     *table = (const dyld_cache_mapping_and_slide_info*)((const char*)header + offset);
@@ -265,7 +264,7 @@ static bool splitCacheTables(const DyldSharedCache* cache, const dyld_cache_mapp
 {
     const dyld_cache_header& main = cache->header;
     const uint32_t subCaches = main.subCacheArrayCount;
-    if ( !splitFileMappingTable(&main, main.sharedRegionStart, &tables[0], &counts[0]) || (subCaches > kMaxSplitSubCaches)
+    if ( !splitFileMappingTable(&main, main.sharedRegionStart, &tables[0], &counts[0]) || (subCaches > kDyldSplitMaxSubCaches)
       || (main.subCacheArrayOffset % alignof(dyld_subcache_entry) != 0)
       || !dyld_cache_range_contains(0, tables[0][0].size, main.subCacheArrayOffset, uint64_t(subCaches) * sizeof(dyld_subcache_entry)) )
         return false;
@@ -276,6 +275,13 @@ static bool splitCacheTables(const DyldSharedCache* cache, const dyld_cache_mapp
         const dyld_cache_header* header = (const dyld_cache_header*)((const char*)cache + entries[i].cacheVMOffset);
         if ( !splitFileMappingTable(header, main.sharedRegionStart + entries[i].cacheVMOffset, &tables[i + 1], &counts[i + 1]) )
             return false;
+    }
+    // every mapping of every file has to lie in the region, checked before the first one is reported
+    for (uint32_t f = 0; f != subCaches + 1; ++f) {
+        for (uint32_t i = 0; i != counts[f]; ++i) {
+            if ( !dyld_cache_range_contains(main.sharedRegionStart, main.sharedRegionSize, tables[f][i].address, tables[f][i].size) )
+                return false;
+        }
     }
     *files = subCaches + 1;
     return true;
@@ -316,8 +322,8 @@ void DyldSharedCache::forEachRegion(void (^handler)(const void* content, uint64_
     } else {
         if ( dyld_cache_header_is_split(header) ) {
             // Sub-cache files are mapped at their VM address, so their content is found there, not at a file offset.
-            const dyld_cache_mapping_and_slide_info* tables[kMaxSplitSubCaches + 1];
-            uint32_t counts[kMaxSplitSubCaches + 1];
+            const dyld_cache_mapping_and_slide_info* tables[kDyldSplitMaxSubCaches + 1];
+            uint32_t counts[kDyldSplitMaxSubCaches + 1];
             uint32_t files;
             if ( !splitCacheTables(this, tables, counts, &files) )
                 return;

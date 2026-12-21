@@ -1179,10 +1179,6 @@ static bool mapCachePrivate(const SharedCacheOptions& options, SharedCacheLoadIn
 #if defined(DARLING)
 // Maps a split cache (main file + sub-caches) privately at its preferred address and rebases its v5 entries: plain
 // ones become pointers, authenticated ones are signed with this process's own keys (or left in on-disk form).
-static const uint32_t kDyldSplitMaxFileMappings = 16;
-static const uint32_t kDyldSplitMaxMappings     = 64;
-static const uint32_t kDyldSplitMaxSubCaches    = 32;
-
 struct SplitCacheFiles {
     int         fds[kDyldSplitMaxSubCaches + 1];
     uint32_t    count = 0;

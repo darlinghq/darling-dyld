@@ -1492,12 +1492,8 @@ int dyld_shared_cache_find_iterate_text(const uuid_t cacheUuid, const char* extr
         return -1;
 
     // get base address of cache
-    __block uint64_t cacheUnslidBaseAddress = 0;
-    sharedCache->forEachRegion(^(const void *content, uint64_t vmAddr, uint64_t size,
-                                 uint32_t initProt, uint32_t maxProt, uint64_t flags) {
-        if ( cacheUnslidBaseAddress == 0 )
-            cacheUnslidBaseAddress = vmAddr;
-    });
+    // (only the start of the file is mapped here, which is not enough to walk the regions of a split cache)
+    const uint64_t cacheUnslidBaseAddress = sharedCache->unslidLoadAddress();
 
     // iterate all images
     sharedCache->forEachImageTextSegment(^(uint64_t loadAddressUnslid, uint64_t textSegmentSize, const uuid_t dylibUUID, const char* installName, bool& stop) {
