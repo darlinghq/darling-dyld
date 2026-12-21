@@ -696,20 +696,23 @@ const char* mkstringf(const char* format, ...)
 
 void throwf(const char* format, ...) 
 {
+	bool logged = false;
 	_SIMPLE_STRING buf = _simple_salloc();
 	if ( buf != NULL ) {
 		va_list	list;
 		va_start(list, format);
 		_simple_vsprintf(buf, format, list);
 		va_end(list);
-		if ( gLogThrownErrors )
+		if ( gLogThrownErrors ) {
 			dyld::log("dyld: throw: %s\n", _simple_string(buf));
+			logged = true;
+		}
 		const char*	t = strdup(_simple_string(buf));
 		_simple_sfree(buf);
 		if ( t != NULL )
 			throw t;
 	}
-	if ( gLogThrownErrors && (buf == NULL) )
+	if ( gLogThrownErrors && !logged )
 		dyld::log("dyld: throw: throwf, out of memory error\n");
 	throw "throwf, out of memory error";
 }
