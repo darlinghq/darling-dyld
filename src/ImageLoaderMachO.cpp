@@ -62,6 +62,7 @@ extern "C" void __darling_maxprot_record(unsigned long addr, unsigned long len, 
 #endif
 
 #include "ImageLoaderMachO.h"
+#include "HostPageMapping.h"
 #if __ppc__
 #include "dyld2ppc.h"
 #else
@@ -1058,6 +1059,20 @@ void ImageLoaderMachO::UnmapSegments()
 {
 	// usually unmap image when done
 	if ( ! this->leaveMapped() && (this->getState() >= dyld_image_state_mapped) ) {
+		if ( fHostPageLength != 0 ) {
+			// mapped by mapSegments() as one anonymous range of host pages: per-segment munmap() at 4K would fail or hit a neighbour
+			if ( munmap((void*)fHostPageBase, fHostPageLength) != 0 ) {
+				dyld::log("dyld: munmap() of 0x%08lX, size 0x%08lX failed, errno=%d, for %s\n", fHostPageBase, fHostPageLength, errno, getPath());
+				return;
+			}
+			for(unsigned int i=0; i < fSegmentsCount; ++i) {
+				--ImageLoader::fgTotalSegmentsMapped;
+				ImageLoader::fgTotalBytesMapped -= segSize(i);
+			}
+			fHostPageBase = 0;
+			fHostPageLength = 0;
+			return;
+		}
 		// unmap TEXT segment last because it contains load command being inspected
 		unsigned int textSegmentIndex = 0;
 		for(unsigned int i=0; i < fSegmentsCount; ++i) {
@@ -2694,6 +2709,30 @@ bool ImageLoaderMachO::reserveAddressRange(uintptr_t start, size_t length)
 	return true;
 }
 
+// The host's page size for dyldMapSegmentsOnHostPages(), or 0 when it cannot be established. It is measured against the kernel
+// (dyldMeasureHostPageSize) and not read from vm_page_size or host_page_size(): in a ppc guest on a 16K host vm_page_size reads
+// 4096, so the gate saw every 4K-granular segment as aligned and the whole fix never ran. A success is cached for the process;
+// a failure is not (a later image retries) and is logged once, with the new path left off so the original mmap reports.
+static uint64_t hostPageSizeForMapping(int fd, uint64_t fileLen, const ImageLoader::LinkContext& context, const char* path)
+{
+	static uint64_t sSize = 0;
+	static unsigned sProbes = 0;
+	static bool sLoggedFailure = false;
+	if ( sSize == 0 ) {
+		int reason = 0;
+		sSize = dyldMeasureHostPageSize(fd, fileLen, &xmmap, &sProbes, &reason);
+		if ( (sSize == 0) && !sLoggedFailure ) {
+			sLoggedFailure = true;
+			dyld::log("dyld: cannot measure the host page size for %s after %u mmap() offset probes (%s); "
+					  "segments that are not host-page-aligned will fail to map\n", path, sProbes,
+					  (reason == 0) ? "file too short to tell" : (reason == EINVAL) ? "every offset up to 256 KiB refused" : strerror(reason));
+		}
+	}
+	if ( context.verboseMapping && (sSize != 0) )
+		dyld::log("dyld: host page size %llu measured by mmap() file-offset probes (%u candidates tried from 4096) for %s\n", (unsigned long long)sSize, sProbes, path);
+	return sSize;
+}
+
 void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInFat, uint64_t fileLen, const LinkContext& context)
 {
 	uint64_t extra_allocation_size = 0;
@@ -2727,6 +2766,51 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 	if ( context.verboseMapping )
 		dyld::log("dyld: Speculatively read offset=0x%08llX, len=0x%08llX, path=%s\n", offsetInFat, lenInFat, this->getPath());
 
+	// the protection each segment is mapped with
+	auto segmentProtection = [this](unsigned int i) -> int {
+		int protection = 0;
+		if ( !segUnaccessible(i) ) {
+			if ( segExecutable(i) )
+				protection   |= PROT_EXEC;
+			if ( segReadable(i) )
+				protection   |= PROT_READ;
+			if ( segWriteable(i) ) {
+				protection   |= PROT_WRITE;
+				// rdar://problem/22525618 force __LINKEDIT to always be mapped read-only
+				if ( strcmp(segName(i), "__LINKEDIT") == 0 )
+					protection = PROT_READ;
+			}
+		}
+	#if __i386__
+		// initially map __IMPORT segments R/W so dyld can update them
+		if ( segIsReadOnlyImport(i) )
+			protection |= PROT_WRITE;
+	#endif
+		return protection;
+	};
+
+	// The gate: segments whose address or file offset is not a multiple of the host page size cannot be mmap()ed from the
+	// file (a ppc image is 4K-granular, the host may have 16K pages); see HostPageMapping.h. For an image whose segments
+	// are all host-page-aligned (every arm64 and x86_64 image) hostPageSegments stays empty and the loop below is unchanged.
+	std::vector<DyldHostPageSegment> hostPageSegments;
+	uint64_t hostPageSize = 0;
+	{
+		std::vector<DyldHostPageSegment> candidates;
+		for(unsigned int i=0, e=segmentCount(); i < e; ++i) {
+			DyldHostPageSegment seg;
+			seg.name = segName(i);
+			seg.address = segPreferredLoadAddress(i) + slide;
+			seg.vmSize = segSize(i);
+			seg.fileOffset = segFileOffset(i) + offsetInFat;
+			seg.fileSize = segFileSize(i);
+			seg.prot = segmentProtection(i);
+			candidates.push_back(seg);
+		}
+		hostPageSize = hostPageSizeForMapping(fd, fileLen, context, getPath());
+		if ( (hostPageSize != 0) && !candidates.empty() && dyldSegmentsNeedHostPageBacking(&candidates[0], (unsigned)candidates.size(), hostPageSize - 1) )
+			hostPageSegments.swap(candidates);
+	}
+
 	// map in all segments
 	uintptr_t baseAddress = (unsigned long)(-1);
 	uintptr_t endAddress = 0;
@@ -2746,30 +2830,15 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 			mappedMachHeaderAddress = requestedLoadAddress;
 		}
 
-		int protection = 0;
-		if ( !segUnaccessible(i) ) {
-			if ( segExecutable(i) )
-				protection   |= PROT_EXEC;
-			if ( segReadable(i) )
-				protection   |= PROT_READ;
-			if ( segWriteable(i) ) {
-				protection   |= PROT_WRITE;
-				// rdar://problem/22525618 force __LINKEDIT to always be mapped read-only
-				if ( strcmp(segName(i), "__LINKEDIT") == 0 )
-					protection = PROT_READ;
-			}
-		}
-	#if __i386__
-		// initially map __IMPORT segments R/W so dyld can update them
-		if ( segIsReadOnlyImport(i) )
-			protection |= PROT_WRITE;
-	#endif
+		const int protection = segmentProtection(i);
 		// wholly zero-fill segments have nothing to mmap() in
 		if ( size > 0 ) {
 			if ( (fileOffset+size) > fileLen ) {
 				dyld::throwf("truncated mach-o error: segment %s extends to %llu which is past end of file %llu", 
 								segName(i), (uint64_t)(fileOffset+size), fileLen);
 			}
+		}
+		if ( (size > 0) && hostPageSegments.empty() ) {
 			void* loadAddress = xmmap((void*)requestedLoadAddress, size, protection, MAP_FIXED | MAP_PRIVATE, fd, fileOffset);
 			if ( loadAddress == ((void*)(-1)) ) {
 				int mmapErr = errno;
@@ -2790,6 +2859,50 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 		if ( context.verboseMapping )
 			dyld::log("%18s at 0x%08lX->0x%08lX with permissions %c%c%c\n", segName(i), requestedLoadAddress, requestedLoadAddress+size-1,
 				(protection & PROT_READ) ? 'r' : '.',  (protection & PROT_WRITE) ? 'w' : '.',  (protection & PROT_EXEC) ? 'x' : '.' );
+	}
+
+	if ( !hostPageSegments.empty() ) {
+		// the lowest address assignSegmentAddresses() reserved: for an image that can slide, all segments; otherwise every
+		// segment but a __PAGEZERO that has no file bytes at address 0
+		uint64_t reservedLow = UINT64_MAX;
+		for(unsigned int i=0, e=segmentCount(); i < e; ++i) {
+			if ( !segmentsCanSlide() && (strcmp(segName(i), "__PAGEZERO") == 0) && (segFileSize(i) == 0) && (segPreferredLoadAddress(i) == 0) )
+				continue;
+			if ( hostPageSegments[i].address < reservedLow )
+				reservedLow = hostPageSegments[i].address;
+		}
+		// the end of what assignSegmentAddresses reserved: the highest dyld_page_round(address + vmsize) of any segment, in all of
+		// its branches (together, or one range per segment); endAddress above is exactly that
+		const uint64_t reservedHigh = endAddress;
+		DyldHostPageFailure failure;
+		uint64_t mappedBase = 0;
+		uint64_t mappedLength = 0;
+		if ( !dyldMapSegmentsOnHostPages(fd, &hostPageSegments[0], (unsigned)hostPageSegments.size(), hostPageSize, reservedLow, reservedHigh, &xmmap,
+										 &mappedBase, &mappedLength, &failure) ) {
+			if ( failure.kind == kDyldHostPageBelowReservation )
+				dyld::throwf("cannot map '%s': its segments are not host-page-aligned and the %llu-byte host page that holds the lowest one starts at 0x%08llX, "
+					"below the 0x%08llX dyld reserved; backing it would also replace the memory under __PAGEZERO. A non-PIE executable laid out in 4K pages cannot be loaded on this host",
+					getPath(), (unsigned long long)hostPageSize, (unsigned long long)failure.address, (unsigned long long)failure.reservedLow);
+			if ( failure.kind == kDyldHostPageAboveReservation )
+				dyld::throwf("cannot map '%s': the %llu-byte host pages that hold its segments end at 0x%08llX, above the 0x%08llX dyld reserved (a segment's file size can exceed its vmsize)",
+					getPath(), (unsigned long long)hostPageSize, (unsigned long long)failure.address, (unsigned long long)failure.reservedHigh);
+			if ( (failure.kind == kDyldHostPageMmap) && (failure.err == EPERM) )
+				dyld::throwf("mmap() of anonymous memory at address=0x%08llX, size=0x%08llX for '%s' failed with EPERM: for a fixed anonymous mapping this is the host's vm.mmap_min_addr or a security policy on the address range, not code signing",
+					(unsigned long long)failure.address, (unsigned long long)failure.size, getPath());
+			const char* failedSegment = (failure.segment >= 0) ? hostPageSegments[failure.segment].name : "(image)";
+			dyld::throwf("%s errno=%d at address=0x%08llX, size=0x%08llX segment=%s in ImageLoaderMachO::mapSegments() mapping %s onto %llu-byte host pages",
+				failure.step, failure.err, (unsigned long long)failure.address, (unsigned long long)failure.size, failedSegment, getPath(), (unsigned long long)hostPageSize);
+		}
+		fHostPageBase = (uintptr_t)mappedBase;
+		fHostPageLength = (uintptr_t)mappedLength;
+		if ( context.verboseMapping ) {
+			// the union is what is installed, which can be wider than the segment line above says (e.g. __LINKEDIT sharing a page with __DATA)
+			for (uint64_t pg = mappedBase; pg < mappedBase + mappedLength; pg += hostPageSize) {
+				const int prot = dyldHostPageProtection(&hostPageSegments[0], (unsigned)hostPageSegments.size(), pg, hostPageSize);
+				dyld::log("%18s at 0x%08llX->0x%08llX with permissions %c%c%c\n", "host page", (unsigned long long)pg, (unsigned long long)(pg + hostPageSize - 1),
+					(prot & PROT_READ) ? 'r' : '.',  (prot & PROT_WRITE) ? 'w' : '.',  (prot & PROT_EXEC) ? 'x' : '.' );
+			}
+		}
 	}
 
 #if defined(__x86_64__) && !TARGET_OS_SIMULATOR

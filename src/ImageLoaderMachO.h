@@ -267,6 +267,8 @@ protected:
 	const uint8_t*							fMachOData;
 	const uint8_t*							fLinkEditBase; // add any internal "offset" to this to get mapped address
 	uintptr_t								fSlide;
+	uintptr_t								fHostPageBase = 0;	// set when mapSegments() backed the image with one anonymous
+	uintptr_t								fHostPageLength = 0;	// range (HostPageMapping.h), which UnmapSegments() unmaps in one piece
 	uint32_t								fEHFrameSectionOffset;
 	uint32_t								fUnwindInfoSectionOffset;
 	uint32_t								fDylibIDOffset;
