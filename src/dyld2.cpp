@@ -2072,7 +2072,8 @@ static void overrideSplitCacheGotSlots()
 			const ImageLoader* foundIn;
 			uintptr_t found;
 			const bool isClass = (strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0);
-			// only until objc has registered: later the other class may be realized already, and a cache image's uses must not move under it
+			// only until objc has registered: map_images remaps class refs once (remapClassRef) and realizing a class links it into its superclass's
+			// subclass list (addSubclass), so a later redirect leaves realized subclasses on the old class; nil is a state objc already has (missing weak class)
 			const bool mayMoveClass = isClass && (sNotifyObjCMapped == nullptr);
 			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found);
 			if ( !resolved && (!isClass || mayMoveClass) ) {
