@@ -75,13 +75,16 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         if (index == 2 && error) return error;
         applied.insert(index);
         if (index == 4) { s->exports = 1; s->slots = 2; s->unexplained = 2; return nullptr; }
-        for (const char *name : {"_open", "_close", "_nosuchsymbol"}) {
+        std::vector<const char *> names = {"_open", "_close", "_nosuchsymbol"};
+        for (const char *extra : extraNames) names.push_back(extra);
+        for (const char *name : names) {
           uint64_t address = 0; ++s->exports; s->slots += 2;
           if (resolve(name, &address)) { s->patched += 2; lastAddress[name] = address; } else { ++s->missingExports; s->missingSlots += 2; }
         }
         return nullptr;
       }
       mutable std::map<std::string, uint64_t> lastAddress;
+      std::vector<const char *> extraNames;        // more symbols in the exporter's GOT (objc classes)
     };
     struct ImageLoader {
       struct LinkContext { bool verboseMapping = false; };
@@ -121,7 +124,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.extraNames.clear(); sNotifyObjCMapped = nullptr; cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -182,6 +185,19 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       for (const std::string &l : logged) { sawMissing |= l.find("_nosuchsymbol") != std::string::npos && l.find("does not export") != std::string::npos; patchedLines += l.rfind("dyld: patched ", 0) == 0; }
       CHECK(sawMissing && patchedLines == 2 && summaries() == 1);
       gLinkContext.verboseMapping = false;
+
+      // --- an objc class the stand-in lacks is looked for in other images only until objc has registered: then a cache image's uses must not move ---
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      ImageLoader *classDefiner = image("/usr/lib/libdefiner.dylib"); classDefiner->exports["_OBJC_CLASS_$_Moved"] = 0x4000; sAllImages.push_back(classDefiner);
+      cache.extraNames = {"_OBJC_CLASS_$_Moved"};
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress.count("_OBJC_CLASS_$_Moved") && cache.lastAddress["_OBJC_CLASS_$_Moved"] == 0x4000);   // before registration it moves to the definer
+      cache.applied.clear(); cache.lastAddress.clear(); sNotifyObjCMapped = (void *)1;
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress.count("_OBJC_CLASS_$_Moved") == 0 && cache.lastAddress.count("_open") == 1);              // after it the class stays (nil or the cache's)
+      sNotifyObjCMapped = nullptr;
 
       // --- an export that is not in the stand-in is taken from the siblings that its umbrella re-exports (Darling's reallocf is in libsystem_c, not libsystem_malloc) ---
       // the stand-in (cache image 1) lacks _close; libSystem.B re-exports it, a sibling defining _close, and a sibling that does not
