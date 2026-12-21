@@ -1061,14 +1061,16 @@ void ImageLoaderMachO::UnmapSegments()
 	if ( ! this->leaveMapped() && (this->getState() >= dyld_image_state_mapped) ) {
 		if ( fHostPageLength != 0 ) {
 			// mapped by mapSegments() as one anonymous range of host pages: per-segment munmap() at 4K would fail or hit a neighbour
+			// segSize() reads the load commands inside the mapped TEXT, so total the sizes before unmapping it
+			uintptr_t totalSegmentBytes = 0;
+			for(unsigned int i=0; i < fSegmentsCount; ++i)
+				totalSegmentBytes += segSize(i);
 			if ( munmap((void*)fHostPageBase, fHostPageLength) != 0 ) {
 				dyld::log("dyld: munmap() of 0x%08lX, size 0x%08lX failed, errno=%d, for %s\n", fHostPageBase, fHostPageLength, errno, getPath());
 				return;
 			}
-			for(unsigned int i=0; i < fSegmentsCount; ++i) {
-				--ImageLoader::fgTotalSegmentsMapped;
-				ImageLoader::fgTotalBytesMapped -= segSize(i);
-			}
+			ImageLoader::fgTotalSegmentsMapped -= fSegmentsCount;
+			ImageLoader::fgTotalBytesMapped -= totalSegmentBytes;
 			fHostPageBase = 0;
 			fHostPageLength = 0;
 			return;
@@ -2795,8 +2797,7 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 	std::vector<DyldHostPageSegment> hostPageSegments;
 	uint64_t hostPageSize = 0;
 	{
-		std::vector<DyldHostPageSegment> candidates;
-		for(unsigned int i=0, e=segmentCount(); i < e; ++i) {
+		auto fillSegment = [&](unsigned int i) {
 			DyldHostPageSegment seg;
 			seg.name = segName(i);
 			seg.address = segPreferredLoadAddress(i) + slide;
@@ -2804,11 +2805,24 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 			seg.fileOffset = segFileOffset(i) + offsetInFat;
 			seg.fileSize = segFileSize(i);
 			seg.prot = segmentProtection(i);
-			candidates.push_back(seg);
-		}
+			return seg;
+		};
 		hostPageSize = hostPageSizeForMapping(fd, fileLen, context, getPath());
-		if ( (hostPageSize != 0) && !candidates.empty() && dyldSegmentsNeedHostPageBacking(&candidates[0], (unsigned)candidates.size(), hostPageSize - 1) )
-			hostPageSegments.swap(candidates);
+		if ( hostPageSize != 0 ) {
+			// test the alignment over the segments themselves; dyld's allocator never frees, so build the array only when the gate fires
+			bool needed = false;
+			for(unsigned int i=0, e=segmentCount(); i < e; ++i) {
+				DyldHostPageSegment seg = fillSegment(i);
+				if ( dyldSegmentsNeedHostPageBacking(&seg, 1, hostPageSize - 1) ) {
+					needed = true;
+					break;
+				}
+			}
+			if ( needed ) {
+				for(unsigned int i=0, e=segmentCount(); i < e; ++i)
+					hostPageSegments.push_back(fillSegment(i));
+			}
+		}
 	}
 
 	// map in all segments
@@ -2881,7 +2895,7 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 										 &mappedBase, &mappedLength, &failure) ) {
 			if ( failure.kind == kDyldHostPageBelowReservation )
 				dyld::throwf("cannot map '%s': its segments are not host-page-aligned and the %llu-byte host page that holds the lowest one starts at 0x%08llX, "
-					"below the 0x%08llX dyld reserved; backing it would also replace the memory under __PAGEZERO. A non-PIE executable laid out in 4K pages cannot be loaded on this host",
+					"below the 0x%08llX dyld reserved; backing it would replace memory dyld did not reserve for this image",
 					getPath(), (unsigned long long)hostPageSize, (unsigned long long)failure.address, (unsigned long long)failure.reservedLow);
 			if ( failure.kind == kDyldHostPageAboveReservation )
 				dyld::throwf("cannot map '%s': the %llu-byte host pages that hold its segments end at 0x%08llX, above the 0x%08llX dyld reserved (a segment's file size can exceed its vmsize)",
