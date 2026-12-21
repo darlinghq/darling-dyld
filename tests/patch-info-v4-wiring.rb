@@ -302,6 +302,19 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       CHECK(sawMissing && patchedLines == 2 && summaries() == 1);
       gLinkContext.verboseMapping = false;
 
+      // --- an objc class the stand-in lacks is looked for in other images only until objc has registered: then a cache image's uses must not move ---
+      for (int registered = 0; registered < 2; ++registered) {
+        reset(cache); sNotifyObjCMapped = registered ? (void *)1 : nullptr;
+        sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+        shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+        ImageLoader *classDefiner = image("/usr/lib/libdefiner.dylib"); classDefiner->exports["_OBJC_CLASS_$_Moved"] = 0x4000; sAllImages.push_back(classDefiner);
+        cache.extraNames = {"_OBJC_CLASS_$_Moved"};
+        overrideSplitCacheGotSlots();
+        if (registered) CHECK(cache.lastAddress.count("_OBJC_CLASS_$_Moved") == 0 && cache.failedHas("_OBJC_CLASS_$_Moved") && cache.lastAddress.count("_open") == 1);   // the class stays (nil or the cache's)
+        else CHECK(cache.lastAddress["_OBJC_CLASS_$_Moved"] == 0x4000);                                                                                                  // before registration it moves to the definer
+      }
+      sNotifyObjCMapped = nullptr;
+
       // --- an export that is not in the stand-in is taken from the siblings that its umbrella re-exports (Darling's reallocf is in libsystem_c, not libsystem_malloc) ---
       // the stand-in (cache image 1) lacks _close; libSystem.B re-exports it, a sibling defining _close, and a sibling that does not
       auto familyCase = [&](bool umbrellaInCache, ImageLoader *sibling, ImageLoader *other) {
