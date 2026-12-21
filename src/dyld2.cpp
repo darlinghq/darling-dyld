@@ -115,6 +115,7 @@ extern "C" int __fork();
 #include <array>
 #include <algorithm>
 #include <vector>
+#include <unordered_map>
 
 
 #include "dyld2.h"
@@ -2011,8 +2012,8 @@ static std::vector<uint8_t> sReplacedKeepsExports;
 // The first verdict on each objc class of an exporter (address 0: no definer): an exporter is entered again for clients that appear later, and
 // the fallback to another image is gated on objc not having registered, so a second lookup could nil a class that the GOT slots point at.
 // The names point into the cache's string table, which stays mapped and hands out the same pointer for an export every time.
-struct SplitCacheClassVerdict { uint32_t exporter; const char* symbol; uintptr_t address; };
-static std::vector<SplitCacheClassVerdict> sSplitCacheClassVerdicts;
+// Keyed by exporter, then by that pointer (the callback gets the name, not the export index), so a lookup is one hash probe.
+static std::unordered_map<uint32_t, std::unordered_map<const char*, uintptr_t>> sSplitCacheClassVerdicts;
 
 // An export can sit in another library of the libSystem family on Darling than in the cache: Apple's libsystem_malloc
 // exports reallocf, Darling's is in libsystem_c. The stand-in's clients reach both through the umbrella that re-exports
@@ -2172,14 +2173,17 @@ static void overrideSplitCacheGotSlots()
 			uintptr_t found;
 			const bool isClass = (strncmp(symbol, "_OBJC_CLASS_$_", 14) == 0) || (strncmp(symbol, "_OBJC_METACLASS_$_", 18) == 0);
 			if ( isClass ) {
-				for (const SplitCacheClassVerdict& verdict : sSplitCacheClassVerdicts) {
-					if ( (verdict.exporter == record.cacheImageIndex) && (verdict.symbol == symbol) ) {
-						*address = verdict.address;
-						return verdict.address != 0;
+				const auto exporterVerdicts = sSplitCacheClassVerdicts.find(record.cacheImageIndex);
+				if ( exporterVerdicts != sSplitCacheClassVerdicts.end() ) {
+					const auto verdict = exporterVerdicts->second.find(symbol);
+					if ( verdict != exporterVerdicts->second.end() ) {
+						*address = verdict->second;
+						return verdict->second != 0;
 					}
 				}
 			}
-			// only until objc has registered: later the other class may be realized already, and a cache image's uses must not move under it
+			// only until objc has registered: map_images remaps class refs once (remapClassRef) and realizing a class links it into its superclass's
+			// subclass list (addSubclass), so a later redirect leaves realized subclasses on the old class; nil is a state objc already has (missing weak class)
 			const bool mayMoveClass = isClass && (sNotifyObjCMapped == nullptr);
 			// lookups run symbol resolvers before the launch binds: the only resolver exports of the Darling images are the ELF bridge
 			// libraries' (wrapgen), whose arm64 resolvers return a lazy trampoline without reading _elfcalls or any bound slot
@@ -2194,7 +2198,7 @@ static void overrideSplitCacheGotSlots()
 			if ( !resolved && mayMoveClass )
 				resolved = findClassInOtherImages(image, symbol, &foundIn, &found);
 			if ( isClass )
-				sSplitCacheClassVerdicts.push_back({ record.cacheImageIndex, symbol, resolved ? found : 0 });
+				sSplitCacheClassVerdicts[record.cacheImageIndex][symbol] = resolved ? found : 0;
 			if ( resolved ) {
 				*address = found;
 				if ( verbose )
@@ -2241,8 +2245,9 @@ static void overrideSplitCacheGotSlots()
 	if ( (newUnexplained != 0) || (((exporters != 0) || (plainWork != 0)) && verbose) ) {
 		// each class once, however many passes and clients hit it: the verdicts are per exporter and symbol
 		uint64_t nilClasses = 0;
-		for (const SplitCacheClassVerdict& verdict : sSplitCacheClassVerdicts)
-			nilClasses += (verdict.address == 0);
+		for (const auto& exporterVerdicts : sSplitCacheClassVerdicts)
+			for (const auto& verdict : exporterVerdicts.second)
+				nilClasses += (verdict.second == 0);
 		dyld::log("dyld: split cache GOT override: patched=%llu missing=%llu unexplained=%llu nilClasses=%llu plain-patched=%llu plain-missing=%llu plain-unexplained=%llu (locations, but classes for nilClasses; all exporters so far)\n",
 				  (unsigned long long)sSplitCachePatchTotals.patched, (unsigned long long)sSplitCachePatchTotals.missing,
 				  (unsigned long long)sSplitCachePatchTotals.unexplained, (unsigned long long)nilClasses,
