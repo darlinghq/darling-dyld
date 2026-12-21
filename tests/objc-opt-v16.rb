@@ -55,6 +55,23 @@ Dir.mktmpdir('objc-opt-v16-') do |dir|
         assert(sizeof(objc_opt::objc_opt_t) == 48);
     }
 
+    // A version-15 header has a different layout: its offsets must not be read as version 16.
+    static void v15_header_rejected(void)
+    {
+        alignas(8) uint8_t buf[512];
+        memset(buf, 0, sizeof(buf));
+        *(uint32_t*)(buf + 0)  = 15;    // version
+        *(int32_t*)(buf + 8)   = 64;    // selopt offset
+        *(int32_t*)(buf + 32)  = 256;   // would be the v16 class table offset
+        objc_opt::objc_opt_t* opt = (objc_opt::objc_opt_t*)buf;
+        assert(opt->selopt() == NULL);
+        assert(((const objc_opt::objc_opt_t*)opt)->selopt() == NULL);
+        assert(opt->classOpt() == NULL);
+        *(uint32_t*)(buf + 0) = 16;
+        assert((const uint8_t*)opt->selopt() == buf + 64);
+        assert((const uint8_t*)opt->classOpt() == buf + 256);
+    }
+
     // A synthetic class table: capacity 4, mask 3, occupied 3, duplicateCount 7. The duplicate word
     // is placed at the address the layout formula gives, computed here rather than by the header's
     // helpers, so a helper that reads a different address returns zeroes.
@@ -259,6 +276,7 @@ Dir.mktmpdir('objc-opt-v16-') do |dir|
     int main(void)
     {
         v16_offsets();
+        v15_header_rejected();
         base_words();
         class_count();
         real_cache_words();
