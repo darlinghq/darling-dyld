@@ -72,6 +72,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       }
       enum Platform { kPlatformMacOS = 1 };
       struct MachOFile { bool loadableIntoProcess(Platform, const char*) const { return true; } static const char* platformName(Platform) { return "macOS"; } };
+      // The image names sit behind the two image table entries; they hold paths under TMPDIR, so they are PATH_MAX long.
       struct DyldSharedCache {
         struct Header { unsigned formatVersion=2,mappingOffset=0x200,mappingCount=1,imagesOffset=0,imagesCount=0; uint64_t dylibsImageArrayAddr=0,dylibsTrieAddr=1,dylibsTrieSize=1; bool dylibsExpectedOnDisk=false; } header;
         bool split = true;
@@ -79,7 +80,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
         const dyld_cache_image_info* imageTable(uint32_t& count) const { count = header.imagesCount; return (const dyld_cache_image_info*)((const char*)this + header.imagesOffset); }
         // The trie records the canonical names and the aliases of the real cache.
         bool hasImagePath(const char* path, uint32_t& index) const {
-          for (uint32_t i = 0; i != 2; ++i) { if ( !strcmp(path, (const char*)this + header.imagesOffset + sizeof(dyld_cache_image_info) * 2 + 200 * i) ) { index = i; return true; } }
+          for (uint32_t i = 0; i != 2; ++i) { if ( !strcmp(path, (const char*)this + header.imagesOffset + sizeof(dyld_cache_image_info) * 2 + PATH_MAX * i) ) { index = i; return true; } }
           return false;   // the trie lists the canonical names only: no alias of a symlinked directory
         }
         bool hasNonOverridablePath(const char*) const { return false; }
@@ -153,7 +154,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       return newImage(1);
     }
 
-    struct Fixture { DyldSharedCache cache; dyld_cache_image_info images[2]; char names[2][200]; char pad[0x400]; /* the zeroed first mapping that findInSharedCacheImage reads at mappingOffset */ };
+    struct Fixture { DyldSharedCache cache; dyld_cache_image_info images[2]; char names[2][PATH_MAX]; char pad[0x400]; /* the zeroed first mapping that findInSharedCacheImage reads at mappingOffset */ };
     static int failures = 0;
     #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\\n", __LINE__, #cond); ++failures; } } while (0)
 
@@ -207,7 +208,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
         Fixture f = {};
         f.cache.header.imagesOffset = offsetof(Fixture, images); f.cache.header.imagesCount = 2;
         f.cache.header.mappingOffset = offsetof(Fixture, pad) + 0x118;
-        for (int i = 0; i != 2; ++i) { strcpy(f.names[i], names[i].c_str()); f.images[i].address = 0x100000 * (i + 1); f.images[i].pathFileOffset = offsetof(Fixture, names) + 200 * i; }
+        for (int i = 0; i != 2; ++i) { assert(names[i].size() < sizeof(f.names[i])); strcpy(f.names[i], names[i].c_str()); f.images[i].address = 0x100000 * (i + 1); f.images[i].pathFileOffset = offsetof(Fixture, names) + PATH_MAX * i; }
         dyld::sSharedCacheLoadInfo = { &f.cache, 0 };
         build(root);
         static const char* rootList[2]; std::string rootStr = root; rootList[0] = rootStr.c_str(); rootList[1] = nullptr;
