@@ -411,6 +411,7 @@ struct EnvironmentVariables {
 							//	DYLD_PRINT_DOFS					==> gLinkContext.verboseDOF
 							//	DYLD_PRINT_APIS					==> gLogAPIs
 							//	DYLD_PRINT_OBJC_NOTIFICATIONS	==> gLogObjCNotifications (Darling only)
+							//	DYLD_PRINT_ERRORS				==> gLogThrownErrors
 							//	DYLD_IGNORE_PREBINDING			==> gLinkContext.prebindUsage
 							//	DYLD_PREBIND_DEBUG				==> gLinkContext.verbosePrebinding
 							//	DYLD_NEW_LOCAL_SHARED_REGIONS	==> gLinkContext.sharedRegionMode
@@ -492,6 +493,8 @@ ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
 bool								gLogObjCNotifications = false;
 bool								gObjCRuntimeIsSharedCache = false;
+// log each message passed to throwf() before it is thrown, for targets where the exception is never delivered
+static bool						gLogThrownErrors = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
 #endif
@@ -704,17 +707,24 @@ const char* mkstringf(const char* format, ...)
 
 void throwf(const char* format, ...) 
 {
+	bool logged = false;
 	_SIMPLE_STRING buf = _simple_salloc();
 	if ( buf != NULL ) {
 		va_list	list;
 		va_start(list, format);
 		_simple_vsprintf(buf, format, list);
 		va_end(list);
+		if ( gLogThrownErrors ) {
+			dyld::log("dyld: throw: %s\n", _simple_string(buf));
+			logged = true;
+		}
 		const char*	t = strdup(_simple_string(buf));
 		_simple_sfree(buf);
 		if ( t != NULL )
 			throw t;
 	}
+	if ( gLogThrownErrors && !logged )
+		dyld::log("dyld: throw: throwf, out of memory error\n");
 	throw "throwf, out of memory error";
 }
 
@@ -2523,6 +2533,9 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	}
 	else if ( strcmp(key, "DYLD_PRINT_STATISTICS_DETAILS") == 0 ) {
 		sEnv.DYLD_PRINT_STATISTICS_DETAILS = true;
+	}
+	else if ( strcmp(key, "DYLD_PRINT_ERRORS") == 0 ) {
+		gLogThrownErrors = true;
 	}
 	else if ( strcmp(key, "DYLD_PRINT_SEGMENTS") == 0 ) {
 		gLinkContext.verboseMapping = true;
