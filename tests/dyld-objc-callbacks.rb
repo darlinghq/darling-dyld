@@ -1259,7 +1259,7 @@ Dir.mktmpdir('dyld-objc-callbacks-') do |dir|
      'stored = stripSignedPointer(authenticated);', 'stored = signedValue;', true, :callbacks],
     ['mapped signs with the mapped discriminator', '0xd15a', '0xd15b', true, :callbacks],
     ['the invoke is signed against its field',
-     'markImageMutable.invoke = signBlockInvoke((uint64_t)(uintptr_t)markImageMutableInvoke, (uint64_t)(uintptr_t)&markImageMutable.invoke);',
+     'markImageMutable.invoke = (uintptr_t)signBlockInvoke((uint64_t)(uintptr_t)markImageMutableInvoke, (uint64_t)(uintptr_t)&markImageMutable.invoke);',
      'markImageMutable.invoke = (uint64_t)(uintptr_t)markImageMutableInvoke;', true, :callbacks],
     ['the invoke is signed with key IA', '.inst 0xDAC10211', '.inst 0xDAC11211', true, :callbacks],
     ['the batch is not chunked for a v2 runtime', 'mapped2((unsigned)infos.count(), infos.begin());',

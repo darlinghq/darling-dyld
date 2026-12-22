@@ -122,6 +122,8 @@ struct ObjCBlockLayout {
 };
 // Block_literal_1 of the Clang Block ABI: three pointers and two ints, 32 bytes on LP64 and 20 on ILP32.
 static_assert(sizeof(ObjCBlockLayout) == 3 * sizeof(void*) + 2 * sizeof(int32_t), "block literal layout");
+static_assert(offsetof(ObjCBlockLayout, invoke) == 2 * sizeof(void*), "block invoke offset");
+static_assert(offsetof(ObjCBlockLayout, descriptor) == 2 * sizeof(void*) + sizeof(uintptr_t), "block descriptor offset");
 
 typedef void (*ObjCBlockInvoke)(void* block, uint32_t objcImageIndex);
 
