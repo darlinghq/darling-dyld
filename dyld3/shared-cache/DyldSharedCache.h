@@ -380,6 +380,12 @@ public:
     const uint8_t* legacyCacheDataRegionBuffer() const;
 
     //
+    // Returns a pointer to the cache libobjc's __TEXT,__objc_opt_ro section with no version test, and its size
+    // in *sectionSize if given (0 when there is no section)
+    //
+    const uint8_t* objcOptROContent(size_t* sectionSize) const;
+
+    //
     // Returns a pointer to the shared cache optimized Objective-C data structures
     //
     const objc_opt::objc_opt_t* objcOpt() const;
