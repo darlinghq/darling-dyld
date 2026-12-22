@@ -4026,7 +4026,7 @@ static void recordDiskOverrideOfCacheImage(const ImageLoader* image, const dyld3
 #endif
 
 
-// loadPhase0 puts DYLD_ROOT_PATH in front of a path (Darling's prefix) before it reaches loadPhase5load, but a cache
+// loadPhase0 puts the root path (Darling's prefix) in front of a path before it reaches loadPhase5load, but a cache
 // indexes the path without it. Returns path as the cache knows it.
 static const char* pathWithoutRoot(const char* path)
 {
@@ -4595,7 +4595,7 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 // overrides of dyld3/DarlingCacheControl.h on top of it.
 static bool cacheImageIsPinned(const char* rootedPath)
 {
-	// loadPhase0 puts DYLD_ROOT_PATH in front of the path, but a cache indexes the name without it
+	// loadPhase0 puts the root path in front of the path, but a cache indexes the name without it
 	const char* path = pathWithoutRoot(rootedPath);
 	const bool policyPins = dyld3::pathIsPinnedToSharedCache(sSharedCacheLoadInfo, path);
 	dyld3::SharedCacheFindDylibResults found;
