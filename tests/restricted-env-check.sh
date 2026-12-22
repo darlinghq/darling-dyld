@@ -3,6 +3,9 @@
 # SDK: tests/restricted-env-check.sh <empty scratch directory> [compiler flags, e.g. -arch i386]
 # A normal program must honour DYLD_INSERT_LIBRARIES and DYLD_LIBRARY_PATH. A set-user-ID, set-group-ID or
 # __RESTRICT program must not, and the normal program it execs must not inherit the variables. Exit 1 on a difference.
+# macOS differs for the u+s and g+s copies made here: xnu sets P_SUGID only when the file's owner differs from the
+# caller, so a self-owned copy keeps its variables there. Darling's stat reports the caller as the owner, so dyld
+# cannot tell and restricts on the bit alone.
 set -eu
 src=$(cd "$(dirname "$0")" && pwd)/restricted-env-guest.c
 mkdir -p "$1"

@@ -313,6 +313,12 @@ int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
 		(input_flags & (AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG | AMFI_DYLD_INPUT_PROC_HAS_SET_ID_BIT));
 	*output_flags = restricted ? (uint64_t)AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING : allowEverything;
 
+	// as in configureProcessRestrictions, library validation lets a restricted
+	// process use @ paths
+	uint32_t lvFlags = 0;
+	if ( restricted && (csops(0, CS_OPS_STATUS, &lvFlags, sizeof(lvFlags)) == 0) && (lvFlags & CS_REQUIRE_LV) )
+		*output_flags |= AMFI_DYLD_OUTPUT_ALLOW_AT_PATH;
+
 	dserver_system_config_t config;
 	if ( __darling_get_system_config(&config) != 0 )
 		return 0;
@@ -2674,7 +2680,12 @@ static void pruneEnvironmentVariables(const char* envp[], const char*** applep)
 	const char** d = envp;
 	for(const char** s = envp; *s != NULL; s++) {
 		
-	    if ( (strncmp(*s, "DYLD_", 5) != 0) && (strncmp(*s, "LD_LIBRARY_PATH=", 16) != 0) ) {
+		bool remove = (strncmp(*s, "DYLD_", 5) == 0) || (strncmp(*s, "LD_LIBRARY_PATH=", 16) == 0);
+#ifdef DARLING
+		// an unrestricted child's dyld would act on these
+		remove = remove || (strncmp(*s, "DARLING_DYLD_", 13) == 0) || (strncmp(*s, "__DARLING_SYSTEM_ROOT=", 22) == 0);
+#endif
+	    if ( !remove ) {
 			*d++ = *s;
 		}
 		else {
@@ -5475,6 +5486,20 @@ static bool hasRestrictedSegment(const macho_header* mh)
 		
 	return false;
 }
+
+#ifdef DARLING
+// Darling's exec ignores the set-ID bits, so issetugid() is false for such a
+// program and dyld has to look at the file.
+static bool darlingHasSetIDBit(const char* apple[])
+{
+	const char* path = _simple_getenv(apple, "executable_path");
+	if ( path == NULL )
+		path = apple[0];
+	// by path, failing open: the bits grant no privilege in Darling
+	struct stat sb;
+	return (dyld3::stat(path, &sb) == 0) && (sb.st_mode & (S_ISUID | S_ISGID));
+}
+#endif
 #endif
 
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
@@ -5806,7 +5831,7 @@ static void loadInsertedDylib(const char* path)
 }
 
 
-static void configureProcessRestrictions(const macho_header* mainExecutableMH, const char* envp[])
+static void configureProcessRestrictions(const macho_header* mainExecutableMH, const char* envp[], const char* apple[])
 {
 	uint64_t amfiInputFlags = 0;
 #if TARGET_OS_SIMULATOR
@@ -5815,10 +5840,7 @@ static void configureProcessRestrictions(const macho_header* mainExecutableMH, c
 	if ( hasRestrictedSegment(mainExecutableMH) )
 		amfiInputFlags |= AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG;
 #ifdef DARLING
-	// Darling's exec ignores the set-ID bits, so issetugid() is false for such a
-	// program and dyld has to look at the file.
-	struct stat exeStat;
-	if ( (dyld3::stat(sExecPath, &exeStat) == 0) && (exeStat.st_mode & (S_ISUID | S_ISGID)) )
+	if ( darlingHasSetIDBit(apple) )
 		amfiInputFlags |= AMFI_DYLD_INPUT_PROC_HAS_SET_ID_BIT;
 #endif
 #elif TARGET_OS_IPHONE
@@ -6063,6 +6085,10 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 		return "dyld_sim cannot be loaded in a restricted process";
 	if ( issetugid() )
 		return "dyld_sim cannot be loaded in a setuid process";
+#ifdef DARLING
+	if ( darlingHasSetIDBit(apple) )
+		return "dyld_sim cannot be loaded in a setuid process";
+#endif
 	if ( hasRestrictedSegment(mainExecutableMH) )
 		return "dyld_sim cannot be loaded in a restricted process";
 
@@ -7224,7 +7250,7 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 	}
 #endif
 
-    configureProcessRestrictions(mainExecutableMH, envp);
+    configureProcessRestrictions(mainExecutableMH, envp, apple);
 
 	// Check if we should force dyld3.  Note we have to do this outside of the regular env parsing due to AMFI
 	if ( dyld3::internalInstall() ) {

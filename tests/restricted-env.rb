@@ -16,7 +16,10 @@ end
 extracted = [
   extract(source, /^\tenum \{\n\t\tAMFI_DYLD_INPUT.*?AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING = [^\n]*\n\t\};\n/m),
   extract(source, /^int amfi_check_dyld_policy_self\(.*?^\}\n/m),
+  extract(source, /^static bool darlingHasSetIDBit\(.*?^\}\n/m),
   extract(source, /^static void configureProcessRestrictions\(.*?^\}\n/m),
+  # only the refusals at the start of the simulator hand-over
+  extract(source, /^static const char\* useSimulatorDyld\(.*?(?=\t\/\/ get file size of dyld_sim)/m) + "\treturn nullptr;\n}\n",
   extract(source, /^static void pruneEnvironmentVariables\(.*?^\}\n/m),
 ].join("\n")
 
