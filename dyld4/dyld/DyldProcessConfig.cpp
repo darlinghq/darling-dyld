@@ -1929,6 +1929,16 @@ ProcessConfig::PathOverrides::PathOverrides(const Process& process, const Securi
     if ( !cache.cryptexOSPath.empty() )
         this->_cryptexRootPath = cache.cryptexOSPath.data();
 
+#ifdef DARLING
+    // Darling's system root, for a program started before the prefix is the root of the file system
+    // (vchroot): mldr passes it in this private variable, and it applies to every program.
+    if ( _overlayPath == nullptr ) {
+        const char* systemRoot = process.environ("__DARLING_SYSTEM_ROOT");
+        if ( (systemRoot != nullptr) && (systemRoot[0] == '/') && (strcmp(systemRoot, "/") != 0) )
+            _overlayPath = allocator.strdup(systemRoot);
+    }
+#endif // DARLING
+
     // process DYLD_VERSIONED_* env vars
     this->processVersionedPaths(process, syscall, cache, process.platform, *process.archs, allocator);
 #endif // !TARGET_OS_EXCLAVEKIT

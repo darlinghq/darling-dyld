@@ -106,7 +106,12 @@ using lsl::Allocator;
   extern "C" void _secure_runtime_init(void);
 
 #else
+  #ifdef DARLING
+  extern "C" void mach_init(const char* apple[]);
+  extern "C" void sigexc_setup(void);
+  #else
   extern "C" void mach_init();
+  #endif // DARLING
   extern "C" void __guard_setup(const char* apple[]);
   extern "C" void _subsystem_init(const char* apple[]);
 #endif
@@ -1315,7 +1320,12 @@ static void initializeLibc(KernelArgs* kernArgs, void* dyldSharedCache) __attrib
     // initialize secure runtime bits
     _secure_runtime_init();
 #else
+#ifdef DARLING
+    // Darling's mach_init() takes the interface to the host (elf_calls=) from the apple vector
+    mach_init(kernArgs->findApple());
+#else
     mach_init();
+#endif // DARLING
 
     // set up random value for stack canary
     const char** apple = kernArgs->findApple();
@@ -1330,6 +1340,10 @@ static void initializeLibc(KernelArgs* kernArgs, void* dyldSharedCache) __attrib
     MemoryManager::withWritableMemory([&] {
         __guard_setup(apple);
     });
+
+#ifdef DARLING
+    sigexc_setup();
+#endif // DARLING
 
     // setup so that open_with_subsystem() works
     _subsystem_init(apple);
