@@ -1,6 +1,8 @@
-# The layout of a linked dyld4 dyld that the kernel side depends on: LC_UUID, no imports, no initializers,
-# __dyld_start as the entry point, __all_image_info first in __DATA (mldr looks for it there) and every chained
-# rebase inside the image. Each check must also fail on a copy of the input broken for it.
+# The layout of a linked dyld4 dyld that the kernel side depends on: an MH_DYLINKER of the CPU that its entry
+# state is for, segments that do not overlap, __TEXT executable and __DATA writable, LC_UUID, no imports, no
+# initializers, __dyld_start as the entry point, __all_image_info first in __DATA (mldr looks for it there),
+# every chained rebase inside the image and every symbol pointer on a chain. Each check must also fail on a
+# copy of the input broken for it.
 # Usage: ruby tests/dyld4-layout.rb <thin 64-bit dyld>
 
 LC_SYMTAB = 0x2
@@ -10,11 +12,20 @@ LC_SEGMENT_64 = 0x19
 LC_ROUTINES_64 = 0x1a
 LC_UUID = 0x1b
 LC_DYLD_CHAINED_FIXUPS = 0x80000034
+MH_EXECUTE = 0x2
+MH_DYLINKER = 0x7
+CPU_TYPE_X86_64 = 0x01000007
+CPU_TYPE_ARM64 = 0x0100000c
+VM_PROT_WRITE = 0x2
+VM_PROT_EXECUTE = 0x4
+# S_NON_LAZY_SYMBOL_POINTERS, S_LAZY_SYMBOL_POINTERS. Other sections that hold pointers cannot be told from data.
+SYMBOL_POINTER_SECTION_TYPES = [0x6, 0x7].freeze
 INITIALIZER_SECTION_TYPES = [0x9, 0x16].freeze # S_MOD_INIT_FUNC_POINTERS, S_INIT_FUNC_OFFSETS
 PC_REGISTER = { 4 => 16, 6 => 32 }.freeze      # x86_64 rip, arm64 pc in the thread state
+THREAD_FLAVOR = { CPU_TYPE_X86_64 => 4, CPU_TYPE_ARM64 => 6 }.freeze
 
-Segment = Struct.new(:name, :vmaddr, :vmsize, :fileoff, :sections)
-Section = Struct.new(:name, :addr, :flags, :header)
+Segment = Struct.new(:name, :vmaddr, :vmsize, :fileoff, :initprot, :sections, :header)
+Section = Struct.new(:name, :addr, :size, :offset, :flags, :header)
 
 class Image
   attr_reader :data, :commands, :segments
@@ -40,9 +51,9 @@ class Image
   def segment(at)
     sections = Array.new(u32(at + 64)) do |i|
       header = at + 72 + i * 80
-      Section.new(name16(header), u64(header + 32), u32(header + 64), header)
+      Section.new(name16(header), u64(header + 32), u64(header + 40), u32(header + 48), u32(header + 64), header)
     end
-    Segment.new(name16(at + 8), u64(at + 24), u64(at + 32), u64(at + 40), sections)
+    Segment.new(name16(at + 8), u64(at + 24), u64(at + 32), u64(at + 40), u32(at + 60), sections, at)
   end
 
   def symbol(wanted)
@@ -61,6 +72,18 @@ class Image
     at + 16 + register * 8
   end
 
+  def segment_named(name) = segments.find { |s| s.name == name }
+
+  def symbol_pointer_sections
+    segments.flat_map(&:sections).select { |s| SYMBOL_POINTER_SECTION_TYPES.include?(s.flags & 0xff) }
+  end
+
+  # file offset of the count of chain starts, one per segment
+  def chain_starts
+    header = fixups_header
+    header && header + u32(header + 4)
+  end
+
   def fixups_header
     at = commands_of(LC_DYLD_CHAINED_FIXUPS).first
     at && u32(at + 8)
@@ -68,8 +91,7 @@ class Image
 
   # [file offset, pointer format] of every location on a fixup chain
   def fixups
-    header = fixups_header or return []
-    starts = header + u32(header + 4)
+    starts = chain_starts or return []
     Array.new(u32(starts)) do |index|
       relative = u32(starts + 4 + index * 4)
       next [] if relative.zero?
@@ -106,11 +128,44 @@ def rebases_in_range?(image)
 end
 
 def data_sections(image)
-  image.segments.find { |s| s.name == '__DATA' }&.sections.to_a.sort_by(&:addr)
+  image.segment_named('__DATA')&.sections.to_a.sort_by(&:addr)
+end
+
+def segments_disjoint?(image)
+  image.segments.sort_by(&:vmaddr).each_cons(2).all? { |a, b| a.vmaddr + a.vmsize <= b.vmaddr }
+end
+
+def symbol_pointers_fixed_up?(image)
+  chained = image.fixups.to_h { |at, _| [at, true] }
+  sections = image.symbol_pointer_sections
+  !sections.empty? && sections.all? do |section|
+    section.offset.step(section.offset + section.size - 8, 8).all? { |at| image.u64(at).zero? || chained[at] }
+  end
+end
+
+def protection(name, bit)
+  [
+    ->(i) { i.segment_named(name)&.then { |s| s.initprot & bit != 0 } },
+    ->(i, d) { d[i.segment_named(name).header + 60, 4] = [i.segment_named(name).initprot & ~bit].pack('L<') }
+  ]
 end
 
 # name => [check, how to break a copy of the image for it]
 CHECKS = {
+  'is an MH_DYLINKER' => [
+    ->(i) { i.u32(12) == MH_DYLINKER },
+    ->(_, d) { d[12, 4] = [MH_EXECUTE].pack('L<') }
+  ],
+  'has the CPU type of its entry state' => [
+    ->(i) { (at = i.commands_of(LC_UNIXTHREAD).first) && THREAD_FLAVOR[i.u32(4)] == i.u32(at + 8) },
+    ->(i, d) { d[4, 4] = [i.u32(4) == CPU_TYPE_X86_64 ? CPU_TYPE_ARM64 : CPU_TYPE_X86_64].pack('L<') }
+  ],
+  'has no overlapping segments' => [
+    ->(i) { segments_disjoint?(i) },
+    ->(i, d) { d[i.segments[1].header + 24, 8] = [i.segments[0].vmaddr].pack('Q<') }
+  ],
+  'has an executable __TEXT' => protection('__TEXT', VM_PROT_EXECUTE),
+  'has a writable __DATA' => protection('__DATA', VM_PROT_WRITE),
   'has LC_UUID' => [
     ->(i) { !i.commands_of(LC_UUID).empty? },
     ->(i, d) { d[i.commands_of(LC_UUID).first, 4] = [0x7fffffff].pack('L<') }
@@ -137,6 +192,14 @@ CHECKS = {
   'keeps every chained rebase inside the image' => [
     ->(i) { rebases_in_range?(i) },
     ->(i, d) { d[i.fixups.first.first, 5] = "\xff\xff\xff\xff\x0f".b }
+  ],
+  'has every symbol pointer on a chain' => [
+    ->(i) { symbol_pointers_fixed_up?(i) },
+    lambda do |i, d|
+      section = i.symbol_pointer_sections.first
+      index = i.segments.index { |s| s.sections.include?(section) }
+      d[i.chain_starts + 4 + index * 4, 4] = [0].pack('L<')
+    end
   ]
 }.freeze
 
