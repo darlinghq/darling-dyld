@@ -1420,9 +1420,11 @@ ProcessConfig::DyldCache::DyldCache(Process& process, const Security& security, 
 #if TARGET_OS_OSX && BUILDING_DYLD
         isSimHost = process.platform.isSimulator();
 #endif
+#ifndef DARLING // Darling's libraries are not in a shared cache; dyld 852.2 skips it too
         if ( !isSimHost ) {
             syscall.getDyldCache(opts, loadInfo);
         }
+#endif // DARLING
 
         if ( loadInfo.loadAddress != nullptr ) {
 #if TARGET_OS_EXCLAVEKIT
