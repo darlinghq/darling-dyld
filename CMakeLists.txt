@@ -20,6 +20,12 @@ add_compile_options(
 	"$<$<AND:$<OR:$<CONFIG:>,$<CONFIG:Debug>>,$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>>:-O2>"
 )
 
+option(DARLING_DYLD4 "Build dyld and libdyld from dyld4 (dyld-1378) instead of dyld 852.2" OFF)
+if (DARLING_DYLD4)
+	include(dyld4/darling/dyld4.cmake)
+	return()
+endif ()
+
 add_definitions(-nostdinc)
 add_definitions(-D_LIBCPP_NO_EXCEPTIONS=1)
 # dyld has no aligned_alloc(): the libc++ headers must not refer to the aligned operators new and delete

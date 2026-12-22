@@ -1,0 +1,3 @@
+__dyld_start
+_lldb_image_notifier
+_dyld_all_image_infos
