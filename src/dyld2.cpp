@@ -4117,9 +4117,17 @@ static char* realpathMemoizingDir(const char* path, char (&resolved)[PATH_MAX])
 			return realpath(path, resolved);   // the full walk fails the same way
 		canonical = canonicalBuf;
 		if ( sRealpathDirMemoCount < kRealpathDirMemoMax ) {
-			sRealpathDirMemo[sRealpathDirMemoCount].dir = strdup(dir);
-			sRealpathDirMemo[sRealpathDirMemoCount].canonical = strdup(canonicalBuf);
-			++sRealpathDirMemoCount;
+			char* const dirCopy = strdup(dir);
+			char* const canonicalCopy = strdup(canonicalBuf);
+			if ( (dirCopy != NULL) && (canonicalCopy != NULL) ) {
+				sRealpathDirMemo[sRealpathDirMemoCount].dir = dirCopy;
+				sRealpathDirMemo[sRealpathDirMemoCount].canonical = canonicalCopy;
+				++sRealpathDirMemoCount;
+			}
+			else {
+				free(dirCopy);
+				free(canonicalCopy);
+			}
 		}
 	}
 	const size_t canonicalLen = strlen(canonical);

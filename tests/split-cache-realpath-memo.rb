@@ -47,7 +47,8 @@ Dir.mktmpdir('realpath-memo-') do |dir|
         t + "/real/linkleaf", t + "/real/linkdirleaf", t + "/real/dangling", t + "/real/missing", t + "/nodir/missing",
         t + "/real/../real/a", t + "/real/sub/../a", t + "/real/./a", t + "/real/a/", t + "/real/sub", t + "/real/sub/.",
         t + "/real/sub/..", t + "/real//a", t + "/real/a/x", t + "/linkdir/..", "/", "/etc", "/etc/", "//", "/missing-at-root",
-        t + "/loop/a", "relative/path", "", t + "/real/a/..", t + "/linkdir2/a"
+        t + "/loop/a", "relative/path", "", t + "/real/a/..", t + "/linkdir2/a",
+        "/./etc", t + "/rootlink/etc", t + "/rootlink/etc/passwd", t + "/rootlink/missing"
       };
       for (auto& p : paths) same(p);
       for (auto& p : paths) same(p);
@@ -72,7 +73,7 @@ Dir.mktmpdir('realpath-memo-') do |dir|
   t = "#{dir}/tree"
   %w[real/sub many nodir_parent].each { |d| Dir.mkdir("#{t}") unless Dir.exist?(t); system('mkdir', '-p', "#{t}/#{d}") }
   File.write("#{t}/real/a", 'a'); File.write("#{t}/real/b", 'b'); File.write("#{t}/real/sub/c", 'c')
-  File.symlink("#{t}/real", "#{t}/linkdir"); File.symlink('real', "#{t}/linkdir2")
+  File.symlink("#{t}/real", "#{t}/linkdir"); File.symlink('real', "#{t}/linkdir2"); File.symlink('/', "#{t}/rootlink")
   File.symlink('a', "#{t}/real/linkleaf"); File.symlink('sub', "#{t}/real/linkdirleaf")
   File.symlink('nowhere', "#{t}/real/dangling"); File.symlink('loop', "#{t}/loop")
   50.times { |i| File.write("#{t}/many/f#{i}", '') }
