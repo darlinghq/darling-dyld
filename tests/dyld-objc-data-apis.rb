@@ -194,6 +194,7 @@ BEHAVIOUR_DRIVER = <<~'CPP'
     // class table at +0x400 with occupied 3 and 7 duplicates (classCount 10).
     alignas(8) static uint8_t buf[4096];
     memset(buf, 0, sizeof buf);
+    *(uint32_t*)(buf + 0) = 16;         // version
     *(int32_t*)(buf + 12) = 0x100;      // headeropt_ro_offset
     *(int32_t*)(buf + 24) = 0x200;      // headeropt_rw_offset
     *(int32_t*)(buf + 32) = 0x400;      // largeSharedCachesClassOffset

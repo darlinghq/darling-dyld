@@ -956,10 +956,12 @@ struct alignas(alignof(void*)) objc_opt_t {
     int64_t relativeMethodSelectorBaseAddressOffset;    // v16: relative method lists
 
     const objc_selopt_t* selopt() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (selopt_offset == 0) return NULL;
         return (objc_selopt_t *)((uint8_t *)this + selopt_offset);
     }
     objc_selopt_t* selopt() { 
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (selopt_offset == 0) return NULL;
         return (objc_selopt_t *)((uint8_t *)this + selopt_offset);
     }
@@ -990,16 +992,19 @@ struct alignas(alignof(void*)) objc_opt_t {
     }
 
     const objc::ClassHashTable* classOpt() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (largeSharedCachesClassOffset == 0) return NULL;
         return (const objc::ClassHashTable *)((const uint8_t *)this + largeSharedCachesClassOffset);
     }
 
     const objc::ProtocolHashTable* protocolOpt() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (largeSharedCachesProtocolOffset == 0) return NULL;
         return (const objc::ProtocolHashTable *)((const uint8_t *)this + largeSharedCachesProtocolOffset);
     }
 
     const void* relativeMethodListsBaseAddress() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (relativeMethodSelectorBaseAddressOffset == 0) return NULL;
         return (const void *)((const uint8_t *)this + relativeMethodSelectorBaseAddressOffset);
     }
