@@ -69,7 +69,8 @@ static int __darling_get_system_config(dserver_system_config_t* c)
 #define CSR_ALLOW_TASK_FOR_PID 0
 static int csops(int, int, void* flags, size_t)
 {
-	*(uint32_t*)flags = (sEnforceHardened ? CS_RUNTIME : 0) | (sLibraryValidation ? CS_REQUIRE_LV : 0);
+	// Darling reports no CS_REQUIRE_LV for a hardened program
+	*(uint32_t*)flags = sEnforceHardened ? CS_RUNTIME : (sLibraryValidation ? CS_REQUIRE_LV : 0);
 	return 0;
 }
 static int csr_check(int) { return 0; }
@@ -113,7 +114,7 @@ static void check(const char* name, bool restrictSegment, int setugid, mode_t mo
 
 	bool ok;
 	if (restricted) {
-		ok = pruned && gLinkContext.allowAtPaths == libraryValidation && !gLinkContext.allowClassicFallbackPaths
+		ok = pruned && gLinkContext.allowAtPaths == (libraryValidation && !enforceHardened) && !gLinkContext.allowClassicFallbackPaths
 			&& !gLinkContext.allowInsertFailures && gLinkContext.allowInterposing
 			&& !strcmp(envp[0], "HOME=/h") && !strcmp(envp[1], "LAST=1") && envp[2] == nullptr
 			&& apple == &envp[3] && !strcmp(apple[0], "executable_path=/p") && !strcmp(apple[1], "second=2")
