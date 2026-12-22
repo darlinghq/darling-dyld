@@ -49,6 +49,26 @@ if (DARLING_DYLD4)
 	return()
 endif ()
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT CMAKE_CXX_COMPILER_VERSION VERSION_LESS "18")
+	# Apple files that use variable length arrays on purpose; other files keep the warning
+	set_property(SOURCE
+		dyld3/AllImages.cpp
+		dyld3/APIs.cpp
+		dyld3/ClosureBuilder.cpp
+		dyld3/ClosureWriter.cpp
+		dyld3/Loading.cpp
+		dyld3/Logging.cpp
+		dyld3/MachOAnalyzer.cpp
+		dyld3/PathOverrides.cpp
+		src/dyldAPIs.cpp
+		src/dyld_debugger.cpp
+		src/dyld_process_info_notify.cpp
+		src/ImageLoader.cpp
+		src/ImageLoaderMachO.cpp
+		src/ImageLoaderMachOClassic.cpp
+		APPEND PROPERTY COMPILE_OPTIONS -Wno-vla-cxx-extension)
+endif()
+
 add_definitions(-nostdinc)
 add_definitions(-D_LIBCPP_NO_EXCEPTIONS=1)
 # dyld has no aligned_alloc(): the libc++ headers must not refer to the aligned operators new and delete
