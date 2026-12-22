@@ -2446,7 +2446,7 @@ static void forEachObjCName(const char* name,
 	const objc_opt::objc_opt_t* opt = (cache != nullptr) ? cache->objcOpt() : nullptr;
 	if ( opt == nullptr )
 		return;
-	const objc_opt::objc_headeropt_rw_t* images = opt->headeropt_rw();
+	const objc_opt::objc_headeropt_rw_view_t* images = opt->headeropt_rw_view();
 	const uint8_t* cacheBase = (const uint8_t*)cache;
 	// The rw table is cache content, and the split-cache directory is chosen by the environment. A null
 	// table and an absent one both lie outside the mapping, like a count that would place entries past
@@ -2455,7 +2455,7 @@ static void forEachObjCName(const char* name,
 	const uint64_t mappedSize = cache->mappedSize();
 	const uint64_t cacheEnd   = cacheBegin + mappedSize;
 	const uint64_t table      = (uint64_t)(uintptr_t)images;
-	const uint64_t entries    = table + offsetof(objc_opt::objc_headeropt_rw_t, headers);
+	const uint64_t entries    = table + offsetof(objc_opt::objc_headeropt_rw_view_t, headers);
 	if ( (table < cacheBegin) || (entries > cacheEnd)
 			|| ((uint64_t)images->count * images->entsize > cacheEnd - entries) )
 		return;

@@ -903,26 +903,30 @@ struct objc_protocolopt2_t : objc_clsopt_t {
 // Precomputed image list.
 struct objc_headeropt_ro_t;
 
-// One image's loaded state, as libobjc writes it through this table when it maps the image.
-struct header_info_rw {
+// libobjc defines objc_headeropt_rw_t in namespace objc_opt and header_info_rw at global scope, so
+// dyld reads the table through the _view_ types below and never defines those two.
+struct objc_headeropt_rw_t;
+
+// One image's loaded state, as libobjc writes it through the table when it maps the image.
+struct objc_rw_entry_view_t {
     uint64_t isLoaded           : 1,
              allClassesRealized : 1,
              next               : 62;
 };
-STATIC_ASSERT(sizeof(header_info_rw) == 8);
+STATIC_ASSERT(sizeof(objc_rw_entry_view_t) == 8);
 
-// Precomputed image list. The class and protocol enumerations report an entry's definition image as
-// loaded only when libobjc has set that image's bit. The table is cache content, so a stride too small
-// to hold an entry reads nothing: an entry may be larger than this struct, never smaller.
-struct objc_headeropt_rw_t {
+// The class and protocol enumerations report an entry's definition image as loaded only when libobjc
+// has set that image's bit. The table is cache content, so a stride too small to hold an entry reads
+// nothing: an entry may be larger than this struct, never smaller.
+struct objc_headeropt_rw_view_t {
     uint32_t count;
     uint32_t entsize;
-    header_info_rw headers[0];  // sorted by mhdr address
+    objc_rw_entry_view_t headers[0];  // sorted by mhdr address
 
     bool isLoaded(uint32_t index) const {
-        if ( (index >= count) || (entsize < sizeof(header_info_rw)) )
+        if ( (index >= count) || (entsize < sizeof(objc_rw_entry_view_t)) )
             return false;
-        return ((const header_info_rw*)((const uint8_t*)headers + index * entsize))->isLoaded;
+        return ((const objc_rw_entry_view_t*)((const uint8_t*)headers + index * entsize))->isLoaded;
     }
 };
 
@@ -989,6 +993,11 @@ struct alignas(alignof(void*)) objc_opt_t {
     struct objc_headeropt_rw_t* headeropt_rw() const {
         if (headeropt_rw_offset == 0) return NULL;
         return (struct objc_headeropt_rw_t *)((uint8_t *)this + headeropt_rw_offset);
+    }
+
+    const struct objc_headeropt_rw_view_t* headeropt_rw_view() const {
+        if (headeropt_rw_offset == 0) return NULL;
+        return (const struct objc_headeropt_rw_view_t *)((const uint8_t *)this + headeropt_rw_offset);
     }
 
     const objc::ClassHashTable* classOpt() const {
