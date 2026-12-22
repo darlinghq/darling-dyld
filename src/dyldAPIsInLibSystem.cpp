@@ -2144,8 +2144,8 @@ const void* _dyld_find_pointer_hash_table_entry(const void* table, const void* k
 // ---- dyld introspection (dyld_introspection.h), begin ----
 // CoreSymbolication, ktrace and the other symbolication libraries import these from libdyld. Darling answers them for the
 // images of the current process only, from the image list that libdyld already keeps: a snapshot is a copy of that list, an image is
-// a header, a path and a slide. It reports no installed or mapped shared cache (so dyld_shared_cache_* is never handed a handle),
-// and no other task. The segment addresses are the runtime (slid) addresses of the loaded image.
+// a header, a path and a slide. The only shared cache it reports is the one this process mapped (handle = its mapped header), and
+// no other task. The segment addresses are the runtime (slid) addresses of the loaded image.
 struct dyld_image_s {
     const mach_header_64* mh;
     const char*           path;
@@ -2182,6 +2182,22 @@ static void introspectionForEachCommand(const dyld_image_s* image, uint32_t kind
         }
         cmd = (const load_command*)((const char*)cmd + cmd->cmdsize);
     }
+}
+
+// the cache this process mapped (its header, which libdyld reports as the start of the range), or NULL when there is none
+static const dyld_cache_header* introspectionMappedCache(size_t* length)
+{
+    size_t size = 0;
+    const void* base = _dyld_get_shared_cache_range(&size);
+    if ( length != nullptr )
+        *length = size;
+    return (const dyld_cache_header*)base;
+}
+
+static const dyld_cache_header* introspectionCacheOf(dyld_shared_cache_t cache, size_t* length)
+{
+    const dyld_cache_header* mapped = introspectionMappedCache(length);
+    return ((cache != nullptr) && ((const void*)cache == (const void*)mapped)) ? mapped : nullptr;
 }
 
 dyld_process_t dyld_process_create_for_current_task(void)
@@ -2266,7 +2282,7 @@ void dyld_process_snapshot_for_each_image(dyld_process_snapshot_t snapshot, void
 dyld_shared_cache_t dyld_process_snapshot_get_shared_cache(dyld_process_snapshot_t snapshot)
 {
     (void)snapshot;
-    return nullptr;
+    return (dyld_shared_cache_t)introspectionMappedCache(nullptr);
 }
 
 bool dyld_image_copy_uuid(dyld_image_t image, uuid_t* uuid)
@@ -2331,46 +2347,87 @@ bool dyld_image_content_for_segment(dyld_image_t image, const char* segmentName,
     return found;
 }
 
-// no shared cache is ever reported, so these have no handle to answer for; they exist because importers bind them at load time
+// the handle is the mapped header itself, so it is stable for the process lifetime; any other handle (NULL included) is refused
 void dyld_for_each_installed_shared_cache(void (^block)(dyld_shared_cache_t cache))
 {
-    (void)block;
+    // caches on disk that this process did not map are not enumerated
+    if ( dyld_shared_cache_t cache = (dyld_shared_cache_t)introspectionMappedCache(nullptr) )
+        block(cache);
 }
 
 void dyld_shared_cache_for_each_file(dyld_shared_cache_t cache, void (^block)(const char* filePath))
 {
-    // The introspection API has no cache handle or backing files to report.
+    // The backing files are not reported yet (dyld_shared_cache_file_path() could supply them).
     (void)cache;
     (void)block;
 }
 
+// The mapped cache is never unmapped, so its image objects are built once and stay valid for the process lifetime, as snapshot
+// images do until their snapshot is disposed. DyldSharedCache::forEachImage walks the table; it reads only the legacy image table until
+// the split-cache stack's fix lands, which covers split caches.
+static dyld_image_s*  sCacheImages = nullptr;
+static uint32_t       sCacheImageCount = 0;
+static pthread_once_t sCacheImagesOnce = PTHREAD_ONCE_INIT;
+
+static void introspectionBuildCacheImages(void)
+{
+    const dyld_cache_header* header = introspectionMappedCache(nullptr);
+    if ( header == nullptr )
+        return;
+    const DyldSharedCache* cache = (const DyldSharedCache*)header;
+    const intptr_t slide = (intptr_t)((uintptr_t)header - cache->unslidLoadAddress());
+    __block uint32_t count = 0;
+    cache->forEachImage(^(const mach_header* mh, const char*) {
+        if ( mh->magic == MH_MAGIC_64 )
+            ++count;
+    });
+    sCacheImages = (dyld_image_s*)malloc((count + 1) * sizeof(dyld_image_s));
+    if ( sCacheImages == nullptr ) {
+        _simple_dprintf(STDERR_FILENO, "dyld: cannot allocate the shared cache image list\n");
+        return;
+    }
+    __block uint32_t filled = 0;
+    cache->forEachImage(^(const mach_header* mh, const char* installName) {
+        if ( (mh->magic == MH_MAGIC_64) && (filled < count) ) {
+            sCacheImages[filled].mh    = (const mach_header_64*)mh;
+            sCacheImages[filled].path  = installName;
+            sCacheImages[filled].slide = slide;
+            ++filled;
+        }
+    });
+    sCacheImageCount = filled;
+}
+
 void dyld_shared_cache_for_each_image(dyld_shared_cache_t cache, void (^block)(dyld_image_t image))
 {
-    (void)cache; (void)block;
+    if ( introspectionCacheOf(cache, nullptr) == nullptr )
+        return;
+    pthread_once(&sCacheImagesOnce, &introspectionBuildCacheImages);
+    for (uint32_t i = 0; i != sCacheImageCount; ++i)
+        block(&sCacheImages[i]);
 }
 
 uint64_t dyld_shared_cache_get_base_address(dyld_shared_cache_t cache)
 {
-    (void)cache;
-    return 0;
+    return (uint64_t)(uintptr_t)introspectionCacheOf(cache, nullptr);
 }
 
 uint64_t dyld_shared_cache_get_mapped_size(dyld_shared_cache_t cache)
 {
-    (void)cache;
-    return 0;
+    size_t length = 0;
+    return (introspectionCacheOf(cache, &length) != nullptr) ? length : 0;
 }
 
+// Darling maps the cache privately into every process
 bool dyld_shared_cache_is_mapped_private(dyld_shared_cache_t cache)
 {
-    (void)cache;
-    return false;
+    return introspectionCacheOf(cache, nullptr) != nullptr;
 }
 
 void dyld_shared_cache_copy_uuid(dyld_shared_cache_t cache, uuid_t* uuid)
 {
-    (void)cache;
-    memset(*uuid, 0, sizeof(uuid_t));
+    if ( (introspectionCacheOf(cache, nullptr) == nullptr) || !_dyld_get_shared_cache_uuid(*uuid) )
+        memset(*uuid, 0, sizeof(uuid_t));
 }
 // ---- dyld introspection, end ----
 
