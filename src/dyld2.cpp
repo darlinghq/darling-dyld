@@ -5419,6 +5419,8 @@ static const char* basename(const char* path)
     return last;
 }
 
+// The directory of the pre-rebased split cache when DYLD_SHARED_CACHE_SPLIT_REBASED_DIR is not set (/private/var/db exists in every prefix)
+static const char* const kSplitRebasedDefaultDir = "/private/var/db/dyld/split-rebased";
 #if defined(DARLING) && !__ppc__ // the ppc dyld has no shared cache
 // The user asked for this cache with DYLD_SHARED_CACHE_SPLIT_DIR, so a failure to map it must not leave the process running without it.
 // The exceptions, which return false and run without a cache, are a process whose architecture has no split mapper (the variable
@@ -5445,13 +5447,16 @@ static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
 	dyld3::SplitCacheMapStats stats;
 	dyld3::SplitCacheRebasedOptions rebased;
 	const dyld3::SplitCacheRebasedOptions* rebasedOptions = nullptr;
-	if ( sSharedCacheSplitRebasedDir != nullptr ) {
+	// Without the variable, a directory the user made at kSplitRebasedDefaultDir is used; dyld never creates it. "off" means none.
+	const char* rebasedDir = (sSharedCacheSplitRebasedDir != nullptr) ? sSharedCacheSplitRebasedDir : kSplitRebasedDefaultDir;
+	if ( strcmp(rebasedDir, "off") != 0 ) {
 		// The file is an optimization, so a bad directory only costs the speed-up
-		if ( const char* error = dyld_select_dir_error(sSharedCacheSplitRebasedDir) )
+		if ( const char* error = dyld_select_dir_error(rebasedDir) )
 			dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR: %s, rebasing eagerly\n", error);
 		else {
 			memset(&rebased, 0, sizeof(rebased));
-			rebased.dir = sSharedCacheSplitRebasedDir;
+			rebased.dir = rebasedDir;
+			rebased.optional = (sSharedCacheSplitRebasedDir == nullptr);
 			// 0 means no policy; the contents of a policy file must be hashed in here once one is read on this path
 			rebased.policyHash = 0;
 			// A dyld without LC_UUID leaves the UUID zero, which the mapper refuses loudly

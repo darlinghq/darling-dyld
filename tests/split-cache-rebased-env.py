@@ -109,8 +109,8 @@ namespace dyld3 {
 struct MachOFile { bool getUuid(uint8_t* u) const { memset(u, this == (const MachOFile*)&dsoHandle ? 0xD1 : 0xAA, 16); return true; } };
 struct SharedCacheLoadInfo {}; struct SplitCacheMapStats {};
 enum SplitCacheAuthMode { kSplitCacheAuthSign, kSplitCacheAuthLeaveAlone };
-struct SplitCacheRebasedOptions { const char* dir; uint64_t policyHash; uint8_t dyldUuid[16]; };
-static int calls; static bool gotOptions; static SplitCacheRebasedOptions got; static SplitCacheAuthMode gotMode;
+struct SplitCacheRebasedOptions { const char* dir; uint64_t policyHash; uint8_t dyldUuid[16]; bool optional; };
+static int calls; static bool gotOptions;  static SplitCacheRebasedOptions got; static SplitCacheAuthMode gotMode;
 static bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode m, const SplitCacheRebasedOptions* r) {
     calls++; gotMode = m; gotOptions = r != nullptr; if ( r ) got = *r; return true; }
 }
@@ -118,21 +118,27 @@ static SharedCacheLoadInfoStub;
 '''
 H2 = H2.replace('static SharedCacheLoadInfoStub;\n', '')
 H2 += r'''
+static const char* const kSplitRebasedDefaultDir = "%DEFAULT%";
 static dyld3::SharedCacheLoadInfo sSharedCacheLoadInfo;
 static char path[] = "/split/dyld_shared_cache_arm64e";
 static void body() { dyld3::SplitCacheMapStats stats; %BLOCK% }
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
 int main() {
+    // not set: the default directory, marked optional so that a missing or unusable one stays silent
     sSharedCacheSplitRebasedDir = nullptr; body();
-    CHECK(dyld3::calls == 1 && !dyld3::gotOptions && dyld3::gotMode == dyld3::kSplitCacheAuthSign && !dyld::logs);
+    CHECK(dyld3::calls == 1 && dyld3::gotOptions && !strcmp(dyld3::got.dir, kSplitRebasedDefaultDir) && dyld3::got.optional && dyld3::gotMode == dyld3::kSplitCacheAuthSign && !dyld::logs);
+    // set: the explicit directory wins and is not optional, so a bad one is still logged by the mapper
     sSharedCacheSplitRebasedDir = "/dev/shm/r"; body();
-    CHECK(dyld3::calls == 2 && dyld3::gotOptions && !strcmp(dyld3::got.dir, "/dev/shm/r") && dyld3::got.policyHash == 0);
+    CHECK(dyld3::calls == 2 && dyld3::gotOptions && !strcmp(dyld3::got.dir, "/dev/shm/r") && !dyld3::got.optional && dyld3::got.policyHash == 0);
     uint8_t want[16]; memset(want, 0xD1, 16);
     CHECK(!memcmp(dyld3::got.dyldUuid, want, 16) && dyld3::gotMode == dyld3::kSplitCacheAuthSign && !dyld::logs && !halted);
     sSharedCacheSplitRebasedDir = "rel"; body();
     CHECK(dyld3::calls == 3 && !dyld3::gotOptions && !halted && dyld::logs == 1);
     CHECK(strstr(dyld::logLine, "DYLD_SHARED_CACHE_SPLIT_REBASED_DIR: ") && strstr(dyld::logLine, "not an absolute path") && strstr(dyld::logLine, "rebasing eagerly"));
+    // off: no file, no line, whether it replaces the default or an explicit directory
+    dyld::logs = 0; sSharedCacheSplitRebasedDir = "off"; body();
+    CHECK(dyld3::calls == 4 && !dyld3::gotOptions && !dyld::logs && !halted);
     printf(failures ? "FAILED\n" : "OK\n");
     return failures != 0;
 }
@@ -140,7 +146,9 @@ int main() {
 if blk:
     with tempfile.TemporaryDirectory() as t:
         cpp = os.path.join(t, 'b.cpp')
-        open(cpp, 'w').write(H2.replace('%BLOCK%', blk.group(0)))
+        dflt = re.search(r'kSplitRebasedDefaultDir = "(/[^"]*)"', src)
+        check(dflt is not None and dflt.group(1) == '/private/var/db/dyld/split-rebased', 'the default directory is under /private/var/db')
+        open(cpp, 'w').write(H2.replace('%BLOCK%', blk.group(0)).replace('%DEFAULT%', dflt.group(1) if dflt else '/x'))
         exe = os.path.join(t, 'b')
         r = subprocess.run(['c++', '-O2', '-Wall', '-Wextra', '-Wno-unused-function', '-std=c++17', '-I', os.path.join(root, 'dyld3/shared-cache'), cpp, '-o', exe], capture_output=True, text=True)
         out = ('compile error: ' + r.stderr) if r.returncode else subprocess.run([exe], capture_output=True, text=True, timeout=60).stdout

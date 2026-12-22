@@ -82,6 +82,7 @@ struct SplitCacheRebasedOptions {
     const char* dir;
     uint64_t    policyHash;     // content hash of the image policy, 0 when no policy is given (as in dyld_prerebased_key)
     uint8_t     dyldUuid[16];   // dyld's own LC_UUID
+    bool        optional;       // dir is a default nobody asked for: when it cannot be used, say nothing and rebase eagerly
 };
 
 // Maps a split cache (main file + sub-caches) privately at its preferred address. By default authenticated pointers

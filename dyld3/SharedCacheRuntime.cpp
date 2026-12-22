@@ -1627,10 +1627,24 @@ static bool splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_
                                  const SplitCacheRebasedOptions& options, bool verbose)
 {
     static const uint8_t noUuid[16] = {};
+    if ( options.optional ) {
+        // A default nobody asked for says nothing unless verbose: every process would print it
+        const char* why;
+        const int probe = splitOpenPrerebasedDir(options.dir, &why);
+        if ( probe < 0 ) {
+            if ( verbose )
+                dyld::log("dyld: default prerebased split cache directory %s ignored: %s, rebasing eagerly\n", options.dir, why);
+            return false;
+        }
+        ::close(probe);
+    }
     uint32_t pacMode = kDyldPrerebasedPacLeftAlone;
     const char* error = signing ? splitProbePacMode(&pointerSigner, &pacMode) : nullptr;
     if ( error == nullptr && pacMode == 0 ) {
-        dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR set but pointer authentication is active; mapping eagerly\n");
+        if ( !options.optional )
+            dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR set but pointer authentication is active; mapping eagerly\n");
+        else if ( verbose )
+            dyld::log("dyld: default prerebased split cache directory %s not used: pointer authentication is active; mapping eagerly\n", options.dir);
         return false;
     }
     if ( error == nullptr )
@@ -1647,7 +1661,8 @@ static bool splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_
         splitPrerebasedName(sSplitLive, sSplitLiveName);
     }
     if ( error != nullptr ) {
-        dyld::log("dyld: prerebased split cache not used: %s, rebasing eagerly\n", error);
+        if ( !options.optional || verbose )
+            dyld::log("dyld: prerebased split cache not used: %s, rebasing eagerly\n", error);
         return false;
     }
     const int fd = ::openat(dirFd, sSplitLiveName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);

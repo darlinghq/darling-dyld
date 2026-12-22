@@ -294,6 +294,7 @@ int main(int argc, char** argv)
     dyld3::SplitCacheRebasedOptions rebased = {};
     if ( const char* dir = getenv("REB_DIR") ) {
         rebased.dir = dir;
+        rebased.optional = getenv("REB_OPTIONAL") != nullptr;
         rebased.policyHash = getenv("REB_POLICY") ? strtoull(getenv("REB_POLICY"), nullptr, 0) : 0;
         memset(rebased.dyldUuid, getenv("REB_UUID") ? atoi(getenv("REB_UUID")) : 0xd1, 16);
     }
@@ -827,6 +828,25 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
     one_line("a long directory path is no problem: files are opened relative to the directory", reb_run(fixture, long_dir), "missing, rebasing eagerly")
     os.symlink(f"{tmp}/reb_valid_dir", f"{tmp}/reb_link")      # holds a valid file: a symlinked directory must not be followed
     one_line("a symlinked directory is refused loudly", reb_run(fixture, f"{tmp}/reb_link"), "not used: directory cannot be opened as a directory")
+    # a default directory nobody asked for: whatever keeps it from being used is silent, and the mapping is the eager one
+    def silent(what, out):
+        check(out.returncode == 0 and not [l for l in out.stdout.splitlines() if l.startswith("dyld: ")] and "words checked" in out.stdout and "fds_same=1" in out.stdout, f"prerebased default: {what}")
+    silent("a missing directory logs nothing", reb_run(fixture, f"{tmp}/reb_no_such", {"REB_OPTIONAL": "1", "REB_QUIET": "1"}))
+    silent("a symlinked directory logs nothing", reb_run(fixture, f"{tmp}/reb_link", {"REB_OPTIONAL": "1", "REB_QUIET": "1"}))
+    for what, env, mode in (("a directory owned by another user", {"STUB_DIR_UID": str(os.getuid() + 1)}, 0o755), ("a directory open to others", {}, 0o777)):
+        os.makedirs(f"{tmp}/reb_opt_bad", exist_ok=True)
+        os.chmod(f"{tmp}/reb_opt_bad", mode)
+        silent(what + " logs nothing", reb_run(fixture, f"{tmp}/reb_opt_bad", {"REB_OPTIONAL": "1", "REB_QUIET": "1", **env}))
+    check(reb_lines(reb_run(fixture, f"{tmp}/reb_empty", {"REB_OPTIONAL": "1"})) == [f"dyld: prerebased split cache '{name}' missing, rebasing eagerly"]
+          and reb_lines(reb_run(fixture, f"{tmp}/reb_valid_dir", {"REB_OPTIONAL": "1"}))[:1] == [f"dyld: prerebased split cache '{name}' is valid"],
+          "prerebased default: a usable directory is treated as an explicit one (a miss is logged, a hit is mapped)")
+    # the same with verbose mapping: one line says why the default was ignored
+    for what, d, env, text in (("missing", f"{tmp}/reb_no_such", {}, "cannot be opened as a directory"), ("open to group", f"{tmp}/reb_opt_bad", {}, "is writable by group or others")):
+        if what != "missing": os.chmod(d, 0o775)
+        v = [l for l in reb_run(fixture, d, {"REB_OPTIONAL": "1"}).stdout.splitlines() if l.startswith("dyld: ")]
+        check(len(v) == 1 and f"default prerebased split cache directory {d} ignored: {text}, rebasing eagerly" in v[0], f"prerebased default verbose: a {what} directory says why ({v})")
+    check(reb_lines(reb_run(fixture, f"{tmp}/reb_no_such")) == ["dyld: prerebased split cache not used: directory cannot be opened as a directory, rebasing eagerly"],
+          "prerebased default: an explicit missing directory still logs")
     for what, env, mode, text in (("owned by another user", {"STUB_DIR_UID": str(os.getuid() + 1)}, 0o755, "not used: directory is owned by another user"),
                                   ("group-writable", {}, 0o775, "not used: directory is writable by group or others"),
                                   ("other-writable", {}, 0o777, "not used: directory is writable by group or others")):
@@ -1017,6 +1037,11 @@ with tempfile.TemporaryDirectory(prefix="split-cache-mapper-") as tmp:
         check(out.returncode == 0 and reb_lines(out) == ["dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR set but pointer authentication is active; mapping eagerly"]
               and "written" not in out.stdout and out.stdout.count("words checked") == 1 and "pac own accepted" in out.stdout and eager(out).split("memhash")[0] == eager(reference).split("memhash")[0],
               f"prerebased: live PAC keys log that no file is used ({reb_lines(out)})")
+        # a default directory that exists, with live keys: no line without verbose, one line naming the directory with it
+        dq = reb_run(fixture, rdir, {"REB_OPTIONAL": "1", "REB_QUIET": "1"}, "sign")
+        check(not quiet_lines(dq) and dq.returncode == 0 and "words checked" in dq.stdout, f"prerebased default: live PAC keys log nothing without verbose ({quiet_lines(dq)})")
+        dv = [l for l in reb_run(fixture, rdir, {"REB_OPTIONAL": "1"}, "sign").stdout.splitlines() if l.startswith("dyld: ")]
+        check(dv == [f"dyld: default prerebased split cache directory {rdir} not used: pointer authentication is active; mapping eagerly"], f"prerebased default: live PAC keys with verbose name the directory ({dv})")
         q = reb_run(fixture, rdir, {"REB_QUIET": "1"}, "sign")
         check(len(quiet_lines(q)) == 1 and "pointer authentication is active" in quiet_lines(q)[0], f"prerebased quiet: the PAC-active line is still logged ({quiet_lines(q)})")
         one = reb_run(fixture, rdir, {"REB_NOPAC": "ia"}, "sign")      # only the IA key off: the DA key still signs
