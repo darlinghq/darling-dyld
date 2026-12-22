@@ -7,11 +7,13 @@
 #     BlocksRuntime, so for the native build only, every block parameter `void (^name)(args)` is rewritten to
 #     `std::function<void(args)> name` (see BLOCK_PARAM); the code of the definitions is otherwise untouched;
 #   - applies mutants of the definitions that must each make the driver fail.
-# The Mach-O types the definitions use are declared by hand in the prelude (layouts per <mach-o/loader.h>), and the four image-list
-# functions of libdyld are faked by the driver (tests/dyld-introspection-host.cpp).
+# The Mach-O types the definitions use are declared by hand in the prelude (layouts per <mach-o/loader.h>); the shared cache structs
+# come from dyld3/shared-cache/dyld_cache_format.h of this checkout. The four image-list functions and the two shared cache functions
+# of libdyld are faked by the driver (tests/dyld-introspection-host.cpp), which builds a synthetic cache in memory.
 # usage: ruby tests/dyld-introspection.rb [checkout]
 require 'tmpdir'
 require 'open3'
+require 'fileutils'
 
 ROOT = File.realpath(ARGV.fetch(0, File.expand_path('..', __dir__)))
 $failures = 0
@@ -50,7 +52,6 @@ FUNCTIONS.each { |f| check "libdyld defines #{f} once", DEFINITIONS.scan(/^[^\n]
 
 # Mach-O types and constants, spelled out from <mach-o/loader.h>, <mach/kern_return.h> and <uuid/uuid.h>
 MACHO_TYPES = <<~'CPP'
-  #define NULL 0
   typedef int kern_return_t;
   typedef unsigned int mach_port_t;
   typedef unsigned char uuid_t[16];
@@ -59,6 +60,7 @@ MACHO_TYPES = <<~'CPP'
   #define KERN_RESOURCE_SHORTAGE 6
   #define KERN_FAILURE 5
   #define VM_PROT_READ 1
+  #define STDERR_FILENO 2
   typedef int boolean_t;
   #define MH_MAGIC 0xfeedface
   #define MH_MAGIC_64 0xfeedfacf
@@ -80,17 +82,22 @@ MACHO_TYPES = <<~'CPP'
     const struct mach_header* _dyld_get_image_header(uint32_t index);
     const char* _dyld_get_image_name(uint32_t index);
     intptr_t _dyld_get_image_vmaddr_slide(uint32_t index);
+    const void* _dyld_get_shared_cache_range(size_t* length);
+    bool _dyld_get_shared_cache_uuid(uuid_t uuid);
+    int _simple_dprintf(int fd, const char* format, ...);
   }
 CPP
 
 # the Mach-O object has no libc headers: the few libc names the definitions use are declared by hand
 PRELUDE_BARE = <<~'CPP'
+  #include <stddef.h>
   typedef __SIZE_TYPE__ size_t;
   typedef __UINTPTR_TYPE__ uintptr_t;
   typedef __INTPTR_TYPE__ intptr_t;
   typedef __UINT64_TYPE__ uint64_t;
   typedef __UINT32_TYPE__ uint32_t;
   typedef __UINT8_TYPE__ uint8_t;
+  typedef __UINT16_TYPE__ uint16_t;
   extern "C" {
     void* malloc(size_t);
     void free(void*);
@@ -100,7 +107,13 @@ PRELUDE_BARE = <<~'CPP'
     size_t strnlen(const char*, size_t);
   }
 CPP
-PRELUDE_NATIVE = "#include <functional>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+# bare Mach-O object: Darwin's pthread_once_t, spelled out
+PRELUDE_BARE << <<~'CPP'
+  struct pthread_once_t { long __sig; char __opaque[8]; };
+  #define PTHREAD_ONCE_INIT { 0x30B1BCBA, { 0 } }
+  extern "C" int pthread_once(pthread_once_t*, void (*)(void));
+CPP
+PRELUDE_NATIVE = "#include <pthread.h>\n#include <functional>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
 
 # The host has no BlocksRuntime: for the native build only, `void (^name)(args)` becomes `std::function<void(args)> name`.
 # The arguments of every block in these files hold no parentheses, so [^()]* spans them (newlines included).
@@ -109,23 +122,49 @@ def no_blocks(text)
   text.gsub(BLOCK_PARAM) { "std::function<void(#{$2})> #{$1}" }
 end
 
+# What the definitions use of DyldSharedCache (dyld3/shared-cache/DyldSharedCache.cpp, linked into libdyld, not cut out here). It is
+# declared here and, for the native build only, stands in in the driver with the legacy table semantics of the real forEachImage.
+DYLD_SHARED_CACHE_DECL = <<~'CPP'
+  class DyldSharedCache {
+  public:
+    dyld_cache_header header;
+    void forEachImage(void (^handler)(const mach_header* mh, const char* installName)) const;
+    uint64_t unslidLoadAddress() const;
+  };
+CPP
+
+def no_blocks_if(native, text) = native ? no_blocks(text) : text
+
 # native: the header and the definitions with std::function; macho: both unmodified, for -fblocks
 def source(kind, definitions, driver = '', c_linkage: true)
   header = HEADER_BLOCK
   if kind == :native
     header = no_blocks(header)
-    definitions = no_blocks(definitions)
+    # a block literal becomes a lambda, and __block (a plain capture by reference) is dropped
+    definitions = no_blocks(definitions).gsub(/\^\(([^()]*)\)\s*\{/) { "[&](#{$1}) {" }.gsub('__block ', '')
   end
-  prelude = (kind == :native ? PRELUDE_NATIVE : PRELUDE_BARE) + MACHO_TYPES
+  prelude = (kind == :native ? PRELUDE_NATIVE : PRELUDE_BARE) + MACHO_TYPES + "#include <dyld_cache_format.h>\n"
+  prelude += no_blocks_if(kind == :native, DYLD_SHARED_CACHE_DECL)
   wrapped = c_linkage ? "extern \"C\" {\n#{header}}\n" : header
   "#{prelude}\n#{wrapped}\n#{definitions}\n#{driver}"
 end
+
+# dyld_cache_format.h includes <uuid/uuid.h>, which the prelude's own uuid_t replaces: an empty stand-in keeps the host's out
+STUBS = Dir.mktmpdir('dyld-introspection-stubs-')
+Dir.mkdir("#{STUBS}/uuid")
+File.write("#{STUBS}/uuid/uuid.h", "")
+at_exit { FileUtils.remove_entry(STUBS) }
+# the Mach-O object has no libc headers either: an empty stdint.h too (the prelude spells out the types)
+Dir.mkdir("#{STUBS}/bare")
+File.write("#{STUBS}/bare/stdint.h", "")
+INCLUDES = ['-I', STUBS, '-I', "#{ROOT}/dyld3/shared-cache"].freeze
+INCLUDES_MACHO = ['-I', "#{STUBS}/bare", *INCLUDES].freeze
 
 DRIVER = File.read("#{ROOT}/tests/dyld-introspection-host.cpp")
 
 def build_run(dir, definitions)
   File.write("#{dir}/run.cpp", source(:native, definitions, DRIVER))
-  out, status = Open3.capture2e('clang++', '-std=c++17', '-O2', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', "#{dir}/run.cpp", '-o', "#{dir}/run")
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O2', *INCLUDES, '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', "#{dir}/run.cpp", '-o', "#{dir}/run")
   return [false, "build failed:\n#{out}"] unless status.success?
   out, status = Open3.capture2e("#{dir}/run")
   [status.success? && out.include?("ok\n"), out]
@@ -134,7 +173,7 @@ end
 # the symbols an arm64 Mach-O object exports: global, in __TEXT,__text, not weak and not hidden
 def exported(dir, definitions, c_linkage: true)
   File.write("#{dir}/sym.cpp", source(:macho, definitions, c_linkage: c_linkage))
-  out, status = Open3.capture2e('clang++', '-std=c++17', '-O2', '-fblocks', '-target', 'aarch64-apple-darwin20', '-c', "#{dir}/sym.cpp", '-o', "#{dir}/sym.o")
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O2', '-fblocks', '-target', 'aarch64-apple-darwin20', *INCLUDES_MACHO, '-c', "#{dir}/sym.cpp", '-o', "#{dir}/sym.o")
   return [nil, "build failed:\n#{out}"] unless status.success?
   out, status = Open3.capture2e('llvm-nm', '-m', "#{dir}/sym.o")
   return [nil, "llvm-nm failed:\n#{out}"] unless status.success?
@@ -145,7 +184,7 @@ Dir.mktmpdir('dyld-introspection-') do |dir|
   ok, out = build_run(dir, DEFINITIONS)
   puts out.lines.grep(/^(PASS|FAIL)/)
   $failures += out.lines.grep(/^FAIL/).size
-  check 'the definitions pass the driver (synthetic images, no shared cache, foreign tasks refused)', ok, out
+  check 'the definitions pass the driver (synthetic images and shared cache, foreign tasks refused)', ok, out
   syms, out = exported(dir, DEFINITIONS)
   check 'the unmodified definitions build as an arm64 Mach-O object with -fblocks', !syms.nil?, out
   want = FUNCTIONS.map { |n| "_#{n}" }
@@ -178,15 +217,29 @@ Dir.mktmpdir('dyld-introspection-') do |dir|
     'the process is never disposed (a leak)' => ["void dyld_process_dispose(dyld_process_t process)\n{\n    free(process);", "void dyld_process_dispose(dyld_process_t process)\n{\n    (void)process;"],
     'content_for_segment passes the unslid address' => ['const uint64_t address = seg->vmaddr + image->slide;', 'const uint64_t address = seg->vmaddr;'],
     'content_for_segment matches a name prefix' => ['strncmp(seg->segname, segmentName, sizeof(seg->segname)) != 0', 'strncmp(seg->segname, segmentName, 5) != 0'],
-    'for_each_installed_shared_cache calls the block with a bogus handle' => ["void (^block)(dyld_shared_cache_t cache))\n{\n    (void)block;", "void (^block)(dyld_shared_cache_t cache))\n{\n    block((dyld_shared_cache_t)1);"],
-    'snapshot_get_shared_cache returns a handle' => ["(void)snapshot;\n    return nullptr;", "(void)snapshot;\n    return (dyld_shared_cache_t)1;"],
+    'for_each_installed_shared_cache calls the block with no cache mapped' => ["if ( dyld_shared_cache_t cache = (dyld_shared_cache_t)introspectionMappedCache(nullptr) )\n        block(cache);", "dyld_shared_cache_t cache = (dyld_shared_cache_t)introspectionMappedCache(nullptr);\n    block(cache);"],
+    'for_each_installed_shared_cache calls the block twice' => ["        block(cache);\n}", "        { block(cache); block(cache); }\n}"],
+    'snapshot_get_shared_cache returns NULL' => ["return (dyld_shared_cache_t)introspectionMappedCache(nullptr);\n}\n\nbool dyld_image_copy_uuid", "return nullptr;\n}\n\nbool dyld_image_copy_uuid"],
+    'a handle that is not the mapped cache is accepted' => ['((const void*)cache == (const void*)mapped)', 'true'],
+    'cache images do not carry the cache slide' => ['sCacheImages[filled].slide = slide;', 'sCacheImages[filled].slide = 0;'],
+    'the cache slide is the header address' => ['(intptr_t)((uintptr_t)header - cache->unslidLoadAddress())', '(intptr_t)((uintptr_t)header)'],
+    'a 32-bit cache image is visited' => ["if ( (mh->magic == MH_MAGIC_64) && (filled < count) ) {", "if ( filled < count ) {"],
+    'the last cache image is dropped' => ['sCacheImageCount = filled;', 'sCacheImageCount = filled ? filled - 1 : 0;'],
+    'every cache image has the path of the first' => ['sCacheImages[filled].path  = installName;', 'sCacheImages[filled].path  = filled ? sCacheImages[0].path : installName;'],
+    'cache images are built for each call and freed after the block' => ["    pthread_once(&sCacheImagesOnce, &introspectionBuildCacheImages);\n    for (uint32_t i = 0; i != sCacheImageCount; ++i)\n        block(&sCacheImages[i]);", "    pthread_once(&sCacheImagesOnce, &introspectionBuildCacheImages);\n    dyld_image_s copy[8];\n    for (uint32_t i = 0; i != sCacheImageCount && i < 8; ++i) {\n        copy[i] = sCacheImages[i];\n        block(&copy[i]);\n        copy[i].mh = nullptr;\n        copy[i].path = nullptr;\n    }"],
+    'the cache mapped size is a constant' => ['return (introspectionCacheOf(cache, &length) != nullptr) ? length : 0;', 'return (introspectionCacheOf(cache, &length) != nullptr) ? 0x4000 : 0;'],
+    'the cache base address ignores the handle' => ['return (uint64_t)(uintptr_t)introspectionCacheOf(cache, nullptr);', 'return (uint64_t)(uintptr_t)introspectionMappedCache(nullptr);'],
+    'the cache mapped size is 0' => ['? length : 0;', '? 0 : 0;'],
+    'the cache mapped size ignores the handle' => ['return (introspectionCacheOf(cache, &length) != nullptr) ? length : 0;', "introspectionMappedCache(&length);\n    return length;"],
+    'the cache is never mapped private' => ['return introspectionCacheOf(cache, nullptr) != nullptr;', 'return false;'],
+    'a NULL cache is mapped private' => ['return introspectionCacheOf(cache, nullptr) != nullptr;', 'return true;'],
+    'the cache uuid is never copied' => ['if ( (introspectionCacheOf(cache, nullptr) == nullptr) || !_dyld_get_shared_cache_uuid(*uuid) )', 'if ( true )'],
+    'the cache uuid is not zeroed without a cache' => ['if ( (introspectionCacheOf(cache, nullptr) == nullptr) || !_dyld_get_shared_cache_uuid(*uuid) )', 'if ( !_dyld_get_shared_cache_uuid(*uuid) )'],
     'create_for_task ignores the task argument' => ['if ( !mach_task_is_self(task) ) {', 'if ( false ) {'],
     'create_for_task compares the task with mach_task_self() (refuses a read port of the own task)' => ['if ( !mach_task_is_self(task) ) {', 'if ( task != mach_task_self() ) {'],
     'create_for_task reports the wrong error' => ['*kr = KERN_FAILURE;', '*kr = KERN_INVALID_ARGUMENT;'],
     'the 32-bit image is not skipped' => ['if ( (mh == nullptr) || (mh->magic != MH_MAGIC_64) )', 'if ( mh == nullptr )'],
     'the file path is NULL' => ['return (image != nullptr) ? image->path : nullptr;', 'return nullptr;'],
-    'the shared cache base address is not 0' => ["uint64_t dyld_shared_cache_get_base_address(dyld_shared_cache_t cache)\n{\n    (void)cache;\n    return 0;", "uint64_t dyld_shared_cache_get_base_address(dyld_shared_cache_t cache)\n{\n    (void)cache;\n    return 1;"],
-    'the shared cache is mapped private' => ["bool dyld_shared_cache_is_mapped_private(dyld_shared_cache_t cache)\n{\n    (void)cache;\n    return false;", "bool dyld_shared_cache_is_mapped_private(dyld_shared_cache_t cache)\n{\n    (void)cache;\n    return true;"],
     'the shared cache uuid is not zeroed' => ['memset(*uuid, 0, sizeof(uuid_t));', '(void)uuid;'],
   }
   mutants.each do |name, (from, to)|
