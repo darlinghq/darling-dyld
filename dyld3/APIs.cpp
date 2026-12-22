@@ -1274,18 +1274,6 @@ bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
     return found;
 }
 
-uint32_t _dyld_objc_class_count()
-{
-    log_apis("_dyld_objc_class_count()\n");
-
-    const DyldSharedCache* sharedCache = (DyldSharedCache*)gAllImages.cacheLoadAddress();
-    if ( sharedCache == nullptr )
-        return 0;
-    const objc_opt::objc_opt_t* objcOpt = sharedCache->objcOpt();
-    const objc_opt::objc_clsopt_t* classes = (objcOpt != nullptr) ? objcOpt->clsopt() : nullptr;
-    return (classes != nullptr) ? classes->occupied : 0;
-}
-
 bool _dyld_shared_cache_is_locally_built()
 {
     const DyldSharedCache* sharedCache = (DyldSharedCache*)gAllImages.cacheLoadAddress();
@@ -1597,6 +1585,30 @@ const char* _dyld_get_objc_selector(const char* selName)
 {
     log_apis("dyld_get_objc_selector()\n");
     return gAllImages.getObjCSelector(selName);
+}
+
+const void* _dyld_for_objc_header_opt_ro()
+{
+    log_apis("_dyld_for_objc_header_opt_ro()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    return (opt != nullptr) ? opt->headeropt_ro() : nullptr;
+}
+
+void* _dyld_for_objc_header_opt_rw()
+{
+    log_apis("_dyld_for_objc_header_opt_rw()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    return (opt != nullptr) ? opt->headeropt_rw() : nullptr;
+}
+
+uint32_t _dyld_objc_class_count()
+{
+    log_apis("_dyld_objc_class_count()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    if ( opt == nullptr )
+        return 0;
+    const objc::ClassHashTable* classes = opt->classOpt();
+    return (classes != nullptr) ? classes->classCount() : 0;
 }
 
 void _dyld_for_each_objc_class(const char* className,

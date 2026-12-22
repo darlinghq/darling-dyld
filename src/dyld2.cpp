@@ -411,6 +411,7 @@ struct EnvironmentVariables {
 							//	DYLD_PRINT_REBASINGS			==> gLinkContext.verboseRebase
 							//	DYLD_PRINT_DOFS					==> gLinkContext.verboseDOF
 							//	DYLD_PRINT_APIS					==> gLogAPIs
+							//	DYLD_PRINT_ERRORS				==> gLogThrownErrors
 							//	DYLD_IGNORE_PREBINDING			==> gLinkContext.prebindUsage
 							//	DYLD_PREBIND_DEBUG				==> gLinkContext.verbosePrebinding
 							//	DYLD_NEW_LOCAL_SHARED_REGIONS	==> gLinkContext.sharedRegionMode
@@ -490,6 +491,8 @@ static const char*					sSharedCacheSplitPolicy;	// DYLD_SHARED_CACHE_SPLIT_POLIC
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
+// log each message passed to throwf() before it is thrown, for targets where the exception is never delivered
+static bool						gLogThrownErrors = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
 #endif
@@ -702,17 +705,24 @@ const char* mkstringf(const char* format, ...)
 
 void throwf(const char* format, ...) 
 {
+	bool logged = false;
 	_SIMPLE_STRING buf = _simple_salloc();
 	if ( buf != NULL ) {
 		va_list	list;
 		va_start(list, format);
 		_simple_vsprintf(buf, format, list);
 		va_end(list);
+		if ( gLogThrownErrors ) {
+			dyld::log("dyld: throw: %s\n", _simple_string(buf));
+			logged = true;
+		}
 		const char*	t = strdup(_simple_string(buf));
 		_simple_sfree(buf);
 		if ( t != NULL )
 			throw t;
 	}
+	if ( gLogThrownErrors && !logged )
+		dyld::log("dyld: throw: throwf, out of memory error\n");
 	throw "throwf, out of memory error";
 }
 
@@ -2621,6 +2631,11 @@ static void printEnvironmentVariables(const char* envp[])
 	}
 }
 
+#ifdef DARLING
+// Set when DYLD_ROOT_PATH does not apply to the main executable (see _main)
+static bool sRootPathIgnored = false;
+#endif
+
 void processDyldEnvironmentVariable(const char* key, const char* value, const char* mainExecutableDir)
 {
 	if ( strcmp(key, "DYLD_FRAMEWORK_PATH") == 0 ) {
@@ -2641,6 +2656,10 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	}
 #if SUPPORT_ROOT_PATH
 	else if ( (strcmp(key, "DYLD_ROOT_PATH") == 0) || (strcmp(key, "DYLD_PATHS_ROOT") == 0) ) {
+#ifdef DARLING
+		if ( sRootPathIgnored )
+			return;
+#endif
 		if ( strcmp(value, "/") != 0 ) {
 			gLinkContext.rootPaths = parseColonList(value, mainExecutableDir);
 			for (int i=0; gLinkContext.rootPaths[i] != NULL; ++i) {
@@ -2715,6 +2734,9 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	}
 	else if ( strcmp(key, "DYLD_PRINT_STATISTICS_DETAILS") == 0 ) {
 		sEnv.DYLD_PRINT_STATISTICS_DETAILS = true;
+	}
+	else if ( strcmp(key, "DYLD_PRINT_ERRORS") == 0 ) {
+		gLogThrownErrors = true;
 	}
 	else if ( strcmp(key, "DYLD_PRINT_SEGMENTS") == 0 ) {
 		gLinkContext.verboseMapping = true;
@@ -7527,7 +7549,31 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 
 	// if this is host dyld, check to see if iOS simulator is being run
 	const char* rootPath = _simple_getenv(envp, "DYLD_ROOT_PATH");
+#ifdef DARLING
+	// QUIRK: DYLD_ROOT_PATH applies only to a simulator program (it starts the
+	// simulator's dyld and roots its libraries); any other program that
+	// inherits it, such as a macOS tool started from a simulator's
+	// environment, ignores it: it neither hands over to <root>/usr/lib/dyld_sim
+	// nor loads libraries from the root, and the variable stays in its
+	// environment. Evidence: black-box observation on macOS 26.7.3 x86_64
+	// (tier 2; a macOS program with usr/lib/dyld_sim and a junk system
+	// library in the named root runs and loads the real library).
+	// Test: tests/src/dyld_root_path_simulator_only.c
+	if ( rootPath != NULL ) {
+		__block bool simulatorProgram = false;
+		((dyld3::MachOFile*)mainExecutableMH)->forEachSupportedPlatform(^(dyld3::Platform platform, uint32_t minOS, uint32_t sdk) {
+			if ( dyld3::MachOFile::isSimulatorPlatform(platform) )
+				simulatorProgram = true;
+		});
+		if ( !simulatorProgram ) {
+			sRootPathIgnored = true;
+			rootPath = NULL;
+		}
+	}
 	if ( (rootPath != NULL) ) {
+#else
+	if ( (rootPath != NULL) ) {
+#endif
 		// look to see if simulator has its own dyld
 		char simDyldPath[PATH_MAX]; 
 		strlcpy(simDyldPath, rootPath, PATH_MAX);
@@ -7663,6 +7709,20 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		checkEnvironmentVariables(envp);
 		defaultUninitializedFallbackPaths(envp);
 	}
+#ifdef DARLING
+	// Darling's own system root, for a program started before the prefix is
+	// the root of the file system (mldr sets this private variable instead of
+	// DYLD_ROOT_PATH, so that it applies to every program). It is not passed
+	// on: the program it is meant for removes it before running another.
+	if ( gLinkContext.rootPaths == NULL ) {
+		const char* systemRoot = _simple_getenv(envp, "__DARLING_SYSTEM_ROOT");
+		if ( (systemRoot != NULL) && (systemRoot[0] == '/') && (strcmp(systemRoot, "/") != 0) ) {
+			gLinkContext.rootPaths = parseColonList(systemRoot, NULL);
+			// as with DYLD_ROOT_PATH, only dyld2 mode applies a root
+			sEnv.hasOverride = true;
+		}
+	}
+#endif
 #if TARGET_OS_OSX
 	switch (gProcessInfo->platform) {
 #if (TARGET_OS_OSX && TARGET_CPU_ARM64)
