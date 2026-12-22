@@ -300,6 +300,7 @@ DRIVER = <<~'CPP'
   static void useFixtureTable(int32_t classOffset, int32_t protocolOffset, int32_t imagesOffset = kImages)
   {
       objc_opt::objc_opt_t* opt = (objc_opt::objc_opt_t*)gFixture;
+      opt->version = 16;                 // the v16 layout is read only from a v16 header
       opt->largeSharedCachesClassOffset = classOffset;
       opt->largeSharedCachesProtocolOffset = protocolOffset;
       opt->headeropt_rw_offset = imagesOffset;
