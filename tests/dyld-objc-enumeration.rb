@@ -49,7 +49,7 @@ end
 SIGNED_HELPERS = source_span(CALLOUTS, '#if defined(__aarch64__) || defined(__arm64__)', "\n#endif\n",
                              'dyld3/DarlingObjCCallbacks.h')
 BLOCK_LAYOUT = source_span(CALLOUTS, 'struct ObjCBlockLayout {',
-                           'static_assert(sizeof(ObjCBlockLayout) == 32, "block literal layout");',
+                           'static_assert(sizeof(ObjCBlockLayout) == 3 * sizeof(void*) + 2 * sizeof(int32_t), "block literal layout");',
                            'dyld3/DarlingObjCCallbacks.h')
 ENUMERATION_CALL = source_span(CALLOUTS, 'typedef void (*ObjCEnumerationInvoke)',
                                "\n}\n", 'dyld3/DarlingObjCCallbacks.h')
