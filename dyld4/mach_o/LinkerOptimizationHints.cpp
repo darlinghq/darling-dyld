@@ -122,7 +122,7 @@ static Error validFPAC(const char* name, std::span<const uint64_t> addrs,
 Error LinkerOptimizationHints::valid(std::span<const MappedSegment> segments, uint64_t loadAddress) const
 {
 
-    return std::move(lohErr);
+    return Error::none(); // Darling: the published source returns a lohErr that nothing declares
 }
 
 } // namespace mach_o
