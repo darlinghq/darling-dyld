@@ -2467,7 +2467,7 @@ static void forEachObjCName(const char* name,
 	const objc_opt::objc_opt_t* opt = (cache != nullptr) ? cache->objcOpt() : nullptr;
 	if ( opt == nullptr )
 		return;
-	const objc_opt::objc_headeropt_rw_t* images = opt->headeropt_rw();
+	const objc_opt::objc_headeropt_rw_view_t* images = opt->headeropt_rw_view();
 	const uint8_t* cacheBase = (const uint8_t*)cache;
 	// Cache content is chosen by the environment, so the rw table and each object offset must land in a
 	// mapped region, not merely inside the span those regions cover: the split runtime leaves the rest of
@@ -2494,7 +2494,7 @@ static void forEachObjCName(const char* name,
 	// which is what keeps isLoaded() from reading unmapped memory. The header check comes first because it is
 	// what makes the read of count safe.
 	const uint64_t tableOffset = (uint64_t)(uintptr_t)images - (uint64_t)(uintptr_t)cacheBase;
-	const uint64_t headerSize  = offsetof(objc_opt::objc_headeropt_rw_t, headers);
+	const uint64_t headerSize  = offsetof(objc_opt::objc_headeropt_rw_view_t, headers);
 	if ( !inMappedRegion(tableOffset, headerSize) )
 		return;
 	if ( !inMappedRegion(tableOffset, headerSize + (uint64_t)images->count * images->entsize) )
