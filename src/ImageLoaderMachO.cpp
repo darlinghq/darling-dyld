@@ -195,19 +195,19 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 			case LC_DYLD_INFO:
 			case LC_DYLD_INFO_ONLY:
 				if ( cmd->cmdsize != sizeof(dyld_info_command) )
-					throw "malformed mach-o image: LC_DYLD_INFO size wrong";
+					dyld::throwLiteral("malformed mach-o image: LC_DYLD_INFO size wrong");
 				dyldInfoCmd = (struct dyld_info_command*)cmd;
 				*compressed = true;
 				break;
 			case LC_DYLD_CHAINED_FIXUPS:
 				if ( cmd->cmdsize != sizeof(linkedit_data_command) )
-					throw "malformed mach-o image: LC_DYLD_CHAINED_FIXUPS size wrong";
+					dyld::throwLiteral("malformed mach-o image: LC_DYLD_CHAINED_FIXUPS size wrong");
 				chainedFixupsCmd = (struct linkedit_data_command*)cmd;
 				*compressed = true;
 				break;
 			case LC_DYLD_EXPORTS_TRIE:
 				if ( cmd->cmdsize != sizeof(linkedit_data_command) )
-					throw "malformed mach-o image: LC_DYLD_EXPORTS_TRIE size wrong";
+					dyld::throwLiteral("malformed mach-o image: LC_DYLD_EXPORTS_TRIE size wrong");
 				exportsTrieCmd = (struct linkedit_data_command*)cmd;
 				break;
 			case LC_SEGMENT_COMMAND:
@@ -221,9 +221,9 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 #endif
 				    dyld::throwf("malformed mach-o image: segment load command %s filesize (0x%0lX) is larger than vmsize (0x%0lX)", segCmd->segname, (long)segCmd->filesize , (long)segCmd->vmsize );
 				if ( cmd->cmdsize < sizeof(macho_segment_command) )
-					throw "malformed mach-o image: LC_SEGMENT size too small";
+					dyld::throwLiteral("malformed mach-o image: LC_SEGMENT size too small");
 				if ( cmd->cmdsize != (sizeof(macho_segment_command) + segCmd->nsects * sizeof(macho_section)) )
-					throw "malformed mach-o image: LC_SEGMENT size wrong for number of sections";
+					dyld::throwLiteral("malformed mach-o image: LC_SEGMENT size wrong for number of sections");
 				// ignore zero-sized segments
 				if ( segCmd->vmsize != 0 )
 					*segCount += 1;
@@ -231,12 +231,12 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 		#if TARGET_OS_SIMULATOR
 					// Note: should check on all platforms that __LINKEDIT is read-only, but <rdar://problem/22637626&22525618>
 					if ( segCmd->initprot != VM_PROT_READ )
-						throw "malformed mach-o image: __LINKEDIT segment does not have read-only permissions";
+						dyld::throwLiteral("malformed mach-o image: __LINKEDIT segment does not have read-only permissions");
 		#endif
 					if ( segCmd->fileoff ==  0 )
-						throw "malformed mach-o image: __LINKEDIT has fileoff==0 which overlaps mach_header";
+						dyld::throwLiteral("malformed mach-o image: __LINKEDIT has fileoff==0 which overlaps mach_header");
 					if ( linkeditSegCmd != NULL )
-						throw "malformed mach-o image: multiple __LINKEDIT segments";
+						dyld::throwLiteral("malformed mach-o image: multiple __LINKEDIT segments");
 					linkeditSegCmd = segCmd;
 				}
 				else {
@@ -290,7 +290,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 					if ( inCache ) {
 						if ( (fileSize != 0) && (segCmd->initprot == (VM_PROT_READ | VM_PROT_EXECUTE)) ) {
 							if ( foundLoadCommandSegment )
-								throw "load commands in multiple segments";
+								dyld::throwLiteral("load commands in multiple segments");
 							foundLoadCommandSegment = true;
 						}
 					}
@@ -301,7 +301,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 						if ( segCmd->initprot != (VM_PROT_READ | VM_PROT_EXECUTE) ) 
 							dyld::throwf("malformed mach-o image: load commands found in segment %s with wrong permissions", segCmd->segname); 
 						if ( foundLoadCommandSegment )
-							throw "load commands in multiple segments";
+							dyld::throwLiteral("load commands in multiple segments");
 						foundLoadCommandSegment = true;
 					}
 
@@ -332,36 +332,36 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 				break;
 			case LC_CODE_SIGNATURE:
 				if ( cmd->cmdsize != sizeof(linkedit_data_command) )
-					throw "malformed mach-o image: LC_CODE_SIGNATURE size wrong";
+					dyld::throwLiteral("malformed mach-o image: LC_CODE_SIGNATURE size wrong");
 				// <rdar://problem/22799652> only support one LC_CODE_SIGNATURE per image
 				if ( *codeSigCmd != NULL )
-					throw "malformed mach-o image: multiple LC_CODE_SIGNATURE load commands";
+					dyld::throwLiteral("malformed mach-o image: multiple LC_CODE_SIGNATURE load commands");
 				*codeSigCmd = (struct linkedit_data_command*)cmd;
 				break;
 			case LC_ENCRYPTION_INFO:
 				if ( cmd->cmdsize != sizeof(encryption_info_command) )
-					throw "malformed mach-o image: LC_ENCRYPTION_INFO size wrong";
+					dyld::throwLiteral("malformed mach-o image: LC_ENCRYPTION_INFO size wrong");
 				// <rdar://problem/22799652> only support one LC_ENCRYPTION_INFO per image
 				if ( *encryptCmd != NULL )
-					throw "malformed mach-o image: multiple LC_ENCRYPTION_INFO load commands";
+					dyld::throwLiteral("malformed mach-o image: multiple LC_ENCRYPTION_INFO load commands");
 				*encryptCmd = (encryption_info_command*)cmd;
 				break;
 			case LC_ENCRYPTION_INFO_64:
 				if ( cmd->cmdsize != sizeof(encryption_info_command_64) )
-					throw "malformed mach-o image: LC_ENCRYPTION_INFO_64 size wrong";
+					dyld::throwLiteral("malformed mach-o image: LC_ENCRYPTION_INFO_64 size wrong");
 				// <rdar://problem/22799652> only support one LC_ENCRYPTION_INFO_64 per image
 				if ( *encryptCmd != NULL )
-					throw "malformed mach-o image: multiple LC_ENCRYPTION_INFO_64 load commands";
+					dyld::throwLiteral("malformed mach-o image: multiple LC_ENCRYPTION_INFO_64 load commands");
 				*encryptCmd = (encryption_info_command*)cmd;
 				break;
 			case LC_SYMTAB:
 				if ( cmd->cmdsize != sizeof(symtab_command) )
-					throw "malformed mach-o image: LC_SYMTAB size wrong";
+					dyld::throwLiteral("malformed mach-o image: LC_SYMTAB size wrong");
 				symTabCmd = (symtab_command*)cmd;
 				break;
 			case LC_DYSYMTAB:
 				if ( cmd->cmdsize != sizeof(dysymtab_command) )
-					throw "malformed mach-o image: LC_DYSYMTAB size wrong";
+					dyld::throwLiteral("malformed mach-o image: LC_DYSYMTAB size wrong");
 				dynSymbTabCmd = (dysymtab_command*)cmd;
 				break;
 #if TARGET_OS_OSX
@@ -370,7 +370,7 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 			case LC_VERSION_MIN_TVOS:
 			case LC_VERSION_MIN_IPHONEOS:
 				if ( !context.iOSonMac )
-					throw "mach-o, but built for simulator (not macOS)";
+					dyld::throwLiteral("mach-o, but built for simulator (not macOS)");
 				break;
 #endif
 		}
@@ -378,11 +378,11 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 	}
 
 	if ( context.strictMachORequired && !foundLoadCommandSegment )
-		throw "load commands not in a segment";
+		dyld::throwLiteral("load commands not in a segment");
 	if ( linkeditSegCmd == NULL )
-		throw "malformed mach-o image: missing __LINKEDIT segment";
+		dyld::throwLiteral("malformed mach-o image: missing __LINKEDIT segment");
 	if ( !inCache && (startOfFileSegCmd == NULL) )
-		throw "malformed mach-o image: missing __TEXT segment that maps start of file";
+		dyld::throwLiteral("malformed mach-o image: missing __TEXT segment that maps start of file");
 	// <rdar://problem/13145644> verify every segment does not overlap another segment
 	if ( context.strictMachORequired && !inCache ) {
 		uintptr_t lastFileStart = 0;
@@ -432,9 +432,9 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 
 	// validate linkedit content
 	if  ( (dyldInfoCmd == NULL) && (chainedFixupsCmd == NULL) && (symTabCmd == NULL) )
-		throw "malformed mach-o image: missing LC_SYMTAB, LC_DYLD_INFO, or LC_DYLD_CHAINED_FIXUPS";
+		dyld::throwLiteral("malformed mach-o image: missing LC_SYMTAB, LC_DYLD_INFO, or LC_DYLD_CHAINED_FIXUPS");
 	if  ( dynSymbTabCmd == NULL )
-		throw "malformed mach-o image: missing LC_DYSYMTAB";
+		dyld::throwLiteral("malformed mach-o image: missing LC_DYSYMTAB");
 
 	uint32_t  linkeditFileOffsetStart = (uint32_t)linkeditSegCmd->fileoff;
 	uint32_t  linkeditFileOffsetEnd = (uint32_t)linkeditSegCmd->fileoff + (uint32_t)linkeditSegCmd->filesize;
@@ -444,120 +444,120 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 		uint32_t offset = linkeditFileOffsetStart;
 		if ( dyldInfoCmd->rebase_size != 0 ) {
 			if ( dyldInfoCmd->rebase_size & 0x80000000 )
-				throw "malformed mach-o image: dyld rebase info size overflow";
+				dyld::throwLiteral("malformed mach-o image: dyld rebase info size overflow");
 			if ( dyldInfoCmd->rebase_off < offset )
-				throw "malformed mach-o image: dyld rebase info underruns __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: dyld rebase info underruns __LINKEDIT");
 			offset = dyldInfoCmd->rebase_off + dyldInfoCmd->rebase_size;
 			if ( offset > linkeditFileOffsetEnd )
-				throw "malformed mach-o image: dyld rebase info overruns __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: dyld rebase info overruns __LINKEDIT");
 		}
 		if ( dyldInfoCmd->bind_size != 0 ) {
 			if ( dyldInfoCmd->bind_size & 0x80000000 )
-				throw "malformed mach-o image: dyld bind info size overflow";
+				dyld::throwLiteral("malformed mach-o image: dyld bind info size overflow");
 			if ( dyldInfoCmd->bind_off < offset )
-				throw "malformed mach-o image: dyld bind info overlaps rebase info";
+				dyld::throwLiteral("malformed mach-o image: dyld bind info overlaps rebase info");
 			offset = dyldInfoCmd->bind_off + dyldInfoCmd->bind_size;
 			if ( offset > linkeditFileOffsetEnd )
-				throw "malformed mach-o image: dyld bind info overruns __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: dyld bind info overruns __LINKEDIT");
 		}
 		if ( dyldInfoCmd->weak_bind_size != 0 ) {
 			if ( dyldInfoCmd->weak_bind_size & 0x80000000 )
-				throw "malformed mach-o image: dyld weak bind info size overflow";
+				dyld::throwLiteral("malformed mach-o image: dyld weak bind info size overflow");
 			if ( dyldInfoCmd->weak_bind_off < offset )
-				throw "malformed mach-o image: dyld weak bind info overlaps bind info";
+				dyld::throwLiteral("malformed mach-o image: dyld weak bind info overlaps bind info");
 			offset = dyldInfoCmd->weak_bind_off + dyldInfoCmd->weak_bind_size;
 			if ( offset > linkeditFileOffsetEnd )
-				throw "malformed mach-o image: dyld weak bind info overruns __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: dyld weak bind info overruns __LINKEDIT");
 		}
 		if ( dyldInfoCmd->lazy_bind_size != 0 ) {
 			if ( dyldInfoCmd->lazy_bind_size & 0x80000000 )
-				throw "malformed mach-o image: dyld lazy bind info size overflow";
+				dyld::throwLiteral("malformed mach-o image: dyld lazy bind info size overflow");
 			if ( dyldInfoCmd->lazy_bind_off < offset )
-				throw "malformed mach-o image: dyld lazy bind info overlaps weak bind info";
+				dyld::throwLiteral("malformed mach-o image: dyld lazy bind info overlaps weak bind info");
 			offset = dyldInfoCmd->lazy_bind_off + dyldInfoCmd->lazy_bind_size;
 			if ( offset > linkeditFileOffsetEnd )
-				throw "malformed mach-o image: dyld lazy bind info overruns __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: dyld lazy bind info overruns __LINKEDIT");
 		}
 		if ( dyldInfoCmd->export_size != 0 ) {
 			if ( dyldInfoCmd->export_size & 0x80000000 )
-				throw "malformed mach-o image: dyld export info size overflow";
+				dyld::throwLiteral("malformed mach-o image: dyld export info size overflow");
 			if ( dyldInfoCmd->export_off < offset )
-				throw "malformed mach-o image: dyld export info overlaps lazy bind info";
+				dyld::throwLiteral("malformed mach-o image: dyld export info overlaps lazy bind info");
 			offset = dyldInfoCmd->export_off + dyldInfoCmd->export_size;
 			if ( offset > linkeditFileOffsetEnd )
-				throw "malformed mach-o image: dyld export info overruns __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: dyld export info overruns __LINKEDIT");
 		}
 	}
 
 	if ( !inCache && (chainedFixupsCmd != NULL) && context.strictMachORequired ) {
 		// validate all LC_DYLD_CHAINED_FIXUPS chunks fit in LINKEDIT and don't overlap
 		if ( chainedFixupsCmd->dataoff < linkeditFileOffsetStart )
-			throw "malformed mach-o image: dyld chained fixups info underruns __LINKEDIT";
+			dyld::throwLiteral("malformed mach-o image: dyld chained fixups info underruns __LINKEDIT");
 		if ( (chainedFixupsCmd->dataoff + chainedFixupsCmd->datasize) > linkeditFileOffsetEnd )
-			throw "malformed mach-o image: dyld chained fixups info overruns __LINKEDIT";
+			dyld::throwLiteral("malformed mach-o image: dyld chained fixups info overruns __LINKEDIT");
 	}
 
 	if ( !inCache && (exportsTrieCmd != NULL) && context.strictMachORequired ) {
 		// validate all LC_DYLD_EXPORTS_TRIE chunks fit in LINKEDIT and don't overlap
 		if ( exportsTrieCmd->dataoff < linkeditFileOffsetStart )
-			throw "malformed mach-o image: dyld chained fixups info underruns __LINKEDIT";
+			dyld::throwLiteral("malformed mach-o image: dyld chained fixups info underruns __LINKEDIT");
 		if ( (exportsTrieCmd->dataoff + exportsTrieCmd->datasize) > linkeditFileOffsetEnd )
-			throw "malformed mach-o image: dyld chained fixups info overruns __LINKEDIT";
+			dyld::throwLiteral("malformed mach-o image: dyld chained fixups info overruns __LINKEDIT");
 	}
 
 	if ( symTabCmd != NULL ) {
 		// validate symbol table fits in LINKEDIT
 		if ( (symTabCmd->nsyms > 0) && (symTabCmd->symoff < linkeditFileOffsetStart) )
-			throw "malformed mach-o image: symbol table underruns __LINKEDIT";
+			dyld::throwLiteral("malformed mach-o image: symbol table underruns __LINKEDIT");
 		if ( symTabCmd->nsyms > 0x10000000 )
-			throw "malformed mach-o image: symbol table too large";
+			dyld::throwLiteral("malformed mach-o image: symbol table too large");
 		uint32_t symbolsSize = symTabCmd->nsyms * sizeof(macho_nlist);
 		if ( symbolsSize > linkeditSegCmd->filesize )
-			throw "malformed mach-o image: symbol table overruns __LINKEDIT";
+			dyld::throwLiteral("malformed mach-o image: symbol table overruns __LINKEDIT");
 		if ( symTabCmd->symoff + symbolsSize < symTabCmd->symoff )
-			throw "malformed mach-o image: symbol table size wraps";
+			dyld::throwLiteral("malformed mach-o image: symbol table size wraps");
 		if ( symTabCmd->symoff + symbolsSize > symTabCmd->stroff )
-			throw "malformed mach-o image: symbol table overlaps symbol strings";
+			dyld::throwLiteral("malformed mach-o image: symbol table overlaps symbol strings");
 		if ( symTabCmd->stroff + symTabCmd->strsize < symTabCmd->stroff )
-			throw "malformed mach-o image: symbol string size wraps";
+			dyld::throwLiteral("malformed mach-o image: symbol string size wraps");
 		if ( symTabCmd->stroff + symTabCmd->strsize > linkeditFileOffsetEnd ) {
 			// <rdar://problem/24220313> let old apps overflow as long as it stays within mapped page
 			if ( context.strictMachORequired || (symTabCmd->stroff + symTabCmd->strsize > ((linkeditFileOffsetEnd + 4095) & (-4096))) )
-				throw "malformed mach-o image: symbol strings overrun __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: symbol strings overrun __LINKEDIT");
 		}
 #if TARGET_OS_OSX
 		if ( (symTabCmd->symoff % sizeof(void*)) != 0 ) {
 			// <rdar://53723577> allow old malformed plugins in new app
 			if ( sdkVersion((mach_header*)mh) >= DYLD_PACKED_VERSION(10,15,0) )
-				throw "malformed mach-o image: mis-aligned symbol table __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: mis-aligned symbol table __LINKEDIT");
 		}
 #endif
 		// validate indirect symbol table
 		if ( dynSymbTabCmd->nindirectsyms != 0 ) {
 			if ( dynSymbTabCmd->indirectsymoff < linkeditFileOffsetStart )
-				throw "malformed mach-o image: indirect symbol table underruns __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: indirect symbol table underruns __LINKEDIT");
 			if ( dynSymbTabCmd->nindirectsyms > 0x10000000 )
-				throw "malformed mach-o image: indirect symbol table too large";
+				dyld::throwLiteral("malformed mach-o image: indirect symbol table too large");
 			uint32_t indirectTableSize = dynSymbTabCmd->nindirectsyms * sizeof(uint32_t);
 			if ( indirectTableSize > linkeditSegCmd->filesize )
-				throw "malformed mach-o image: indirect symbol table overruns __LINKEDIT";
+				dyld::throwLiteral("malformed mach-o image: indirect symbol table overruns __LINKEDIT");
 			if ( dynSymbTabCmd->indirectsymoff + indirectTableSize < dynSymbTabCmd->indirectsymoff )
-				throw "malformed mach-o image: indirect symbol table size wraps";
+				dyld::throwLiteral("malformed mach-o image: indirect symbol table size wraps");
 			if ( context.strictMachORequired && (dynSymbTabCmd->indirectsymoff + indirectTableSize > symTabCmd->stroff)  )
-				throw "malformed mach-o image: indirect symbol table overruns string pool";
+				dyld::throwLiteral("malformed mach-o image: indirect symbol table overruns string pool");
 		}
 		if ( (dynSymbTabCmd->nlocalsym > symTabCmd->nsyms) || (dynSymbTabCmd->ilocalsym > symTabCmd->nsyms) )
-			throw "malformed mach-o image: indirect symbol table local symbol count exceeds total symbols";
+			dyld::throwLiteral("malformed mach-o image: indirect symbol table local symbol count exceeds total symbols");
 		if ( dynSymbTabCmd->ilocalsym + dynSymbTabCmd->nlocalsym < dynSymbTabCmd->ilocalsym  )
-			throw "malformed mach-o image: indirect symbol table local symbol count wraps";
+			dyld::throwLiteral("malformed mach-o image: indirect symbol table local symbol count wraps");
 		if ( (dynSymbTabCmd->nextdefsym > symTabCmd->nsyms) || (dynSymbTabCmd->iextdefsym > symTabCmd->nsyms) )
-			throw "malformed mach-o image: indirect symbol table extern symbol count exceeds total symbols";
+			dyld::throwLiteral("malformed mach-o image: indirect symbol table extern symbol count exceeds total symbols");
 		if ( dynSymbTabCmd->iextdefsym + dynSymbTabCmd->nextdefsym < dynSymbTabCmd->iextdefsym  )
-			throw "malformed mach-o image: indirect symbol table extern symbol count wraps";
+			dyld::throwLiteral("malformed mach-o image: indirect symbol table extern symbol count wraps");
 		if ( (dynSymbTabCmd->nundefsym > symTabCmd->nsyms) || (dynSymbTabCmd->iundefsym > symTabCmd->nsyms) )
-			throw "malformed mach-o image: indirect symbol table undefined symbol count exceeds total symbols";
+			dyld::throwLiteral("malformed mach-o image: indirect symbol table undefined symbol count exceeds total symbols");
 		if ( dynSymbTabCmd->iundefsym + dynSymbTabCmd->nundefsym < dynSymbTabCmd->iundefsym  )
-			throw "malformed mach-o image: indirect symbol table undefined symbol count wraps";
+			dyld::throwLiteral("malformed mach-o image: indirect symbol table undefined symbol count wraps");
 	}
 
 
@@ -593,7 +593,7 @@ ImageLoader* ImageLoaderMachO::instantiateMainExecutable(const macho_header* mh,
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
 #if __ppc__
-		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+		dyld::throwLiteral("the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet");
 #else
 		return ImageLoaderMachOCompressed::instantiateMainExecutable(mh, slide, path, segCount, libCount, context);
 #endif
@@ -601,7 +601,7 @@ ImageLoader* ImageLoaderMachO::instantiateMainExecutable(const macho_header* mh,
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateMainExecutable(mh, slide, path, segCount, libCount, context);
 #else
-		throw "missing LC_DYLD_INFO load command";
+		dyld::throwLiteral("missing LC_DYLD_INFO load command");
 #endif
 }
 
@@ -619,7 +619,7 @@ ImageLoader* ImageLoaderMachO::instantiateFromFile(const char* path, int fd, con
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
 #if __ppc__
-		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+		dyld::throwLiteral("the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet");
 #else
 		return ImageLoaderMachOCompressed::instantiateFromFile(path, fd, firstPages, firstPagesSize, offsetInFat, lenInFat, info, segCount, libCount, codeSigCmd, encryptCmd, context);
 #endif
@@ -627,7 +627,7 @@ ImageLoader* ImageLoaderMachO::instantiateFromFile(const char* path, int fd, con
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromFile(path, fd, firstPages, firstPagesSize, offsetInFat, lenInFat, info, segCount, libCount, codeSigCmd, context);
 #else
-		throw "missing LC_DYLD_INFO load command";
+		dyld::throwLiteral("missing LC_DYLD_INFO load command");
 #endif
 }
 
@@ -644,7 +644,7 @@ ImageLoader* ImageLoaderMachO::instantiateFromCache(const macho_header* mh, cons
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
 #if __ppc__
-		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+		dyld::throwLiteral("the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet");
 #else
 		return ImageLoaderMachOCompressed::instantiateFromCache(mh, path, slide, info, segCount, libCount, context);
 #endif
@@ -652,7 +652,7 @@ ImageLoader* ImageLoaderMachO::instantiateFromCache(const macho_header* mh, cons
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromCache(mh, path, slide, info, segCount, libCount, context);
 #else
-		throw "missing LC_DYLD_INFO load command";
+		dyld::throwLiteral("missing LC_DYLD_INFO load command");
 #endif
 }
 
@@ -668,7 +668,7 @@ ImageLoader* ImageLoaderMachO::instantiateFromMemory(const char* moduleName, con
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
 #if __ppc__
-		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+		dyld::throwLiteral("the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet");
 #else
 		return ImageLoaderMachOCompressed::instantiateFromMemory(moduleName, mh, len, segCount, libCount, context);
 #endif
@@ -676,7 +676,7 @@ ImageLoader* ImageLoaderMachO::instantiateFromMemory(const char* moduleName, con
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromMemory(moduleName, mh, len, segCount, libCount, context);
 #else
-		throw "missing LC_DYLD_INFO load command";
+		dyld::throwLiteral("missing LC_DYLD_INFO load command");
 #endif
 }
 
@@ -1385,7 +1385,7 @@ void* ImageLoaderMachO::getEntryFromLC_MAIN() const
 				return entry;
 			}
 			else
-				throw "LC_MAIN entryoff is out of range";
+				dyld::throwLiteral("LC_MAIN entryoff is out of range");
 		}
 		cmd = (const struct load_command*)(((char*)cmd)+cmd->cmdsize);
 	}
@@ -1426,7 +1426,7 @@ void* ImageLoaderMachO::getEntryFromLC_UNIXTHREAD() const
 		}
 		cmd = (const struct load_command*)(((char*)cmd)+cmd->cmdsize);
 	}
-	throw "no valid entry point";
+	dyld::throwLiteral("no valid entry point");
 }
 
 bool ImageLoaderMachO::needsAddedLibSystemDepency(unsigned int libCount, const macho_header* mh)
@@ -2613,7 +2613,7 @@ intptr_t ImageLoaderMachO::assignSegmentAddresses(const LinkContext& context, si
 			slide = addr - lowAddr + segmentReAlignSlide;
 		} else if ( extraAllocationSize ) {
 			if (!reserveAddressRange(highAddr, extraAllocationSize)) {
-				throw "failed to reserve space for aot";
+				dyld::throwLiteral("failed to reserve space for aot");
 			}
 		}
 	} 
@@ -2636,7 +2636,7 @@ intptr_t ImageLoaderMachO::assignSegmentAddresses(const LinkContext& context, si
 		}
 	}
 	else {
-		throw "mach-o does not support independently sliding segments";
+		dyld::throwLiteral("mach-o does not support independently sliding segments");
 	}
 	return slide;
 }
@@ -2679,7 +2679,7 @@ uintptr_t ImageLoaderMachO::reserveAnAddressRange(size_t length, const ImageLoad
 #endif
 	kern_return_t r2 = vm_alloc(&addr, size, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(VM_MEMORY_DYLIB));
 	if ( r2 != KERN_SUCCESS )
-		throw "out of address space";
+		dyld::throwLiteral("out of address space");
 
 	return addr;
 }
@@ -2886,7 +2886,7 @@ void ImageLoaderMachO::mapSegments(const void* memoryImage, uint64_t imageLen, c
 		vm_size_t size = segFileSize(i);
 		kern_return_t r = vm_copy(mach_task_self(), srcAddr, size, loadAddress);
 		if ( r != KERN_SUCCESS ) 
-			throw "can't map segment";
+			dyld::throwLiteral("can't map segment");
 		if ( context.verboseMapping )
 			dyld::log("%18s at 0x%08lX->0x%08lX\n", segName(i), (uintptr_t)loadAddress, (uintptr_t)loadAddress+size-1);
 	}
