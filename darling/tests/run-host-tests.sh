@@ -20,4 +20,5 @@ trap 'rm -rf "$tmp"' EXIT
 if command -v ruby >/dev/null 2>&1; then
 	ruby "$root/tests/dyld-fast-triewalk.rb" "$root"
 	ruby "$root/tests/host-page-mapping.rb" "$root"
+	ruby "$root/tests/dyld-objc-header-table.rb" "$root"
 fi
