@@ -343,6 +343,22 @@ bool DyldSharedCache::inCache(const void* addr, size_t length, bool& readOnly) c
     if ( addr < this )
         return false;
 
+    if ( dyld_cache_header_is_split(header) ) {
+        // The legacy mapping array of a split cache's main file covers only its own mappings; walk every file's.
+        const uint64_t unslid = (uint64_t)((uintptr_t)addr - ((uintptr_t)this - (uintptr_t)header.sharedRegionStart));
+        __block bool found = false;
+        __block bool ro = false;
+        forEachRegion(^(const void*, uint64_t vmAddr, uint64_t size, uint32_t initProt, uint32_t, uint64_t) {
+            if ( !found && (unslid >= vmAddr) && ((unslid - vmAddr) < size) && (length <= size - (unslid - vmAddr)) ) {
+                found = true;
+                ro = ((initProt & VM_PROT_WRITE) == 0);
+            }
+        });
+        if ( found )
+            readOnly = ro;
+        return found;
+    }
+
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     uintptr_t slide = (uintptr_t)this - (uintptr_t)(mappings[0].address);
     uintptr_t unslidStart = (uintptr_t)addr - slide;
