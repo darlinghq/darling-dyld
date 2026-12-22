@@ -759,6 +759,22 @@ bool dyld_program_minos_at_least(dyld_build_version_t version) {
     return dyld3::dyld_program_minos_at_least(version);
 }
 
+uint64_t dyld_get_program_sdk_version_token() {
+    return dyld3::dyld_get_program_sdk_version_token();
+}
+
+uint64_t dyld_get_program_minos_version_token() {
+    return dyld3::dyld_get_program_minos_version_token();
+}
+
+dyld_platform_t dyld_version_token_get_platform(uint64_t token) {
+    return dyld3::dyld_version_token_get_platform(token);
+}
+
+bool dyld_version_token_at_least(uint64_t token, dyld_build_version_t version) {
+    return dyld3::dyld_version_token_at_least(token, version);
+}
+
 // Function that walks through the load commands and calls the internal block for every version found
 // Intended as a fallback for very complex (and rare) version checks, or for tools that need to
 // print our everything for diagnostic reasons
