@@ -236,7 +236,7 @@ DRIVER = <<~'CPP'
       kDuplicateCount = kObjectArray + 8,
       kDuplicates     = kDuplicateCount + 4,
       kName           = 0x500,
-      kImages         = 0x800,            // objc_headeropt_rw_t, at an offset from the objc_opt_t itself
+      kImages         = 0x800,            // objc_headeropt_rw_view_t, at an offset from the objc_opt_t itself
   };
 
   static uint8_t* const gFixture = gCacheStorage.mapping;
@@ -283,7 +283,7 @@ DRIVER = <<~'CPP'
       write64(tableBase() + kDuplicates + 8 * slot, ((uint64_t)imageIndex << 48) | (objectOffset << 1));
   }
 
-  // objc_headeropt_rw_t: count, entsize, then one header_info_rw word per image whose low bit is that
+  // objc_headeropt_rw_view_t: count, entsize, then one objc_rw_entry_view_t word per image whose low bit is that
   // image's loaded bit. objc_opt_t's offset leads from the fixture base, like the class table's does.
   static void setImages(uint32_t count)
   {
@@ -396,7 +396,7 @@ DRIVER = <<~'CPP'
       beginTable("WideStride");
       setObject(0x1234, 2);
       setImages(8);
-      write32(gFixture + kImages + 4, 16);                  // entries larger than one header_info_rw
+      write32(gFixture + kImages + 4, 16);                  // entries larger than one objc_rw_entry_view_t
       write64(gFixture + kImages + 8 + 16 * 2, 1);          // image 2 loaded, at two strides of 16
       useFixtureTable(kTableOffset, 0);
       resetInvocation();
@@ -475,7 +475,7 @@ DRIVER = <<~'CPP'
       setImages(8);
       setImageLoaded(1, true);            // the word a stride of 4 lands on for entry 2: a missing stride
                                           // check would report that image's bit as entry 2's
-      write32(gFixture + kImages + 4, 4); // an entry stride too small to hold one header_info_rw
+      write32(gFixture + kImages + 4, 4); // an entry stride too small to hold one objc_rw_entry_view_t
       useFixtureTable(kTableOffset, 0);
       resetInvocation();
       enumerateClass("ShortStride");
@@ -590,10 +590,10 @@ Dir.mktmpdir('dyld-objc-enumeration-') do |dir|
      "if ( (table < cacheBegin) || (entries > cacheEnd)",
      "if ( (table == ~0ull) || (entries > cacheEnd)", false],
     ['an index past the image table is not loaded',
-     "if ( (index >= count) || (entsize < sizeof(header_info_rw)) )\n            return false;",
-     "if ( (false) || (entsize < sizeof(header_info_rw)) )\n            return false;", false],
+     "if ( (index >= count) || (entsize < sizeof(objc_rw_entry_view_t)) )\n            return false;",
+     "if ( (false) || (entsize < sizeof(objc_rw_entry_view_t)) )\n            return false;", false],
     ['a stride smaller than one entry is not loaded',
-     "if ( (index >= count) || (entsize < sizeof(header_info_rw)) )\n            return false;",
+     "if ( (index >= count) || (entsize < sizeof(objc_rw_entry_view_t)) )\n            return false;",
      "if ( index >= count )\n            return false;", false],
     ['the rw table stays inside the cache mapping',
      "if ( (table < cacheBegin) || (entries > cacheEnd)\n\t\t\t|| ((uint64_t)images->count * images->entsize > cacheEnd - entries) )\n\t\treturn;",
@@ -612,7 +612,7 @@ Dir.mktmpdir('dyld-objc-enumeration-') do |dir|
     ['a duplicate index past the array is refused',
      "if ( (first > total) || (count > total - first) )\n            return;",
      "if ( (count > total - first) )\n            return;", false],
-    ['the rw entries are spaced by the table stride', 'headers + index * entsize', 'headers + index * sizeof(header_info_rw)', false],
+    ['the rw entries are spaced by the table stride', 'headers + index * entsize', 'headers + index * sizeof(objc_rw_entry_view_t)', false],
     ['a name must equal the stored string', 'if ( 0 != strcmp(key, result) )', 'if ( result == nullptr )', false],
     ['a duplicate stops when the block asks', "if ( stopObjects )\n                break;",
      "if ( false )\n                break;", false],
