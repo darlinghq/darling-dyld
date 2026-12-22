@@ -38,5 +38,5 @@ ordinal -1, the flat program with ordinal -2), prints a transcript of return cod
 lines (names only: no slot, no pid, no addresses) and diffs it with the expected file; exit 1 on a difference. Set the variable
 on the guest command, never on the launcher: the launcher forwards its environment to launchd.
 
-The hooks (`sBindKind`, the ordinals, forcing the lazy binds, the `issetugid()` gate) have no host test; this transcript is
-their check. The gate itself cannot be tested without a setuid binary (needs root): it is by reading of src/dyld2.cpp.
+The hooks (`sBindKind`, the ordinals, forcing the lazy binds, the restricted-process gate) have no host test here; this
+transcript is their check. A restricted process never reads the variable (tests/restricted-env.rb).
