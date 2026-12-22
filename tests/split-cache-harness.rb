@@ -66,6 +66,7 @@ module SplitCacheHarness
   CPP
   OBJC_DECLS = <<~'CPP'.strip
       const dyld3::closure::ImageArray *cachedDylibsImageArray() const;
+      const uint8_t *objcOptROContent(size_t *sectionSize) const;
       const objc_opt::objc_opt_t *objcOpt() const;
       const void *objcOptPtrs() const;
   CPP

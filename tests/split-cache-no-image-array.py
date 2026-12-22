@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host test of the DyldSharedCache members that a process with a split cache reaches and that must not trust the closure
-image array, which a split cache does not have (dylibsImageArrayAddr is 0): objcOpt, objcOptPtrs, getObjCConstantRange,
+image array, which a split cache does not have (dylibsImageArrayAddr is 0): objcOptROContent, objcOpt, objcOptPtrs, getObjCConstantRange,
 changeDataConstPermissions and getIndexedImagePath. Synthetic data only, no Apple content.
 
 The members are cut out of dyld3/shared-cache/DyldSharedCache.cpp and compiled with the host C++ compiler against a small
@@ -23,6 +23,7 @@ names = [
     r"const dyld_cache_image_info\* DyldSharedCache::imageTable\(",
     r"bool DyldSharedCache::isSplitCache\(",
     r"const dyld3::closure::ImageArray\* DyldSharedCache::cachedDylibsImageArray\(",
+    r"const uint8_t\* DyldSharedCache::objcOptROContent\(",
     r"const objc_opt::objc_opt_t\* DyldSharedCache::objcOpt\(",
     r"const void\* DyldSharedCache::objcOptPtrs\(",
     r"std::pair<const void\*, uint64_t> DyldSharedCache::getObjCConstantRange\(",
@@ -89,6 +90,7 @@ public:
     const dyld_cache_image_info* imageTable(uint32_t& count) const;
     bool isSplitCache() const;
     const dyld3::closure::ImageArray* cachedDylibsImageArray() const;
+    const uint8_t* objcOptROContent(size_t* sectionSize) const;
     const objc_opt::objc_opt_t* objcOpt() const;
     const void* objcOptPtrs() const;
     std::pair<const void*, uint64_t> getObjCConstantRange() const;
