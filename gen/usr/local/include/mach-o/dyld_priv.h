@@ -1098,6 +1098,11 @@ extern struct _dyld_section_info_result _dyld_lookup_section_info(const struct m
                                                                   enum _dyld_section_location_kind kind);
 
 
+// The cache's pre-optimized objc tables, null when the cache does not carry libobjc.
+extern const void* _dyld_for_objc_header_opt_ro(void);
+extern void* _dyld_for_objc_header_opt_rw(void);
+
+
 // called by exit() before it calls cxa_finalize() so that thread_local
 // objects are destroyed before global objects.
 extern void _tlv_exit(void);
