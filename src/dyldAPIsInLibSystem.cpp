@@ -1963,20 +1963,6 @@ bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
 	return p(imageIndex);
 }
 
-uint32_t _dyld_objc_class_count()
-{
-	if ( gUseDyld3 )
-		return dyld3::_dyld_objc_class_count();
-
-	DYLD_NO_LOCK_THIS_BLOCK;
-	typedef uint32_t (*funcType)(void);
-	static funcType __ptrauth_dyld_function_ptr p = NULL;
-
-	if(p == NULL)
-		dyld_func_lookup_and_resign("__dyld_objc_class_count", &p);
-	return p();
-}
-
 // The Swift runtime's other dyld SPIs. Darling serves none of the cache's Swift or objc preoptimization tables, so each
 // lookup answers "not found" (NULL, false) and the version is 0, meaning "no optimizations". The Swift runtime then ignores
 // the find_* answers and the shared cache range, and scans every conformance section, which does not depend on
@@ -2086,10 +2072,14 @@ dyld_process_t dyld_process_create_for_current_task(void)
 
 dyld_process_t dyld_process_create_for_task(mach_port_t task, kern_return_t* kr)
 {
-    // a caller may hold a read port of its own task, whose name is not mach_task_self()
+    // A caller may hold a read port of its own task, whose name is not mach_task_self(). Darling reads no other task.
+    // QUIRK: for a task the caller cannot read (MACH_PORT_NULL, or a port that names no task) the result is NULL and
+    // KERN_FAILURE. dyld_introspection.h is SPI and documents no error codes. Evidence: black-box observation on
+    // macOS 26.7.3 x86_64 (tier 2), the same for programs linked against the 10.13, 11.0 and 26 SDKs.
+    // Test: tests/dyld-introspection.rb (create_for_task with MACH_PORT_NULL and with a bogus port).
     if ( !mach_task_is_self(task) ) {
         if ( kr != nullptr )
-            *kr = KERN_NOT_SUPPORTED;
+            *kr = KERN_FAILURE;
         return nullptr;
     }
     dyld_process_t process = dyld_process_create_for_current_task();
@@ -2648,6 +2638,34 @@ const char* _dyld_get_objc_selector(const char* selName)
         return dyld3::_dyld_get_objc_selector(selName);
 
     return nullptr;
+}
+
+const void* _dyld_for_objc_header_opt_ro(void)
+{
+    if ( gUseDyld3 )
+        return dyld3::_dyld_for_objc_header_opt_ro();
+
+    return (gObjCOpt != nullptr) ? gObjCOpt->headeropt_ro() : nullptr;
+}
+
+void* _dyld_for_objc_header_opt_rw(void)
+{
+    if ( gUseDyld3 )
+        return dyld3::_dyld_for_objc_header_opt_rw();
+
+    return (gObjCOpt != nullptr) ? gObjCOpt->headeropt_rw() : nullptr;
+}
+
+uint32_t _dyld_objc_class_count(void)
+{
+    if ( gUseDyld3 )
+        return dyld3::_dyld_objc_class_count();
+
+    const objc_opt::objc_opt_t* opt = gObjCOpt;
+    if ( opt == nullptr )
+        return 0;
+    const objc::ClassHashTable* classes = opt->classOpt();
+    return (classes != nullptr) ? classes->classCount() : 0;
 }
 
 // This dyld2 loader does not allocate a separate protected dyld stack.
