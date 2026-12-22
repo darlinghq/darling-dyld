@@ -12,6 +12,7 @@ dyld2_h = File.read("#{root}/src/dyld2.h")
 runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
 runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
 without_root = dyld2[/^static const char\* pathWithoutRoot\(.*?^\}/m] or abort 'pathWithoutRoot missing'
+memo = dyld2[/^static const unsigned kRealpathDirMemoMax.*?^static char\* realpathMemoizingDir\(.*?^\}/m] or abort 'realpathMemoizingDir missing'
 spelling = dyld2[/^static bool findInSharedCacheImageBySpelling\(.*?^\}/m] or abort 'findInSharedCacheImageBySpelling missing'
 load5 = dyld2[/^static ImageLoader\* loadPhase5load\(.*?^\}/m] or abort 'loadPhase5load missing'
 relative = dyld2[/^static bool isFileRelativePath\(.*?^\}/m] or abort 'isFileRelativePath missing'
@@ -148,6 +149,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       static int gRealpathCalls = 0;
       static char* countedRealpath(const char* path, char* resolved) { ++gRealpathCalls; return ::realpath(path, resolved); }
       #define realpath countedRealpath
+      #{memo}
       #{spelling}
       #undef realpath
       #{load5}

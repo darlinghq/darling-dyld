@@ -4081,6 +4081,64 @@ static const char* pathWithoutIOSMacRoot(const char* path)
 }
 
 #if !__ppc__ // the ppc dyld has no shared cache
+// realpath() walks every component with an lstat/readlink: about 8 syscalls per image, and a launch resolves thousands of
+// images from a few dozen directories. The canonical directory is resolved once and remembered; only the leaf is checked.
+// Directories do not change identity during one launch in a way dyld cares about, and dyld2 loads on one thread.
+static const unsigned kRealpathDirMemoMax = 256;
+static struct { char* dir; char* canonical; } sRealpathDirMemo[kRealpathDirMemoMax];
+static unsigned sRealpathDirMemoCount = 0;
+
+// Same result as realpath(path, resolved), errno included, for an absolute path.
+static char* realpathMemoizingDir(const char* path, char (&resolved)[PATH_MAX])
+{
+	const char* const slash = strrchr(path, '/');
+	if ( (slash == NULL) || (slash == path) )
+		return realpath(path, resolved);   // not absolute, or a child of the root: the full walk is one component
+	const char* const leaf = slash + 1;
+	if ( (*leaf == '\0') || (strcmp(leaf, ".") == 0) || (strcmp(leaf, "..") == 0) )
+		return realpath(path, resolved);   // a trailing slash, "." and ".." are resolved by the full walk
+	const size_t dirLen = slash - path;
+	const size_t leafLen = strlen(leaf);
+	char dir[PATH_MAX];
+	if ( dirLen >= sizeof(dir) )
+		return realpath(path, resolved);
+	memcpy(dir, path, dirLen);
+	dir[dirLen] = '\0';
+	char canonicalBuf[PATH_MAX];
+	const char* canonical = NULL;
+	for (unsigned i = 0; i < sRealpathDirMemoCount; ++i) {
+		if ( strcmp(sRealpathDirMemo[i].dir, dir) == 0 ) {
+			canonical = sRealpathDirMemo[i].canonical;
+			break;
+		}
+	}
+	if ( canonical == NULL ) {
+		if ( realpath(dir, canonicalBuf) == NULL )
+			return realpath(path, resolved);   // the full walk fails the same way
+		canonical = canonicalBuf;
+		if ( sRealpathDirMemoCount < kRealpathDirMemoMax ) {
+			sRealpathDirMemo[sRealpathDirMemoCount].dir = strdup(dir);
+			sRealpathDirMemo[sRealpathDirMemoCount].canonical = strdup(canonicalBuf);
+			++sRealpathDirMemoCount;
+		}
+	}
+	const size_t canonicalLen = strlen(canonical);
+	const bool canonicalIsRoot = (canonical[0] == '/') && (canonical[1] == '\0');
+	const size_t joinedLen = canonicalLen + (canonicalIsRoot ? 0 : 1) + leafLen;
+	if ( joinedLen >= PATH_MAX )
+		return realpath(path, resolved);
+	char joined[PATH_MAX];
+	const size_t prefixLen = canonicalIsRoot ? 0 : canonicalLen;
+	memcpy(joined, canonical, prefixLen);
+	joined[prefixLen] = '/';
+	memcpy(&joined[prefixLen + 1], leaf, leafLen + 1);
+	struct stat leafStat;
+	if ( (lstat(joined, &leafStat) != 0) || S_ISLNK(leafStat.st_mode) )
+		return realpath(path, resolved);   // a missing leaf fails like realpath(), a symlinked leaf needs the walk
+	memcpy(resolved, joined, joinedLen + 1);
+	return resolved;
+}
+
 // The split cache's path table lists the canonical install name and the aliases its builder recorded; a path that reaches
 // a cache image only through directory symlinks (CoreServices.framework/Frameworks/LaunchServices.framework/LaunchServices
 // goes through two) is in neither. Every spelling of a cache image's path has to get the same decision from the policy,
@@ -4100,7 +4158,7 @@ static bool findInSharedCacheImageBySpelling(const char* path, char (&resolved)[
 	struct stat statBuf;
 	if ( dyld3::stat(path, &statBuf) != 0 )
 		return false;
-	if ( realpath(path, resolved) == NULL )
+	if ( realpathMemoizingDir(path, resolved) == NULL )
 		return false;
 	const char* const resolvedAsCacheKnowsIt = pathWithoutRoot(resolved);
 	if ( strcmp(resolvedAsCacheKnowsIt, asCacheKnowsIt) == 0 )

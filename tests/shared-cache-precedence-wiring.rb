@@ -13,6 +13,7 @@ runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
 runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
 without_root = dyld2[/^static const char\* pathWithoutRoot\(.*?^\}/m] or abort 'pathWithoutRoot missing'
 ios_root = dyld2[/^static const char\* pathWithoutIOSMacRoot\(.*?^\}/m] or abort 'pathWithoutIOSMacRoot missing'
+memo = dyld2[/^static const unsigned kRealpathDirMemoMax.*?^static char\* realpathMemoizingDir\(.*?^\}/m] or abort 'realpathMemoizingDir missing'
 spelling = dyld2[/^static bool findInSharedCacheImageBySpelling\(.*?^\}/m] or abort 'findInSharedCacheImageBySpelling missing'
 load5 = dyld2[/^static ImageLoader\* loadPhase5load\(.*?^\}/m] or abort 'loadPhase5load missing'
 relative = dyld2[/^static bool isFileRelativePath\(.*?^\}/m] or abort 'isFileRelativePath missing'
@@ -139,6 +140,7 @@ Dir.mktmpdir('shared-cache-precedence-wiring-') do |dir|
       #{in_cache}
       #{without_root}
       #{ios_root}
+      #{memo}
       #{spelling}
       #{load5}
     }
