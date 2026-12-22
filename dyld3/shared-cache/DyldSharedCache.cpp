@@ -1589,7 +1589,10 @@ const uint8_t* DyldSharedCache::legacyCacheDataRegionBuffer() const
 }
 
 #if !BUILDING_LIBDSC
-const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
+const uint8_t* DyldSharedCache::objcOptROContent(size_t* sectionSize) const {
+    if ( sectionSize != nullptr )
+        *sectionSize = 0;
+
     // Find the objc image
     const dyld3::MachOAnalyzer* objcMA = nullptr;
 
@@ -1599,6 +1602,8 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
         if ( images == nullptr )
             return nullptr;     // a split cache has no image array: no objc tables yet
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
+        if ( image == nullptr )
+            return nullptr;
         objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
     } else {
         return nullptr;
@@ -1606,6 +1611,7 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
 
     // If we found the objc image, then try to find the read-only data inside.
     __block const uint8_t* objcROContent = nullptr;
+    __block uint64_t objcROSize = 0;
     int64_t slide = objcMA->getSlide();
     objcMA->forEachSection(^(const dyld3::MachOAnalyzer::SectionInfo& info, bool malformedSectionRange, bool& stop) {
         if (strcmp(info.segInfo.segName, "__TEXT") != 0)
@@ -1617,8 +1623,16 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
             return;
         }
         objcROContent = (uint8_t*)(info.sectAddr + slide);
+        objcROSize = info.sectSize;
     });
 
+    if ( (objcROContent != nullptr) && (sectionSize != nullptr) )
+        *sectionSize = (size_t)objcROSize;
+    return objcROContent;
+}
+
+const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
+    const uint8_t* objcROContent = objcOptROContent(nullptr);
     if (objcROContent == nullptr)
         return nullptr;
 
