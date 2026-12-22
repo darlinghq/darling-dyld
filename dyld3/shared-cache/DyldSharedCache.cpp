@@ -1590,7 +1590,10 @@ const uint8_t* DyldSharedCache::legacyCacheDataRegionBuffer() const
 }
 
 #if !BUILDING_LIBDSC
-const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
+const uint8_t* DyldSharedCache::objcOptROContent(size_t* sectionSize) const {
+    if ( sectionSize != nullptr )
+        *sectionSize = 0;
+
     // Find the objc image. A split cache has no dyld3 image array, so libobjc is located through
     // its image table and the array is never read.
     const dyld3::MachOAnalyzer* objcMA = nullptr;
@@ -1620,6 +1623,7 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
 
     // If we found the objc image, then try to find the read-only data inside.
     __block const uint8_t* objcROContent = nullptr;
+    __block uint64_t objcROSize = 0;
     int64_t slide = objcMA->getSlide();
     objcMA->forEachSection(^(const dyld3::MachOAnalyzer::SectionInfo& info, bool malformedSectionRange, bool& stop) {
         if (strcmp(info.segInfo.segName, "__TEXT") != 0)
@@ -1630,15 +1634,22 @@ const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
             stop = true;
             return;
         }
-        // the section must hold the whole version-16 objc_opt_t the caller will read
-        if ( info.sectSize < sizeof(objc_opt::objc_opt_t) ) {
-            stop = true;
-            return;
-        }
         objcROContent = (uint8_t*)(info.sectAddr + slide);
+        objcROSize = info.sectSize;
     });
 
+    if ( (objcROContent != nullptr) && (sectionSize != nullptr) )
+        *sectionSize = (size_t)objcROSize;
+    return objcROContent;
+}
+
+const objc_opt::objc_opt_t* DyldSharedCache::objcOpt() const {
+    size_t objcROSize;
+    const uint8_t* objcROContent = objcOptROContent(&objcROSize);
     if (objcROContent == nullptr)
+        return nullptr;
+    // the section must hold the whole version-16 objc_opt_t read here
+    if ( objcROSize < sizeof(objc_opt::objc_opt_t) )
         return nullptr;
 
     const objc_opt::objc_opt_t* optObjCHeader = (const objc_opt::objc_opt_t*)objcROContent;

@@ -15,6 +15,7 @@ require_relative 'split-cache-harness'
 
 cache_src = File.read("#{root}/dyld3/shared-cache/DyldSharedCache.cpp")
 objc_opt_fn = cache_src[/^const objc_opt::objc_opt_t\* DyldSharedCache::objcOpt\(\) const \{.*?^\}/m] or abort 'objcOpt missing'
+objc_ro_fn = cache_src[/^const uint8_t\* DyldSharedCache::objcOptROContent\(size_t\* sectionSize\) const \{.*?^\}/m] or abort 'objcOptROContent missing'
 objc_ptrs_fn = cache_src[/^const void\* DyldSharedCache::objcOptPtrs\(\) const \{.*?^\}/m] or abort 'objcOptPtrs missing'
 
 test_source = lambda do |opt_fn|
@@ -30,6 +31,7 @@ test_source = lambda do |opt_fn|
       return start + start[2 + len + 1] + 1;   // past the terminal-size byte, at the terminal info
     }
     }
+    #{objc_ro_fn}
     #{opt_fn}
     #{objc_ptrs_fn}
 
@@ -158,11 +160,11 @@ Dir.mktmpdir('split-cache-objc-') do |dir|
     # [description, text to replace, replacement, the variant that must notice]
     probes = [
       ['the size check is the old version-15 size, not the whole struct',
-       'info.sectSize < sizeof(objc_opt::objc_opt_t)', 'info.sectSize < 32', 'objc_mid_ro'],
+       'objcROSize < sizeof(objc_opt::objc_opt_t)', 'objcROSize < 32', 'objc_mid_ro'],
       ['the size check is one byte short of the struct',
-       'info.sectSize < sizeof(objc_opt::objc_opt_t)', 'info.sectSize < 47', 'objc_edge_ro'],
-      ['the section size is not checked', 'info.sectSize < sizeof(objc_opt::objc_opt_t)', 'false', 'objc_short_ro'],
-      ['a short section is not read past its end', 'info.sectSize < sizeof(objc_opt::objc_opt_t)', 'info.sectSize < 1', 'objc_short_ro'],
+       'objcROSize < sizeof(objc_opt::objc_opt_t)', 'objcROSize < 47', 'objc_edge_ro'],
+      ['the section size is not checked', 'objcROSize < sizeof(objc_opt::objc_opt_t)', 'false', 'objc_short_ro'],
+      ['a short section is not read past its end', 'objcROSize < sizeof(objc_opt::objc_opt_t)', 'objcROSize < 1', 'objc_short_ro'],
     ]
     probes.each do |name, from, to, variant|
       abort "probe text not found: #{name}" unless objc_opt_fn.include?(from)
