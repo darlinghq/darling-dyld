@@ -2422,6 +2422,11 @@ static void printEnvironmentVariables(const char* envp[])
 	}
 }
 
+#ifdef DARLING
+// Set when DYLD_ROOT_PATH does not apply to the main executable (see _main)
+static bool sRootPathIgnored = false;
+#endif
+
 void processDyldEnvironmentVariable(const char* key, const char* value, const char* mainExecutableDir)
 {
 	if ( strcmp(key, "DYLD_FRAMEWORK_PATH") == 0 ) {
@@ -2442,6 +2447,10 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	}
 #if SUPPORT_ROOT_PATH
 	else if ( (strcmp(key, "DYLD_ROOT_PATH") == 0) || (strcmp(key, "DYLD_PATHS_ROOT") == 0) ) {
+#ifdef DARLING
+		if ( sRootPathIgnored )
+			return;
+#endif
 		if ( strcmp(value, "/") != 0 ) {
 			gLinkContext.rootPaths = parseColonList(value, mainExecutableDir);
 			for (int i=0; gLinkContext.rootPaths[i] != NULL; ++i) {
@@ -7410,7 +7419,31 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 
 	// if this is host dyld, check to see if iOS simulator is being run
 	const char* rootPath = _simple_getenv(envp, "DYLD_ROOT_PATH");
+#ifdef DARLING
+	// QUIRK: DYLD_ROOT_PATH applies only to a simulator program (it starts the
+	// simulator's dyld and roots its libraries); any other program that
+	// inherits it, such as a macOS tool started from a simulator's
+	// environment, ignores it: it neither hands over to <root>/usr/lib/dyld_sim
+	// nor loads libraries from the root, and the variable stays in its
+	// environment. Evidence: black-box observation on macOS 26.7.3 x86_64
+	// (tier 2; a macOS program with usr/lib/dyld_sim and a junk system
+	// library in the named root runs and loads the real library).
+	// Test: tests/src/dyld_root_path_simulator_only.c
+	if ( rootPath != NULL ) {
+		__block bool simulatorProgram = false;
+		((dyld3::MachOFile*)mainExecutableMH)->forEachSupportedPlatform(^(dyld3::Platform platform, uint32_t minOS, uint32_t sdk) {
+			if ( dyld3::MachOFile::isSimulatorPlatform(platform) )
+				simulatorProgram = true;
+		});
+		if ( !simulatorProgram ) {
+			sRootPathIgnored = true;
+			rootPath = NULL;
+		}
+	}
 	if ( (rootPath != NULL) ) {
+#else
+	if ( (rootPath != NULL) ) {
+#endif
 		// look to see if simulator has its own dyld
 		char simDyldPath[PATH_MAX]; 
 		strlcpy(simDyldPath, rootPath, PATH_MAX);
@@ -7546,6 +7579,20 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		checkEnvironmentVariables(envp);
 		defaultUninitializedFallbackPaths(envp);
 	}
+#ifdef DARLING
+	// Darling's own system root, for a program started before the prefix is
+	// the root of the file system (mldr sets this private variable instead of
+	// DYLD_ROOT_PATH, so that it applies to every program). It is not passed
+	// on: the program it is meant for removes it before running another.
+	if ( gLinkContext.rootPaths == NULL ) {
+		const char* systemRoot = _simple_getenv(envp, "__DARLING_SYSTEM_ROOT");
+		if ( (systemRoot != NULL) && (systemRoot[0] == '/') && (strcmp(systemRoot, "/") != 0) ) {
+			gLinkContext.rootPaths = parseColonList(systemRoot, NULL);
+			// as with DYLD_ROOT_PATH, only dyld2 mode applies a root
+			sEnv.hasOverride = true;
+		}
+	}
+#endif
 #if TARGET_OS_OSX
 	switch (gProcessInfo->platform) {
 #if (TARGET_OS_OSX && TARGET_CPU_ARM64)
