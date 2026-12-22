@@ -90,7 +90,13 @@ UNREACHABLE(pthread_key_init_np)
 // libc's assertion failure report
 UNREACHABLE(dlsym)
 UNREACHABLE(dladdr)
-// Only used with a shared cache, which this build does not map: without one pageInLinkingMode is 0
-// (DyldProcessConfig.cpp) and dyld does not move into the cache (dyldMain.cpp).
-UNREACHABLE(__map_with_linking_np)
+// only used by a dyld that moved into the shared cache (dyldMain.cpp)
 UNREACHABLE(proc_set_dyld_all_image_info)
+
+// Page-in linking is a kernel service that Darling does not have. Both callers (Loader.cpp,
+// SharedCacheRuntime.cpp) then apply the fixups in process.
+int __map_with_linking_np(void)
+{
+	errno = ENOTSUP;
+	return -1;
+}
