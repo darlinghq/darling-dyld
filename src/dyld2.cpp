@@ -4923,7 +4923,7 @@ static void checkCacheControlAgainstCache()
 		dyld3::SharedCacheFindDylibResults found;
 		if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, entry, &found) && (strcmp(found.pathInCache, entry) != 0) )
 			halt(mkstringf("DARLING_DYLD_FROM_DARLING: '%s' is an alias, the cache's install name is '%s'\n", entry, found.pathInCache));
-		// the load looks at <root><name> with the first DYLD_ROOT_PATH entry (loadPhase0), and a file missing there aborts the load
+		// the load looks at <root><name> with the first root path (loadPhase0; DYLD_ROOT_PATH for a simulator program, else __DARLING_SYSTEM_ROOT), and a file missing there aborts the load
 		char rooted[PATH_MAX];
 		const char* root = ( gLinkContext.rootPaths != NULL ) ? gLinkContext.rootPaths[0] : "";
 		struct stat statBuf;

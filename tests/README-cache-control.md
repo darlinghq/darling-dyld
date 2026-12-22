@@ -25,7 +25,7 @@ Precedence for one cache image:
 
 The same answer decides whether a search path (`DYLD_LIBRARY_PATH` and the like) may replace the image. Only a split cache is
 affected: for a process with an old-style cache, or none, the lists change nothing (but `FROM_CACHE` aborts when no cache is mapped,
-and `on` too). `FROM_DARLING` looks at the file the load looks at (`<root><name>` with the first `DYLD_ROOT_PATH` entry; a file only under another entry, or only at `<name>` itself, does not count), and an exact
+and `on` too). `FROM_DARLING` looks at the file the load looks at (`<root><name>` with the first root path: the first `DYLD_ROOT_PATH` entry for a simulator program, else `__DARLING_SYSTEM_ROOT`; a file only under another entry, or only at `<name>` itself, does not count), and an exact
 entry that is not there, or that is an alias of a cache image, aborts at start up. A prefix or glob entry is not checked at start up: the
 first load of a cache image under it that has no file in the prefix aborts the process. Under `DYLD_PRINT_LIBRARIES` dyld prints the
 mode and one line per overridden image. Bad values are reported without echoing the value.
