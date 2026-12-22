@@ -102,10 +102,11 @@ struct ObjCBlockLayout {
 	void*		isa;
 	int32_t		flags;
 	int32_t		reserved;
-	uint64_t	invoke;
+	uintptr_t	invoke;
 	const void*	descriptor;
 };
-static_assert(sizeof(ObjCBlockLayout) == 32, "block literal layout");
+// Block_literal_1 of the Clang Block ABI: three pointers and two ints, 32 bytes on LP64 and 20 on ILP32.
+static_assert(sizeof(ObjCBlockLayout) == 3 * sizeof(void*) + 2 * sizeof(int32_t), "block literal layout");
 
 typedef void (*ObjCBlockInvoke)(void* block, uint32_t objcImageIndex);
 
@@ -180,7 +181,7 @@ struct ObjCCallbackState {
 		if ( (version >= 3) ? (mapped3 == nullptr) : (mapped2 == nullptr) )
 			return;
 		if ( version >= 3 )
-			markImageMutable.invoke = signBlockInvoke((uint64_t)(uintptr_t)markImageMutableInvoke, (uint64_t)(uintptr_t)&markImageMutable.invoke);
+			markImageMutable.invoke = (uintptr_t)signBlockInvoke((uint64_t)(uintptr_t)markImageMutableInvoke, (uint64_t)(uintptr_t)&markImageMutable.invoke);
 		for ( unsigned base = 0; base < count; base += kMaxBatch ) {
 			const unsigned batch = (count - base < kMaxBatch) ? count - base : kMaxBatch;
 			_dyld_objc_notify_mapped_info infos[kMaxBatch];
