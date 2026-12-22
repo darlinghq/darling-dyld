@@ -57,7 +57,7 @@ MACHO_TYPES = <<~'CPP'
   #define KERN_SUCCESS 0
   #define KERN_INVALID_ARGUMENT 4
   #define KERN_RESOURCE_SHORTAGE 6
-  #define KERN_NOT_SUPPORTED 46
+  #define KERN_FAILURE 5
   #define VM_PROT_READ 1
   typedef int boolean_t;
   #define MH_MAGIC 0xfeedface
@@ -125,7 +125,7 @@ DRIVER = File.read("#{ROOT}/tests/dyld-introspection-host.cpp")
 
 def build_run(dir, definitions)
   File.write("#{dir}/run.cpp", source(:native, definitions, DRIVER))
-  out, status = Open3.capture2e('clang++', '-std=c++17', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', "#{dir}/run.cpp", '-o', "#{dir}/run")
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O2', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', "#{dir}/run.cpp", '-o', "#{dir}/run")
   return [false, "build failed:\n#{out}"] unless status.success?
   out, status = Open3.capture2e("#{dir}/run")
   [status.success? && out.include?("ok\n"), out]
@@ -134,7 +134,7 @@ end
 # the symbols an arm64 Mach-O object exports: global, in __TEXT,__text, not weak and not hidden
 def exported(dir, definitions, c_linkage: true)
   File.write("#{dir}/sym.cpp", source(:macho, definitions, c_linkage: c_linkage))
-  out, status = Open3.capture2e('clang++', '-std=c++17', '-fblocks', '-target', 'aarch64-apple-darwin20', '-c', "#{dir}/sym.cpp", '-o', "#{dir}/sym.o")
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O2', '-fblocks', '-target', 'aarch64-apple-darwin20', '-c', "#{dir}/sym.cpp", '-o', "#{dir}/sym.o")
   return [nil, "build failed:\n#{out}"] unless status.success?
   out, status = Open3.capture2e('llvm-nm', '-m', "#{dir}/sym.o")
   return [nil, "llvm-nm failed:\n#{out}"] unless status.success?
@@ -182,7 +182,7 @@ Dir.mktmpdir('dyld-introspection-') do |dir|
     'snapshot_get_shared_cache returns a handle' => ["(void)snapshot;\n    return nullptr;", "(void)snapshot;\n    return (dyld_shared_cache_t)1;"],
     'create_for_task ignores the task argument' => ['if ( !mach_task_is_self(task) ) {', 'if ( false ) {'],
     'create_for_task compares the task with mach_task_self() (refuses a read port of the own task)' => ['if ( !mach_task_is_self(task) ) {', 'if ( task != mach_task_self() ) {'],
-    'create_for_task reports the wrong error' => ['*kr = KERN_NOT_SUPPORTED;', '*kr = KERN_INVALID_ARGUMENT;'],
+    'create_for_task reports the wrong error' => ['*kr = KERN_FAILURE;', '*kr = KERN_INVALID_ARGUMENT;'],
     'the 32-bit image is not skipped' => ['if ( (mh == nullptr) || (mh->magic != MH_MAGIC_64) )', 'if ( mh == nullptr )'],
     'the file path is NULL' => ['return (image != nullptr) ? image->path : nullptr;', 'return nullptr;'],
     'the shared cache base address is not 0' => ["uint64_t dyld_shared_cache_get_base_address(dyld_shared_cache_t cache)\n{\n    (void)cache;\n    return 0;", "uint64_t dyld_shared_cache_get_base_address(dyld_shared_cache_t cache)\n{\n    (void)cache;\n    return 1;"],
