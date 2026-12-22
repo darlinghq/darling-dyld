@@ -34,6 +34,7 @@
 
 #define DARLING_DYLIB_ARENA_BASE     0x300000000ULL    /* 0x100/0x200 ranges are left for the exe and dyld */
 #define DARLING_DYLIB_ARENA_GAP      0x100000ULL       /* 1 MiB between dylibs */
+#define DARLING_DYLIB_ARENA_ALIGN    0x10000ULL        /* 64 KiB, the largest arm64 Linux page */
 #define DARLING_DYLIB_ARENA_CEILING  0x800000000000ULL /* 2^47 */
 #define DARLING_DYLIB_ARENA_ATTEMPTS 64
 
@@ -44,12 +45,14 @@ typedef int (*darling_dylib_arena_map_fn)(uintptr_t addr, size_t size);
  * Claims the next free slot from *cursor and maps it with map. Each slot is
  * claimed with an atomic fetch-add before it is mapped, so two loaders never
  * get the same slot. A slot that cannot be mapped (something outside the
- * arena already lives there) is skipped. Returns 0 when no slot below the
- * ceiling could be mapped.
+ * arena already lives there) is skipped. size may be a multiple of the guest's
+ * 4 KiB page only, so the stride is rounded up: a fixed mapping has to start on
+ * a page of the host. Returns 0 when no slot below the ceiling could be mapped.
  */
 static inline uintptr_t darling_dylib_arena_claim(uintptr_t* cursor, size_t size, darling_dylib_arena_map_fn map)
 {
-	const uintptr_t stride = size + DARLING_DYLIB_ARENA_GAP;
+	const uintptr_t aligned = (size + DARLING_DYLIB_ARENA_ALIGN - 1) & ~(uintptr_t) (DARLING_DYLIB_ARENA_ALIGN - 1);
+	const uintptr_t stride = aligned + DARLING_DYLIB_ARENA_GAP;
 	for (unsigned attempt = 0; attempt < DARLING_DYLIB_ARENA_ATTEMPTS; ++attempt) {
 		uintptr_t claimed = __atomic_fetch_add(cursor, stride, __ATOMIC_RELAXED);
 		if (claimed + stride >= DARLING_DYLIB_ARENA_CEILING)
