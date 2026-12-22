@@ -5,6 +5,9 @@
 if (BUILD_TARGET_32BIT OR DARLING_PPC)
 	message(FATAL_ERROR "DARLING_DYLD4 needs a build without i386 and ppc (-DTARGET_i386=OFF, DARLING_PPC=OFF)")
 endif ()
+if (TARGET_ARM64)
+	message(FATAL_ERROR "DARLING_DYLD4 does not build for arm64 yet: libSystem's __dyld_get_tsd_base needs a replacement first")
+endif ()
 
 set(DYLD4 ${CMAKE_CURRENT_SOURCE_DIR}/dyld4)
 
@@ -35,6 +38,14 @@ include_directories(BEFORE
 	${DYLD4}/cache_builder
 	${DYLD4}/other-tools
 )
+
+# The superproject enables ASM-ATT (the host's GNU as), which claims .s files; these are Darwin assembly
+# that needs the preprocessor.
+set_source_files_properties(
+	${DYLD4}/dyld/dyldStartup.s
+	${DYLD4}/libdyld/threadLocalHelpers.s
+	${DYLD4}/lsl/ProtectedStack.s
+	PROPERTIES LANGUAGE ASM)
 
 add_darling_static_library(dyld4_mach_o_static FAT SOURCES
 	${DYLD4}/mach_o/Architecture.cpp
@@ -113,7 +124,7 @@ set_target_properties(system_dyld PROPERTIES OUTPUT_NAME "dyld")
 set_property(TARGET system_dyld_obj APPEND_STRING PROPERTY
 	COMPILE_FLAGS " -DBUILDING_LIBDYLD=1 -DPRIVATE=1")
 set_property(TARGET system_dyld APPEND_STRING PROPERTY
-	LINK_FLAGS " -Wl,-compatibility_version,1.0.0 -Wl,-current_version,1378.0.0 -Wl,-no_inits -Wl,-data_const -Wl,-not_for_dyld_shared_cache -Wl,-unexported_symbol,__ZNSt3*")
+	LINK_FLAGS " -Wl,-compatibility_version,1.0.0 -Wl,-current_version,1378.0.0 -Wl,-no_inits -Wl,-data_const -Wl,-dead_strip -Wl,-not_for_dyld_shared_cache -Wl,-unexported_symbol,__ZNSt3*")
 # The minimum OS of libdyld is the emulated macOS release, as for 852.2 (see the CMakeLists.txt above)
 get_property(DARLING_OS_PRODUCT_VERSION GLOBAL PROPERTY DARLING_OS_PRODUCT_VERSION)
 if (NOT DARLING_OS_PRODUCT_VERSION)
@@ -192,9 +203,3 @@ make_fat(system_loader)
 
 install(TARGETS system_dyld DESTINATION libexec/darling/usr/lib/system)
 install(TARGETS system_loader DESTINATION libexec/darling/usr/lib)
-install(FILES
-	doc/man/man1/dyld.1
-	doc/man/man1/dyld_usage.1
-	DESTINATION
-	libexec/darling/usr/share/man/man1
-)
