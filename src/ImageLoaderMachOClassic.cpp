@@ -225,7 +225,7 @@ ImageLoaderMachOClassic* ImageLoaderMachOClassic::instantiateFromMemory(const ch
 	try {
 		// map segments 
 		if ( mh->filetype == MH_EXECUTE ) 
-			dyld::throwLiteral("can't load another MH_EXECUTE");
+			dyld::throwMessage("can't load another MH_EXECUTE");
 		
 		// vmcopy segments
 		image->ImageLoaderMachO::mapSegments((const void*)mh, len, context);
@@ -266,7 +266,7 @@ ImageLoaderMachOClassic* ImageLoaderMachOClassic::instantiateStart(const macho_h
 	size_t size = sizeof(ImageLoaderMachOClassic) + segCount * sizeof(uint32_t) + libCount * sizeof(ImageLoader*);
 	ImageLoaderMachOClassic* allocatedSpace = static_cast<ImageLoaderMachOClassic*>(malloc(size));
 	if ( allocatedSpace == NULL )
-		dyld::throwLiteral("malloc failed");
+		dyld::throwMessage("malloc failed");
 	uint32_t* segOffsets = ((uint32_t*)(((uint8_t*)allocatedSpace) + sizeof(ImageLoaderMachOClassic)));
 	bzero(&segOffsets[segCount], libCount*sizeof(void*));	// zero out lib array
 	return new (allocatedSpace) ImageLoaderMachOClassic(mh, path, segCount, segOffsets, libCount);
@@ -414,7 +414,7 @@ ImageLoaderMachOClassic::mapSplitSegDylibOutsideSharedRegion(int fd,
 				if ( (SHARED_REGION_BASE <= nextAltLoadAddress) && (nextAltLoadAddress < (SHARED_REGION_BASE + SHARED_REGION_SIZE)) )
 					nextAltLoadAddress = (SHARED_REGION_BASE + SHARED_REGION_SIZE);
 				if ( nextAltLoadAddress > 0xFF000000 )
-					dyld::throwLiteral("can't map split seg anywhere");
+					dyld::throwMessage("can't map split seg anywhere");
 				foundRoom = false;
 				break;
 			}
@@ -442,7 +442,7 @@ ImageLoaderMachOClassic::mapSplitSegDylibOutsideSharedRegion(int fd,
 			//dyld::log("mmap(%p, 0x%08lX, %s\n", mmapAddress, size, fPath);
 			mmapAddress = mmap(mmapAddress, size, protection, MAP_FIXED | MAP_PRIVATE, fd, offset);
 			if ( mmapAddress == ((void*)(-1)) )
-				dyld::throwLiteral("mmap error");
+				dyld::throwMessage("mmap error");
 		}
 	}
 	
@@ -491,7 +491,7 @@ void ImageLoaderMachOClassic::mapSegmentsClassic(int fd, uint64_t offsetInFat, u
 	// support old split-seg dylibs by mapping them where ever we find space
 	if ( mapSplitSegDylibOutsideSharedRegion(fd, offsetInFat, lenInFat, fileLen, context) != 0 ) 
 #endif
-		dyld::throwLiteral("mapping error");
+		dyld::throwMessage("mapping error");
 }
 
 
@@ -674,7 +674,7 @@ uintptr_t ImageLoaderMachOClassic::getFirstWritableSegmentAddress()
 		if ( segWriteable(i) ) 
 			return segActualLoadAddress(i);
 	}
-	dyld::throwLiteral("no writable segment");
+	dyld::throwMessage("no writable segment");
 }
 
 uintptr_t ImageLoaderMachOClassic::getRelocBase()
@@ -748,13 +748,13 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 		#if __x86_64__
 			// only one kind of local relocation supported for x86_64
 			if ( reloc->r_length != 3 ) 
-				dyld::throwLiteral("bad local relocation length");
+				dyld::throwMessage("bad local relocation length");
 			if ( reloc->r_type != X86_64_RELOC_UNSIGNED ) 
-				dyld::throwLiteral("unknown local relocation type");
+				dyld::throwMessage("unknown local relocation type");
 			if ( reloc->r_pcrel != 0 ) 
-				dyld::throwLiteral("bad local relocation pc_rel");
+				dyld::throwMessage("bad local relocation pc_rel");
 			if ( reloc->r_extern != 0 ) 
-				dyld::throwLiteral("extern relocation found with local relocations");
+				dyld::throwMessage("extern relocation found with local relocations");
 			rebaseAddr = reloc->r_address + relocBase;
 			if ( ! this->containsAddress((void*)rebaseAddr) )
 				dyld::throwf("local reloc %p not in mapped image\n", (void*)rebaseAddr);
@@ -777,11 +777,11 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 								dyld::log("dyld: rebase: %s:*0x%08lX += 0x%08lX\n", this->getShortName(), rebaseAddr, slide);
 							break;
 						default:
-							dyld::throwLiteral("unknown local relocation type");
+							dyld::throwMessage("unknown local relocation type");
 					}
 				}
 				else {
-					dyld::throwLiteral("bad local relocation length");
+					dyld::throwMessage("bad local relocation length");
 				}
 			}
 			else {
@@ -806,11 +806,11 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 							break;
 			#endif
 						default:
-							dyld::throwLiteral("unknown local scattered relocation type");
+							dyld::throwMessage("unknown local scattered relocation type");
 					}
 				}
 				else {
-					dyld::throwLiteral("bad local scattered relocation length");
+					dyld::throwMessage("bad local scattered relocation length");
 				}
 			}
 		#endif // x86_64
@@ -1108,7 +1108,7 @@ uintptr_t ImageLoaderMachOClassic::resolveUndefined(const LinkContext& context, 
 		
 		if ( target == NULL ) {
 			//dyld::log("resolveUndefined(%s) in %s\n", symbolName, this->getPath());
-			dyld::throwLiteral("symbol not found");
+			dyld::throwMessage("symbol not found");
 		}
 
 		uintptr_t address;
@@ -1281,11 +1281,11 @@ void ImageLoaderMachOClassic::doBindExternalRelocations(const LinkContext& conte
 					}
 					break;
 				default:
-					dyld::throwLiteral("unknown external relocation type");
+					dyld::throwMessage("unknown external relocation type");
 			}
 		}
 		else {
-			dyld::throwLiteral("bad external relocation length");
+			dyld::throwMessage("bad external relocation length");
 		}
 	}
 	
@@ -1356,7 +1356,7 @@ uintptr_t ImageLoaderMachOClassic::bindIndirectSymbol(uintptr_t* ptrToBind, cons
 
 uintptr_t ImageLoaderMachOClassic::doBindFastLazySymbol(uint32_t lazyBindingInfoOffset, const LinkContext& context, void (*lock)(), void (*unlock)())
 {
-	dyld::throwLiteral("compressed LINKEDIT lazy binder called with classic LINKEDIT");
+	dyld::throwMessage("compressed LINKEDIT lazy binder called with classic LINKEDIT");
 }
 
 uintptr_t ImageLoaderMachOClassic::doBindLazySymbol(uintptr_t* lazyPointer, const LinkContext& context,

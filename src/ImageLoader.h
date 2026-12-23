@@ -135,7 +135,7 @@ public:
 // utilities
 namespace dyld {
 	extern __attribute__((noreturn)) void throwf(const char* format, ...)  __attribute__((format(printf, 1, 2)));
-	extern __attribute__((noreturn)) void throwLiteral(const char* message);
+	extern __attribute__((noreturn)) void throwMessage(const char* message);
 	extern void log(const char* format, ...)  __attribute__((format(printf, 1, 2)));
 	extern void warn(const char* format, ...)  __attribute__((format(printf, 1, 2)));
 	extern const char* mkstringf(const char* format, ...)  __attribute__((format(printf, 1, 2)));
