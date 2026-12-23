@@ -13,7 +13,8 @@ set(DYLD4 ${CMAKE_CURRENT_SOURCE_DIR}/dyld4)
 
 add_definitions(-nostdinc)
 add_definitions(-D_LIBCPP_NO_EXCEPTIONS=1)
-add_definitions(-D_LIBCPP_HAS_NO_LIBRARY_ALIGNED_ALLOCATION=1)
+# The library must not call the aligned operator new, but dyld needs the type std::align_val_t.
+add_definitions(-D_LIBCPP_HAS_NO_ALIGNED_ALLOCATION=1)
 add_definitions(-DHAVE_STDINT_H=1)
 add_compile_options(
 	-DDYLD_VERSION=1378
