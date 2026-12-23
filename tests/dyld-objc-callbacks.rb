@@ -376,9 +376,15 @@ DRIVER = <<~'CPP'
           s.registerCallbacks(asCallbacks(&v2));
           resetRecorder();
           s.notifyMapped(130, manyPaths, many);
-          expect("a large batch is chunked at 64", chunkCounts == 3 && chunkSizes[0] == 64 && chunkSizes[1] == 64 && chunkSizes[2] == 2);
-          expect("the chunks carry the whole batch", recordedCount == 130 && recordedMhs[129] == many[129]);
+          expect("a large batch is one call", chunkCounts == 1 && chunkSizes[0] == 130);
+          expect("the call carries the whole batch, the main program last", recordedCount == 130 && recordedMhs[0] == many[0] && recordedMhs[129] == many[129]);
           expect("the cache bit follows each image", recordedRefs[0] == 1 && recordedRefs[1] == 0 && recordedRefs[128] == 1 && recordedRefs[129] == 0);
+          ObjCCallbackState newer;
+          newer.markImageMutableInvoke = recordMutable;
+          newer.registerCallbacks(asCallbacks(&v3));
+          resetRecorder();
+          newer.notifyMapped(130, manyPaths, many);
+          expect("version 3 gets a large batch in one call", mappedCalls == 1 && recordedCount == 130 && recordedMhs[129] == many[129]);
       }
       {
           ObjCCallbackState s;
@@ -903,7 +909,7 @@ Dir.mktmpdir('dyld-objc-callbacks-') do |dir|
 
   probes = [
     ['cache images are refs-optimized',
-     'dyldObjCRefsOptimized = (mhs[base + i]->flags & MH_DYLIB_IN_CACHE) ? 1 : 0',
+     'dyldObjCRefsOptimized = (mhs[i]->flags & MH_DYLIB_IN_CACHE) ? 1 : 0',
      'dyldObjCRefsOptimized = 0', false, :callbacks],
     ['init notices carry the cache bit',
      'dyldObjCRefsOptimized = (mh->flags & MH_DYLIB_IN_CACHE) ? 1 : 0',
@@ -918,7 +924,8 @@ Dir.mktmpdir('dyld-objc-callbacks-') do |dir|
      'markImageMutable.invoke = (uintptr_t)signBlockInvoke((uint64_t)(uintptr_t)markImageMutableInvoke, (uint64_t)(uintptr_t)&markImageMutable.invoke);',
      'markImageMutable.invoke = (uint64_t)(uintptr_t)markImageMutableInvoke;', true, :callbacks],
     ['the invoke is signed with key IA', '.inst 0xDAC10211', '.inst 0xDAC11211', true, :callbacks],
-    ['batches are chunked at 64', 'kMaxBatch = 64', 'kMaxBatch = 65', false, :callbacks],
+    ['the whole batch is one call', 'mapped2(count, infos);', '{ mapped2(count - 1, infos); mapped2(1, infos + count - 1); }', false, :callbacks],
+    ['version 3 gets the whole batch in one call', 'mapped3(count, infos,', 'mapped3(count - 1, infos,', false, :callbacks],
     ['version 2 is the v2 struct', 'callbacksVersion == 2', 'callbacksVersion == 1', false, :callbacks],
     ['a null unmapped callback is not called', 'if ( unmapped != nullptr )', 'if ( true )', false, :callbacks],
     ['RTLD_MAIN_ONLY answers the main executable',

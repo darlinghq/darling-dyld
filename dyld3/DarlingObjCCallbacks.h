@@ -173,10 +173,10 @@ struct ObjCCallbackState {
 	// Hands the batch to the registered mapped callback, as _dyld_objc_notify_mapped_info entries whose
 	// refs-optimized bit is set for images the shared cache serves: libobjc takes its preoptimized class
 	// path only then, and the cache's own tables are what _dyld_for_each_objc_class answers from.
-	// Large batches go out in chunks, which the interface allows (a dlopen notify is a batch of one).
+	// It has to be one call: for the first batch, libobjc looks at the main program, which comes last, and
+	// resolves duplicate classes and category order over the whole batch.
 	void notifyMapped(unsigned count, const char* const* paths, const struct mach_header* const* mhs)
 	{
-		static const unsigned kMaxBatch = 64;
 		if ( count == 0 )
 			return;
 		// The old notifiers tolerate a callback the runtime did not provide; so does this.
@@ -184,21 +184,18 @@ struct ObjCCallbackState {
 			return;
 		if ( version >= 3 )
 			markImageMutable.invoke = (uintptr_t)signBlockInvoke((uint64_t)(uintptr_t)markImageMutableInvoke, (uint64_t)(uintptr_t)&markImageMutable.invoke);
-		for ( unsigned base = 0; base < count; base += kMaxBatch ) {
-			const unsigned batch = (count - base < kMaxBatch) ? count - base : kMaxBatch;
-			_dyld_objc_notify_mapped_info infos[kMaxBatch];
-			for ( unsigned i = 0; i < batch; ++i ) {
-				infos[i].mh = mhs[base + i];
-				infos[i].path = paths[base + i];
-				infos[i].sectionLocationMetadata = nullptr;
-				infos[i].dyldObjCRefsOptimized = (mhs[base + i]->flags & MH_DYLIB_IN_CACHE) ? 1 : 0;
-				infos[i].flags = 0;
-			}
-			if ( version >= 3 )
-				mapped3(batch, infos, (_dyld_objc_mark_image_mutable)&markImageMutable);
-			else
-				mapped2(batch, infos);
+		_dyld_objc_notify_mapped_info* infos = (_dyld_objc_notify_mapped_info*)__builtin_alloca(count * sizeof(_dyld_objc_notify_mapped_info));
+		for ( unsigned i = 0; i < count; ++i ) {
+			infos[i].mh = mhs[i];
+			infos[i].path = paths[i];
+			infos[i].sectionLocationMetadata = nullptr;
+			infos[i].dyldObjCRefsOptimized = (mhs[i]->flags & MH_DYLIB_IN_CACHE) ? 1 : 0;
+			infos[i].flags = 0;
 		}
+		if ( version >= 3 )
+			mapped3(count, infos, (_dyld_objc_mark_image_mutable)&markImageMutable);
+		else
+			mapped2(count, infos);
 	}
 
 	void notifyInit(const char* path, const struct mach_header* mh) const
