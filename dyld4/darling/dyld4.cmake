@@ -27,18 +27,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++20 -Wno-availability")
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -nostdlib")
 
 include_directories(${CMAKE_SOURCE_DIR}/src/external/darlingserver/include)
-include_directories(BEFORE
-	${DYLD4}/darling/include
-	${DYLD4}/include
-	${DYLD4}/include/mach-o
-	${DYLD4}/dyld
-	${DYLD4}/common
-	${DYLD4}/mach_o
-	${DYLD4}/lsl
-	${DYLD4}/libdyld
-	${DYLD4}/cache_builder
-	${DYLD4}/other-tools
-)
+# One call per directory, last one first: include_directories(BEFORE) reverses a list, and darling/include has to come first.
+foreach (dir other-tools cache_builder libdyld lsl mach_o common dyld include/mach-o include darling/include)
+	include_directories(BEFORE ${DYLD4}/${dir})
+endforeach ()
 
 # The superproject enables ASM-ATT (the host's GNU as), which claims .s files; these are Darwin assembly
 # that needs the preprocessor.
