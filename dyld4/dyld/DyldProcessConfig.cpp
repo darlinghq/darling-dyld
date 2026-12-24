@@ -1952,7 +1952,8 @@ ProcessConfig::PathOverrides::PathOverrides(const Process& process, const Securi
 
 #ifdef DARLING
     // Darling's system root, for a program started before the prefix is the root of the file system
-    // (vchroot): mldr passes it in this private variable, and it applies to every program.
+    // (vchroot): mldr passes it in this private variable, and it applies to every program
+    // that isn't restricted.
     if ( (_overlayPath == nullptr) && security.allowEnvVarsPath ) {
         const char* systemRoot = process.environ("__DARLING_SYSTEM_ROOT");
         if ( (systemRoot != nullptr) && (systemRoot[0] == '/') && (strcmp(systemRoot, "/") != 0) )

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <mach/mach.h>
+#include <System/sys/codesign.h>
 #include <libamfi.h>
 #include <darling/emulation/linux_premigration/ext/for-sysconfig.h>
 
@@ -67,7 +68,11 @@ int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
 
 	// a program with a __RESTRICT section or a set-ID bit
 	if (input_flags & AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG) {
-		*output_flags = AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
+		*output_flags = AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING | AMFI_DYLD_OUTPUT_ALLOW_EMBEDDED_VARS;
+		// library validation lets it use @ paths
+		uint32_t flags = 0;
+		if (csops(0, CS_OPS_STATUS, &flags, sizeof(flags)) == 0 && (flags & CS_REQUIRE_LV))
+			*output_flags |= AMFI_DYLD_OUTPUT_ALLOW_AT_PATH;
 		return 0;
 	}
 	*output_flags = AMFI_DYLD_OUTPUT_ALLOW_AT_PATH |
