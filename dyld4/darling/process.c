@@ -60,12 +60,16 @@ void* realloc(void* pointer, size_t size)
 // "enforce" policy and with image sealing need signature checks and sealing that dyld4 does not have yet.
 int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
 {
-	(void)input_flags;
 	dserver_system_config_t config;
 	if (__darling_get_system_config(&config) == 0 &&
 		(config.code_signing_policy == dserver_code_signing_policy_enforce || config.seal_images))
 		darling_dyld4_die("the enforce code signing policy and image sealing");
 
+	// a program with a __RESTRICT section or a set-ID bit
+	if (input_flags & AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG) {
+		*output_flags = AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
+		return 0;
+	}
 	*output_flags = AMFI_DYLD_OUTPUT_ALLOW_AT_PATH |
 		AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS |
 		AMFI_DYLD_OUTPUT_ALLOW_CUSTOM_SHARED_CACHE |

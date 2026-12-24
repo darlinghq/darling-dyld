@@ -4,6 +4,7 @@
 enum
 {
     AMFI_DYLD_INPUT_PROC_IN_SIMULATOR = (1 << 0),
+    AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG = (1 << 1), // as src/dyld2.cpp
 };
 enum amfi_dyld_policy_output_flag_set
 {

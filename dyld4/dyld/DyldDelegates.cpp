@@ -205,11 +205,13 @@ uint64_t SyscallDelegate::amfiFlags(bool restricted, bool fairPlayEncryted) cons
 
     #if TARGET_OS_SIMULATOR
     amfiInputFlags |= AMFI_DYLD_INPUT_PROC_IN_SIMULATOR;
-    #elif !defined(DARLING) // no input flags, as dyld 852.2
+    #else
     if ( restricted )
         amfiInputFlags |= AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG;
+    #if !defined(DARLING) // Darling can't run encrypted programs
     if ( fairPlayEncryted )
         amfiInputFlags |= AMFI_DYLD_INPUT_PROC_IS_ENCRYPTED;
+    #endif
     #endif
 
     if ( amfi_check_dyld_policy_self(amfiInputFlags, &amfiOutputFlags) != 0 ) {

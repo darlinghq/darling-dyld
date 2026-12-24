@@ -40,6 +40,7 @@
     #include <sys/uio.h>
     #include <sys/un.h>
     #include <sys/mman.h>
+    #include <sys/stat.h>
     #include <System/sys/csr.h>
     #include <System/sys/reason.h>
     #include <kern/kcdata.h>
@@ -957,11 +958,24 @@ ProcessConfig::Security::Security(Process& process, SyscallDelegate& syscall)
 }
 
 #if !TARGET_OS_EXCLAVEKIT
+#ifdef DARLING
+// Darling's exec ignores the set-ID bits, so issetugid() is false for such a program and dyld has to look at the file.
+static bool darlingHasSetIDBit(const ProcessConfig::Process& proc, SyscallDelegate& sys)
+{
+    struct stat sb;
+    return (sys.stat(proc.mainUnrealPath, &sb) == 0) && (sb.st_mode & (S_ISUID | S_ISGID));
+}
+#endif
+
 uint64_t ProcessConfig::Security::getAMFI(const Process& proc, SyscallDelegate& sys)
 {
     uint32_t fpTextOffset;
     uint32_t fpSize;
-    uint64_t amfiFlags = sys.amfiFlags(proc.mainExecutableHdr->isRestricted(), proc.mainExecutableHdr->isFairPlayEncrypted(fpTextOffset, fpSize));
+    bool     restricted = proc.mainExecutableHdr->isRestricted();
+#ifdef DARLING
+    restricted = restricted || darlingHasSetIDBit(proc, sys);
+#endif
+    uint64_t amfiFlags = sys.amfiFlags(restricted, proc.mainExecutableHdr->isFairPlayEncrypted(fpTextOffset, fpSize));
 
     // let DYLD_AMFI_FAKE override actual AMFI flags, but only on internalInstalls with boot-arg set
     bool testMode = proc.commPage.testMode;
@@ -992,7 +1006,12 @@ void ProcessConfig::Security::pruneEnvVars(Process& proc)
     int          removedCount = 0;
     const char** d            = (const char**)proc.envp;
     for ( const char* const* s = proc.envp; *s != NULL; s++ ) {
-        if ( strncmp(*s, "DYLD_", 5) != 0 ) {
+        bool remove = (strncmp(*s, "DYLD_", 5) == 0);
+#ifdef DARLING
+        // an unrestricted child's dyld would act on it
+        remove = remove || (strncmp(*s, "__DARLING_SYSTEM_ROOT=", 22) == 0);
+#endif
+        if ( !remove ) {
             *d++ = *s;
         }
         else {
@@ -1934,7 +1953,7 @@ ProcessConfig::PathOverrides::PathOverrides(const Process& process, const Securi
 #ifdef DARLING
     // Darling's system root, for a program started before the prefix is the root of the file system
     // (vchroot): mldr passes it in this private variable, and it applies to every program.
-    if ( _overlayPath == nullptr ) {
+    if ( (_overlayPath == nullptr) && security.allowEnvVarsPath ) {
         const char* systemRoot = process.environ("__DARLING_SYSTEM_ROOT");
         if ( (systemRoot != nullptr) && (systemRoot[0] == '/') && (strcmp(systemRoot, "/") != 0) )
             _overlayPath = allocator.strdup(systemRoot);
