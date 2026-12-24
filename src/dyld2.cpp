@@ -5975,8 +5975,15 @@ static uint64_t        kdebug_trace_string(uint32_t debugid, uint64_t str_id, co
 //int             (*amfi_check_dyld_policy_self)(uint64_t input_flags, uint64_t* output_flags);
 #endif
 
+// dyld_sim calls this before it runs the initializers of the images it loaded. The host dyld sends no
+// "before initializers" event to its own monitors either (its notifier protocol has load, unload and main only),
+// so there is nothing to forward.
+static void notifyMonitoringDyldBeforeInitializers()
+{
+}
+
 static const SyscallHelpers sSysCalls = {
-		14,
+		18,
 		// added in version 1
 		&open,
 		&close, 
@@ -6051,7 +6058,17 @@ static const SyscallHelpers sSysCalls = {
 		&fstat,
 		&vm_copy,
 		// Added in version 14
-		&task_dyld_process_info_notify_get
+		&task_dyld_process_info_notify_get,
+		// Added in version 15
+		&fsgetpath,
+		// Added in version 16
+		&getattrlistbulk,
+		// Added in version 17
+		&getattrlist,
+		&getfsstat,
+		&notifyMonitoringDyldBeforeInitializers,
+		// Added in version 18
+		&sysctlbyname,
 };
 
 __attribute__((noinline))
