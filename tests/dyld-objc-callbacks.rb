@@ -377,7 +377,7 @@ DRIVER = <<~'CPP'
           resetRecorder();
           s.notifyMapped(130, manyPaths, many);
           expect("a large batch is one call", chunkCounts == 1 && chunkSizes[0] == 130);
-          expect("the call carries the whole batch, the main program last", recordedCount == 130 && recordedMhs[0] == many[0] && recordedMhs[129] == many[129]);
+          expect("the call carries the whole batch in order", recordedCount == 130 && recordedMhs[0] == many[0] && recordedMhs[129] == many[129]);
           expect("the cache bit follows each image", recordedRefs[0] == 1 && recordedRefs[1] == 0 && recordedRefs[128] == 1 && recordedRefs[129] == 0);
           ObjCCallbackState newer;
           newer.markImageMutableInvoke = recordMutable;

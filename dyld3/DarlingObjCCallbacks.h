@@ -173,8 +173,8 @@ struct ObjCCallbackState {
 	// Hands the batch to the registered mapped callback, as _dyld_objc_notify_mapped_info entries whose
 	// refs-optimized bit is set for images the shared cache serves: libobjc takes its preoptimized class
 	// path only then, and the cache's own tables are what _dyld_for_each_objc_class answers from.
-	// It has to be one call: for the first batch, libobjc looks at the main program, which comes last, and
-	// resolves duplicate classes and category order over the whole batch.
+	// It has to be one call: the main program comes first and the libraries it uses after it, and libobjc
+	// aborts when it meets a class from an image it hasn't been told about.
 	void notifyMapped(unsigned count, const char* const* paths, const struct mach_header* const* mhs)
 	{
 		if ( count == 0 )
