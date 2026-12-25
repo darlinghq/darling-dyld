@@ -210,7 +210,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateFromCache(con
 #if TARGET_OS_SIMULATOR
 		char realPath[MAXPATHLEN] = { 0 };
 		if ( dyld::gLinkContext.rootPaths == NULL )
-			throw "root path is not set";
+			dyld::throwMessage("root path is not set");
 		strlcpy(realPath, dyld::gLinkContext.rootPaths[0], MAXPATHLEN);
 		strlcat(realPath, path, MAXPATHLEN);
 		image->setPaths(path, realPath);
@@ -235,7 +235,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateFromMemory(co
 	try {
 		// map segments 
 		if ( mh->filetype == MH_EXECUTE ) 
-			throw "can't load another MH_EXECUTE";
+			dyld::throwMessage("can't load another MH_EXECUTE");
 		
 		// vmcopy segments
 		image->mapSegments((const void*)mh, len, context);
@@ -289,7 +289,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateStart(const m
 	size_t size = sizeof(ImageLoaderMachOCompressed) + segCount * sizeof(uint32_t) + libCount * sizeof(ImageLoader*);
 	ImageLoaderMachOCompressed* allocatedSpace = static_cast<ImageLoaderMachOCompressed*>(malloc(size));
 	if ( allocatedSpace == NULL )
-		throw "malloc failed";
+		dyld::throwMessage("malloc failed");
 	uint32_t* segOffsets = ((uint32_t*)(((uint8_t*)allocatedSpace) + sizeof(ImageLoaderMachOCompressed)));
 	bzero(&segOffsets[segCount], libCount*sizeof(void*));	// zero out lib array
 	return new (allocatedSpace) ImageLoaderMachOCompressed(mh, path, segCount, segOffsets, libCount);
@@ -605,7 +605,7 @@ uintptr_t ImageLoaderMachOCompressed::exportedSymbolAddress(const LinkContext& c
 	const uint8_t* exportTrieStart = fLinkEditBase + trieFileOffset;
 	const uint8_t* exportTrieEnd = exportTrieStart + trieFileSize;
 	if ( (exportNode < exportTrieStart) || (exportNode > exportTrieEnd) )
-		throw "symbol is not in trie";
+		dyld::throwMessage("symbol is not in trie");
 	//dyld::log("exportedSymbolAddress(): node=%p, nodeOffset=0x%04X in %s\n", symbol, (int)((uint8_t*)symbol - exportTrieStart), this->getShortName());
 	uintptr_t flags = read_uleb128(exportNode, exportTrieEnd);
 	switch ( flags & EXPORT_SYMBOL_FLAGS_KIND_MASK ) {
@@ -653,7 +653,7 @@ bool ImageLoaderMachOCompressed::exportedSymbolIsWeakDefintion(const Symbol* sym
 	const uint8_t* exportTrieStart = fLinkEditBase + trieFileOffset;
 	const uint8_t* exportTrieEnd = exportTrieStart + trieFileSize;
 	if ( (exportNode < exportTrieStart) || (exportNode > exportTrieEnd) )
-		throw "symbol is not in trie";
+		dyld::throwMessage("symbol is not in trie");
 	uintptr_t flags = read_uleb128(exportNode, exportTrieEnd);
 	return ( flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION );
 }
@@ -661,32 +661,32 @@ bool ImageLoaderMachOCompressed::exportedSymbolIsWeakDefintion(const Symbol* sym
 
 const char* ImageLoaderMachOCompressed::exportedSymbolName(const Symbol* symbol) const
 {
-	throw "NSNameOfSymbol() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSNameOfSymbol() not supported with compressed LINKEDIT");
 }
 
 unsigned int ImageLoaderMachOCompressed::exportedSymbolCount() const
 {
-	throw "NSSymbolDefinitionCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolDefinitionCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const ImageLoader::Symbol* ImageLoaderMachOCompressed::exportedSymbolIndexed(unsigned int index) const
 {
-	throw "NSSymbolDefinitionNameInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolDefinitionNameInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 unsigned int ImageLoaderMachOCompressed::importedSymbolCount() const
 {
-	throw "NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const ImageLoader::Symbol* ImageLoaderMachOCompressed::importedSymbolIndexed(unsigned int index) const
 {
-	throw "NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const char* ImageLoaderMachOCompressed::importedSymbolName(const Symbol* symbol) const
 {
-	throw "NSSymbolReferenceNameInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceNameInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 
@@ -1124,6 +1124,10 @@ void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLa
 			// there is no way to reset the lazy pointers, so force bind them now
 			if ( forceLazysBound || fInSharedCache )
 				this->doBindJustLazies(context, patcher);
+#if defined(DARLING) && defined(__arm64__)
+			else
+				this->bindLazyPointersAtLaunch(context, patcher);
+#endif
 
 			// this image is in cache, but something below it is not.  If
 			// this image has lazy pointer to a resolver function, then
@@ -1192,6 +1196,42 @@ void ImageLoaderMachOCompressed::doBindJustLazies(const LinkContext& context, Dy
 	});
 }
 
+#if defined(DARLING) && defined(__arm64__)
+// QUIRK: on arm64 the lazy pointers of an image with dyld info are bound when the image is bound, before any stub
+// runs, instead of on the first call through the stub helper. There are arm64 programs that run on macOS although
+// every one of their stub helper entries carries lazy binding offset 0 (through the helpers, every call would bind
+// the first lazy symbol), so arm64 macOS does not use the helpers; chained fixups, the format arm64 binaries
+// normally use, bind every import at launch as well.
+// Evidence: black-box (tier 2), arm64 macOS 27.3: the arm64 zig 0.13.0 release binary (all of its stub helper entries
+// hold offset 0, per llvm-objdump) runs (`zig version` prints 0.13.0), and the test below passes there: no lazy pointer
+// leads to the stub helper when main starts. Affected: arm64 macOS (11 and later; earlier versions not checked).
+// Test: darling tests/mldr/dyld-lazy-bind-at-launch.c (an arm64 guest, see tests/mldr/dynarmic.md).
+// A symbol that cannot be bound now is left to the stub helper as before: a missing function only fails when called.
+void ImageLoaderMachOCompressed::bindLazyPointersAtLaunch(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher)
+{
+	auto* patcherPtr = &patcher;
+	try {
+		eachLazyBind(context, ^(const LinkContext& ctx, ImageLoaderMachOCompressed* image,
+								uintptr_t addr, uint8_t type, const char* symbolName,
+								uint8_t symbolFlags, intptr_t addend, long libraryOrdinal,
+								ExtraBindData *extraBindData,
+								const char* msg, LastLookup* last, bool runResolver) {
+			try {
+				return ImageLoaderMachOCompressed::bindAt(ctx, image, addr, type, symbolName, symbolFlags,
+														  addend, libraryOrdinal, extraBindData,
+														  msg, *patcherPtr, last, runResolver);
+			}
+			catch (const char*) {
+				// not every message thrown is allocated: it is not freed
+				return (uintptr_t)0;
+			}
+		});
+	}
+	catch (const char*) {
+	}
+}
+#endif
+
 void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const dyld_chained_fixups_header* fixupsHeader,
 											   DyldSharedCache::DataConstLazyScopedWriter& patcher)
 {
@@ -1228,7 +1268,7 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 		}
 	});
 	if ( diag.hasError() )
-		throw strdup(diag.errorMessage());
+		dyld::throwMessage(strdup(diag.errorMessage()));
 
 	auto logFixups = ^(void* loc, void* newValue) {
 		dyld::log("dyld: fixup: %s:%p = %p\n", this->getShortName(), loc, newValue);
@@ -1238,7 +1278,7 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 
 	ml->fixupAllChainedFixups(diag, starts, fSlide, targetAddrs, logFixups);
 	if ( diag.hasError() )
-		throw strdup(diag.errorMessage());
+		dyld::throwMessage(strdup(diag.errorMessage()));
 }
 
 void ImageLoaderMachOCompressed::registerInterposing(const LinkContext& context)
