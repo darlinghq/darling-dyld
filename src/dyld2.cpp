@@ -2148,10 +2148,25 @@ static void overrideSplitCacheGotSlots()
 		DyldSharedCache::PatchOverrideStats stats;
 		__block std::vector<const ImageLoader*> siblings;
 		__block bool siblingsBuilt = false;
+		__block bool siblingsChecked = false;
 		// Before libSystem is initialized dyld allocates from a bump allocator that never frees and halts on a block over 200 KB: the launch pass keeps
 		// no verdicts (the saving is in the later dlopen passes)
 		const bool memo = gProcessInfo->libSystemInitialized;
 		GotOverrideVerdicts* verdicts = memo ? &sGotOverrideVerdicts[image] : nullptr;
+		void (^ensureSiblings)() = ^{
+			if ( !siblingsBuilt ) {
+				siblings = collectReExportSiblings(image);
+				siblingsBuilt = true;
+			}
+			if ( memo && !siblingsChecked ) {
+				siblingsChecked = true;
+				if ( siblings != verdicts->siblings ) {
+					verdicts->hits.clear();
+					verdicts->misses.clear();
+					verdicts->siblings = siblings;
+				}
+			}
+		};
 		// an exporter that is done is entered again only for the cache images that are new
 		const bool done = (record.cacheImageIndex < sCacheExportersDone.size()) && sCacheExportersDone[record.cacheImageIndex];
 		const char* error = cache->overridePatchGotSlots(record.cacheImageIndex, ^(const char* symbol, uint64_t* address) {
@@ -2169,15 +2184,7 @@ static void overrideSplitCacheGotSlots()
 				}
 			}
 			if ( memo && !isClass ) {
-				if ( !siblingsBuilt ) {
-					siblings = collectReExportSiblings(image);
-					siblingsBuilt = true;
-					if ( siblings != verdicts->siblings ) {
-						verdicts->hits.clear();
-						verdicts->misses.clear();
-						verdicts->siblings = siblings;
-					}
-				}
+				ensureSiblings();
 				const auto hit = verdicts->hits.find(symbol);
 				if ( hit != verdicts->hits.end() ) {
 					*address = hit->second;
@@ -2193,10 +2200,7 @@ static void overrideSplitCacheGotSlots()
 			// libraries' (wrapgen), whose arm64 resolvers return a lazy trampoline without reading _elfcalls or any bound slot
 			bool resolved = image->findExportedSymbolAddress(gLinkContext, symbol, nullptr, -1, true, &foundIn, &found);
 			if ( !resolved && (!isClass || mayMoveClass) ) {
-				if ( !siblingsBuilt ) {
-					siblings = collectReExportSiblings(image);
-					siblingsBuilt = true;
-				}
+				ensureSiblings();
 				resolved = findInReExportSiblings(siblings, symbol, &foundIn, &found);
 			}
 			if ( !resolved && mayMoveClass )
@@ -2210,6 +2214,9 @@ static void overrideSplitCacheGotSlots()
 					verdicts->misses.insert(symbol);
 			}
 			if ( resolved ) {
+				// cache GOT/plain slots (and class verdicts) keep pointing into foundIn for the life of the process
+				if ( foundIn != image )
+					const_cast<ImageLoader*>(foundIn)->setNeverUnload();
 				*address = found;
 				if ( verbose )
 					dyld::log("dyld: patched %s %s -> %s\n", installPath, symbol, foundIn->getPath());

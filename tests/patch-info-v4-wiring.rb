@@ -97,7 +97,10 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         if (index == 5) { if (!wasApplied) { s->exports = 1; s->slots = 1; s->patched = 1; } s->plainSlots = 2 * patchClients; s->plainPatched = patchClients; s->plainUnexplained = patchClients; return nullptr; }
         if (index == 4) { if (!wasApplied) { s->exports = 1; s->slots = 2; s->unexplained = 2; } s->plainSlots = patchClients; s->plainUnexplained = patchClients; return nullptr; }
         // the real reader hands out the same pointer into the cache's string table for an export on every call
-        std::vector<const char *> names = {"_open", "_close", "_nosuchsymbol"}; for (const std::string &extra : extraNames) names.push_back(extra.c_str());
+        std::vector<const char *> names;
+        if (extraFirst) for (const std::string &extra : extraNames) names.push_back(extra.c_str());
+        for (const char *base : {"_open", "_close", "_nosuchsymbol"}) names.push_back(base);
+        if (!extraFirst) for (const std::string &extra : extraNames) names.push_back(extra.c_str());
         for (const char *name : names) {
           uint64_t address = 0;
           if (wasApplied && patchClients == 0) break;
@@ -108,7 +111,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
         }
         return nullptr;
       }
-      std::vector<std::string> extraNames; mutable std::vector<std::string> failed; bool failedHas(const char *n) const { for (const std::string &f : failed) if (f == n) return true; return false; } mutable std::map<std::string, uint64_t> lastAddress; mutable std::vector<bool> logOn, actionNull; mutable std::vector<uint64_t> patchedClients;
+      bool extraFirst = false; std::vector<std::string> extraNames; mutable std::vector<std::string> failed; bool failedHas(const char *n) const { for (const std::string &f : failed) if (f == n) return true; return false; } mutable std::map<std::string, uint64_t> lastAddress; mutable std::vector<bool> logOn, actionNull; mutable std::vector<uint64_t> patchedClients;
     };
     struct ImageLoader {
       struct LinkContext { bool verboseMapping = false; bool linkingMainExecutable = false; };
@@ -154,7 +157,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); cache.extraFirst = false; sSplitCacheClassVerdicts.clear(); sGotOverrideVerdicts.clear(); processInfo.libSystemInitialized = false; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
@@ -460,6 +463,22 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
       launched->exports["_open"] = 0x9999; cache.applied.clear();
       overrideSplitCacheGotSlots();
       CHECK(cache.lastAddress["_open"] == 0x9999);
+
+      // a class queried before a non-class symbol still invalidates verdicts when siblings change
+      memoCase(m1, m2, m3);
+      ImageLoader *newSib = sibling("/usr/lib/system/libsystem_info.dylib", 0x6000); newSib->exports["_nosuchsymbol"] = 0x8000;
+      sAllImages.push_back(newSib); m2->reExports = {m1, newSib, m3};
+      cache.extraFirst = true; cache.extraNames = {"_OBJC_CLASS_$_BeforeMiss"};
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress["_nosuchsymbol"] == 0x8000 && !cache.failedHas("_nosuchsymbol") && newSib->neverUnload);
+      // another image supplying a class before objc registers must also be pinned neverUnload
+      reset(cache);
+      sAllImages.push_back(image("/usr/lib/libz.1.dylib", true));
+      shadow("/usr/lib/system/libsystem_kernel.dylib", 1);
+      ImageLoader *clsProv = image("/usr/lib/libdefiner.dylib"); clsProv->exports["_OBJC_CLASS_$_Pinned"] = 0x4200; sAllImages.push_back(clsProv);
+      cache.extraNames = {"_OBJC_CLASS_$_Pinned"};
+      overrideSplitCacheGotSlots();
+      CHECK(cache.lastAddress["_OBJC_CLASS_$_Pinned"] == 0x4200 && clsProv->neverUnload);
 
       // --- a reader error halts, naming the exporter and the reason ---
       reset(cache);
