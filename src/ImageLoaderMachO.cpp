@@ -75,6 +75,7 @@ extern "C" void __darling_maxprot_record(unsigned long addr, unsigned long len, 
 #include "dyld2.h"
 #if defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
 #include "DarlingDylibArena.h"
+#include "DarlingArm64eAdapters.h"
 #endif
 
 // <rdar://problem/8718137> use stack guard random value to add padding between dylibs
@@ -2158,6 +2159,47 @@ struct DATAdyld {
 extern "C" void stub_binding_helper();
 extern "C" int _dyld_func_lookup(const char* name, void** address);
 
+// An arm64e libdyld calls the pointer in its __dyld section with blraaz (IA, discriminator 0) and authenticates the address that
+// the lookup hands back the same way (autiza, a trap on failure), then re-signs it for its own use. Upstream's arm64e dyld
+// produces both signatures from compiler-signed function pointers (src/dyldLibSystemGlue.c re-signs them "from dyld's
+// 0-discriminator"). This dyld is plain arm64, so it signs with the hint-space pacia1716, as src/threadLocalVariables.c does
+// for the TLV thunk: the stored pointer is a wrapper whose result is signed.
+#if __arm64__ && !__has_feature(ptrauth_calls)
+static void* signForArm64eLibdyld(void* pointer)
+{
+	register uint64_t value __asm__("x17") = (uint64_t)pointer;
+	register uint64_t discriminator __asm__("x16") = 0;
+	__asm__ volatile("hint #8" : "+r"(value) : "r"(discriminator));
+	return (void*)value;
+}
+
+static int dyldFuncLookupSigned(const char* name, void** address)
+{
+	const int found = _dyld_func_lookup(name, address);
+	if ( *address != NULL )
+		*address = signForArm64eLibdyld(*address);
+	return found;
+}
+#endif
+
+static void* dyldFuncLookupForImage(const macho_header* mh)
+{
+#if __arm64__ && !__has_feature(ptrauth_calls)
+	if ( (mh->cputype == CPU_TYPE_ARM64) && dyld3::darling::cpusubtypeIsArm64e(mh->cpusubtype) )
+		return signForArm64eLibdyld((void*)&dyldFuncLookupSigned);
+#endif
+	return (void*)&_dyld_func_lookup;
+}
+
+static void setDyldFuncLookup(struct DATAdyld* dd, uint64_t sectionSize, const macho_header* mh)
+{
+	if ( sectionSize > offsetof(DATAdyld, dyldFuncLookup) ) {
+		void* const lookup = dyldFuncLookupForImage(mh);
+		if ( dd->dyldFuncLookup != lookup )
+			dd->dyldFuncLookup = lookup;
+	}
+}
+
 static const char* libDyldPath(const ImageLoader::LinkContext& context)
 {
 #if TARGET_OS_OSX
@@ -2212,10 +2254,7 @@ void ImageLoaderMachO::setupLazyPointerHandler(const LinkContext& context)
 									dyld::throwf("__dyld section not supported in %s", this->getPath());
 						#endif
 							}
-							if ( sect->size > offsetof(DATAdyld, dyldFuncLookup) ) {
-								if ( dd->dyldFuncLookup != (void*)&_dyld_func_lookup )
-									dd->dyldFuncLookup = (void*)&_dyld_func_lookup;
-							}
+							setDyldFuncLookup(dd, sect->size, mh);
 							if ( mh->filetype == MH_EXECUTE ) {
 								// there are two ways to get the program variables
 								if ( (sect->size > offsetof(DATAdyld, vars)) && (dd->vars.mh == mh) ) {
