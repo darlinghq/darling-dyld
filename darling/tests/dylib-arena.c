@@ -112,6 +112,22 @@ static void test_ceiling(void)
 	check("the last slot below 2^47 is still handed out", a != 0 && a + SLOT_SIZE < DARLING_DYLIB_ARENA_CEILING);
 }
 
+// Like mock_map on a host with 64 KiB pages, where a fixed mapping cannot start inside a page.
+static int mock_map_large_page(uintptr_t addr, size_t size)
+{
+	return addr % 0x10000 == 0 && mock_map(addr, size);
+}
+
+static void test_large_host_page(void)
+{
+	uintptr_t cursor = DARLING_DYLIB_ARENA_BASE;
+	reset(0);
+	uintptr_t a = darling_dylib_arena_claim(&cursor, 0x5000, mock_map_large_page);
+	uintptr_t b = darling_dylib_arena_claim(&cursor, 0x5000, mock_map_large_page);
+	check("a dylib after one of 4 KiB granularity still gets the next slot",
+		a == DARLING_DYLIB_ARENA_BASE && b == a + 0x10000 + DARLING_DYLIB_ARENA_GAP);
+}
+
 #define THREADS 16
 #define PER_THREAD 24
 static uintptr_t arena_cursor;
@@ -158,6 +174,7 @@ int main(void)
 	test_retry_past_occupied();
 	test_gives_up();
 	test_ceiling();
+	test_large_host_page();
 	test_concurrent();
 	return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
