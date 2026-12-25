@@ -1143,8 +1143,9 @@ void ImageLoaderMachOCompressed::doBindJustLazies(const LinkContext& context, Dy
 // every one of their stub helper entries carries lazy binding offset 0 (through the helpers, every call would bind
 // the first lazy symbol), so arm64 macOS does not use the helpers; chained fixups, the format arm64 binaries
 // normally use, bind every import at launch as well.
-// Evidence: black-box (tier 2): the arm64 zig 0.13.0 release binary runs on arm64 macOS, and all of its stub helper
-// entries hold offset 0 (llvm-objdump). Not verified on a Mac in this change. Affected: arm64 macOS (11 and later).
+// Evidence: black-box (tier 2), arm64 macOS 27.3: the arm64 zig 0.13.0 release binary (all of its stub helper entries
+// hold offset 0, per llvm-objdump) runs (`zig version` prints 0.13.0), and the test below passes there: no lazy pointer
+// leads to the stub helper when main starts. Affected: arm64 macOS (11 and later; earlier versions not checked).
 // Test: darling tests/mldr/dyld-lazy-bind-at-launch.c (an arm64 guest, see tests/mldr/dynarmic.md).
 // A symbol that cannot be bound now is left to the stub helper as before: a missing function only fails when called.
 void ImageLoaderMachOCompressed::bindLazyPointersAtLaunch(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher)
