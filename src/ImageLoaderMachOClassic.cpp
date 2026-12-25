@@ -336,6 +336,12 @@ void ImageLoaderMachOClassic::setSymbolTableInfo(const macho_nlist* symbols, con
 
 
 
+// <mach/shared_region.h> defines no generic name for the shared region of ppc
+#if SPLIT_SEG_DYLIB_SUPPORT && __ppc__
+	#define SHARED_REGION_BASE SHARED_REGION_BASE_PPC
+	#define SHARED_REGION_SIZE SHARED_REGION_SIZE_PPC
+#endif
+
 #if SPLIT_SEG_DYLIB_SUPPORT	
 unsigned int
 ImageLoaderMachOClassic::getExtraZeroFillEntriesCount()

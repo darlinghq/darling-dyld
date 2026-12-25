@@ -102,7 +102,7 @@ public:
 	#define SUPPORT_ROOT_PATH				TARGET_OS_SIMULATOR
 #else
 	#define SPLIT_SEG_SHARED_REGION_SUPPORT 0
-	#define SPLIT_SEG_DYLIB_SUPPORT			__i386__
+	#define SPLIT_SEG_DYLIB_SUPPORT			(__i386__ || __ppc__)
 	#define PREBOUND_IMAGE_SUPPORT			(__i386__ || __ppc__)
 	#define TEXT_RELOC_SUPPORT				__i386__
 	#define SUPPORT_OLD_CRT_INITIALIZATION	__i386__
