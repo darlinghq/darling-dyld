@@ -806,6 +806,10 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 						case GENERIC_RELOC_PB_LA_PTR:
 							// do nothing
 							break;
+			#elif __ppc__
+						case PPC_RELOC_PB_LA_PTR:
+							// do nothing
+							break;
 			#elif __arm__
 						case ARM_RELOC_PB_LA_PTR:
 							// do nothing
