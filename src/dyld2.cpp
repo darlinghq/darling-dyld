@@ -482,7 +482,7 @@ static const char*					sSharedCacheOverrideDir;
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
-// log each message passed to throwf() before it is thrown, for targets where the exception is never delivered
+// log each message passed to throwf() or throwMessage() before it is thrown, for targets where the exception is never delivered
 static bool						gLogThrownErrors = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
@@ -715,6 +715,14 @@ void throwf(const char* format, ...)
 	if ( gLogThrownErrors && !logged )
 		dyld::log("dyld: throw: throwf, out of memory error\n");
 	throw "throwf, out of memory error";
+}
+
+// thrown string messages are as invisible as throwf ones when the exception is never delivered
+void throwMessage(const char* message)
+{
+	if ( gLogThrownErrors )
+		dyld::log("dyld: throw: %s\n", (message != NULL) ? message : "(null)");
+	throw message;
 }
 
 
@@ -1035,7 +1043,7 @@ static void notifySingleFromCache(dyld_image_states state, const mach_header* mh
 				//fprintf(stderr, "  image rejected by handler=%p\n", *it);
 				// make copy of thrown string so that later catch clauses can free it
 				const char* str = strdup(result);
-				throw str;
+				dyld::throwMessage(str);
 			}
 		}
 	}
@@ -1272,7 +1280,7 @@ static void notifySingle(dyld_image_states state, const ImageLoader* image, Imag
 				//fprintf(stderr, "  image rejected by handler=%p\n", *it);
 				// make copy of thrown string so that later catch clauses can free it
 				const char* str = strdup(result);
-				throw str;
+				dyld::throwMessage(str);
 			}
 		}
 	}
@@ -1527,7 +1535,7 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 		}
         allImagesUnlock();
         if ( dontLoadReason != NULL )
-            throw dontLoadReason;
+            dyld::throwMessage(dontLoadReason);
 		if ( !preflightOnly && (state == dyld_image_state_dependents_mapped) ) {
 			const struct mach_header* loadAddresses[imageCount];
 			const char* loadPaths[imageCount];
@@ -2859,7 +2867,7 @@ static void getHostInfo(const macho_header* mainExecutableMH, uintptr_t mainExec
 	mach_port_t hostPort = mach_host_self();
 	kern_return_t result = host_info(hostPort, HOST_BASIC_INFO, (host_info_t)&info, &count);
 	if ( result != KERN_SUCCESS )
-		throw "host_info() failed";
+		throwMessage("host_info() failed");
 	sHostCPU		= info.cpu_type;
 	sHostCPUsubtype = info.cpu_subtype;
 	mach_port_deallocate(mach_task_self(), hostPort);
@@ -3597,14 +3605,14 @@ static ImageLoader* checkandAddImage(ImageLoader* image, const LoadContext& cont
 
 	// some API's restrict what they can load
 	if ( context.mustBeBundle && !image->isBundle() )
-		throw "not a bundle";
+		throwMessage("not a bundle");
 	if ( context.mustBeDylib && !image->isDylib() )
-		throw "not a dylib";
+		throwMessage("not a dylib");
 
 	// regular main executables cannot be loaded 
 	if ( image->isExecutable() ) {
 		if ( !context.canBePIE || !image->isPositionIndependentExecutable() )
-			throw "can't load a main executable";
+			throwMessage("can't load a main executable");
 	}
 	
 	// don't add bundles to global list, they can be loaded but not linked.  When linked it will be added to list
@@ -3690,7 +3698,7 @@ public:
 	{
 		if ( sDarlingCodeSigning.snapshotImages ) {
 			if ( const char* error = capture(source, stat_buf) )
-				throw error;
+				dyld::throwMessage(error);
 		}
 	}
 
@@ -3747,7 +3755,7 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 
 	// validate it is a file (not directory)
 	if ( (stat_buf.st_mode & S_IFMT) != S_IFREG )
-		throw "not a file";
+		throwMessage("not a file");
 
 #ifdef DARLING
 	DarlingImageSnapshot snapshot(fd, stat_buf);
@@ -3781,13 +3789,13 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 				throwf("pread of fat file failed: %d", errno);
 		}
 		else {
-			throw "no matching architecture in universal wrapper";
+			throwMessage("no matching architecture in universal wrapper");
 		}
 	}
 	
 	// try mach-o loader
 	if ( shortPage ) 
-		throw "file too short";
+		throwMessage("file too short");
 
 	if ( isCompatibleMachO(firstPages, path, fd, fileOffset, fileLength) ) {
 
@@ -3799,7 +3807,7 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 			case MH_BUNDLE:
 				break;
 			default:
-				throw "mach-o, but wrong filetype";
+				throwMessage("mach-o, but wrong filetype");
 		}
 
 		uint32_t headerAndLoadCommandsSize = sizeof(macho_header) + mh->sizeofcmds;
@@ -3832,7 +3840,7 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 
 #if __has_feature(ptrauth_calls)
 		if ( !sKeysDisabled && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) && ((mh->cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) )
-			throw "arm64 dylibs cannot be loaded into arm64e processes";
+			throwMessage("arm64 dylibs cannot be loaded into arm64e processes");
 #endif
 		ImageLoader* image = nullptr;
 		{
@@ -3857,7 +3865,7 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 		case MH_CIGAM:
 		case MH_MAGIC_64:
 		case MH_CIGAM_64:
-			throw "mach-o, but wrong architecture";
+			throwMessage("mach-o, but wrong architecture");
 		default:
 		throwf("unknown file type, first eight bytes: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X", 
 			firstPages[0], firstPages[1], firstPages[2], firstPages[3], firstPages[4], firstPages[5], firstPages[6],firstPages[7]);
@@ -4642,7 +4650,7 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 			return NULL;
 		}
 		else
-			throw "image not found";
+			throwMessage("image not found");
 	}
 	else {
 		const char* msgStart = "no suitable image found.  Did find:";
@@ -4657,7 +4665,7 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 			strcat(fullMsg, exceptions[i]);
 			free((void*)exceptions[i]);
 		}
-		throw (const char*)fullMsg;
+		dyld::throwMessage((const char*)fullMsg);
 	}
 }
 
@@ -4715,7 +4723,7 @@ ImageLoader* cloneImage(ImageLoader* image)
 	
 	struct stat stat_buf;
 	if ( fstat(file.getFileDescriptor(), &stat_buf) == -1)
-		throw "stat error";
+		throwMessage("stat error");
 	
 	dyld::LoadContext context;
 	context.useSearchPaths		= false;
@@ -4745,7 +4753,7 @@ ImageLoader* loadFromMemory(const uint8_t* mem, uint64_t len, const char* module
 			len = fileLength;
 		}
 		else {
-			throw "no matching architecture in universal wrapper";
+			throwMessage("no matching architecture in universal wrapper");
 		}
 	}
 
@@ -4766,7 +4774,7 @@ ImageLoader* loadFromMemory(const uint8_t* mem, uint64_t len, const char* module
 		case MH_CIGAM:
 		case MH_MAGIC_64:
 		case MH_CIGAM_64:
-			throw "mach-o, but wrong architecture";
+			throwMessage("mach-o, but wrong architecture");
 		default:
 		throwf("unknown file type, first eight bytes: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X", 
 			mem[0], mem[1], mem[2], mem[3], mem[4], mem[5], mem[6],mem[7]);

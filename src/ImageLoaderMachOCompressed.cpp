@@ -209,7 +209,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateFromCache(con
 #if TARGET_OS_SIMULATOR
 		char realPath[MAXPATHLEN] = { 0 };
 		if ( dyld::gLinkContext.rootPaths == NULL )
-			throw "root path is not set";
+			dyld::throwMessage("root path is not set");
 		strlcpy(realPath, dyld::gLinkContext.rootPaths[0], MAXPATHLEN);
 		strlcat(realPath, path, MAXPATHLEN);
 		image->setPaths(path, realPath);
@@ -234,7 +234,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateFromMemory(co
 	try {
 		// map segments 
 		if ( mh->filetype == MH_EXECUTE ) 
-			throw "can't load another MH_EXECUTE";
+			dyld::throwMessage("can't load another MH_EXECUTE");
 		
 		// vmcopy segments
 		image->mapSegments((const void*)mh, len, context);
@@ -288,7 +288,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateStart(const m
 	size_t size = sizeof(ImageLoaderMachOCompressed) + segCount * sizeof(uint32_t) + libCount * sizeof(ImageLoader*);
 	ImageLoaderMachOCompressed* allocatedSpace = static_cast<ImageLoaderMachOCompressed*>(malloc(size));
 	if ( allocatedSpace == NULL )
-		throw "malloc failed";
+		dyld::throwMessage("malloc failed");
 	uint32_t* segOffsets = ((uint32_t*)(((uint8_t*)allocatedSpace) + sizeof(ImageLoaderMachOCompressed)));
 	bzero(&segOffsets[segCount], libCount*sizeof(void*));	// zero out lib array
 	return new (allocatedSpace) ImageLoaderMachOCompressed(mh, path, segCount, segOffsets, libCount);
@@ -604,7 +604,7 @@ uintptr_t ImageLoaderMachOCompressed::exportedSymbolAddress(const LinkContext& c
 	const uint8_t* exportTrieStart = fLinkEditBase + trieFileOffset;
 	const uint8_t* exportTrieEnd = exportTrieStart + trieFileSize;
 	if ( (exportNode < exportTrieStart) || (exportNode > exportTrieEnd) )
-		throw "symbol is not in trie";
+		dyld::throwMessage("symbol is not in trie");
 	//dyld::log("exportedSymbolAddress(): node=%p, nodeOffset=0x%04X in %s\n", symbol, (int)((uint8_t*)symbol - exportTrieStart), this->getShortName());
 	uintptr_t flags = read_uleb128(exportNode, exportTrieEnd);
 	switch ( flags & EXPORT_SYMBOL_FLAGS_KIND_MASK ) {
@@ -652,7 +652,7 @@ bool ImageLoaderMachOCompressed::exportedSymbolIsWeakDefintion(const Symbol* sym
 	const uint8_t* exportTrieStart = fLinkEditBase + trieFileOffset;
 	const uint8_t* exportTrieEnd = exportTrieStart + trieFileSize;
 	if ( (exportNode < exportTrieStart) || (exportNode > exportTrieEnd) )
-		throw "symbol is not in trie";
+		dyld::throwMessage("symbol is not in trie");
 	uintptr_t flags = read_uleb128(exportNode, exportTrieEnd);
 	return ( flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION );
 }
@@ -660,32 +660,32 @@ bool ImageLoaderMachOCompressed::exportedSymbolIsWeakDefintion(const Symbol* sym
 
 const char* ImageLoaderMachOCompressed::exportedSymbolName(const Symbol* symbol) const
 {
-	throw "NSNameOfSymbol() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSNameOfSymbol() not supported with compressed LINKEDIT");
 }
 
 unsigned int ImageLoaderMachOCompressed::exportedSymbolCount() const
 {
-	throw "NSSymbolDefinitionCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolDefinitionCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const ImageLoader::Symbol* ImageLoaderMachOCompressed::exportedSymbolIndexed(unsigned int index) const
 {
-	throw "NSSymbolDefinitionNameInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolDefinitionNameInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 unsigned int ImageLoaderMachOCompressed::importedSymbolCount() const
 {
-	throw "NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const ImageLoader::Symbol* ImageLoaderMachOCompressed::importedSymbolIndexed(unsigned int index) const
 {
-	throw "NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const char* ImageLoaderMachOCompressed::importedSymbolName(const Symbol* symbol) const
 {
-	throw "NSSymbolReferenceNameInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceNameInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 
@@ -1160,7 +1160,7 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 		}
 	});
 	if ( diag.hasError() )
-		throw strdup(diag.errorMessage());
+		dyld::throwMessage(strdup(diag.errorMessage()));
 
 	auto logFixups = ^(void* loc, void* newValue) {
 		dyld::log("dyld: fixup: %s:%p = %p\n", this->getShortName(), loc, newValue);
@@ -1170,7 +1170,7 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 
 	ml->fixupAllChainedFixups(diag, starts, fSlide, targetAddrs, logFixups);
 	if ( diag.hasError() )
-		throw strdup(diag.errorMessage());
+		dyld::throwMessage(strdup(diag.errorMessage()));
 }
 
 void ImageLoaderMachOCompressed::registerInterposing(const LinkContext& context)

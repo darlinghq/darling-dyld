@@ -1982,7 +1982,7 @@ intptr_t ImageLoader::read_sleb128(const uint8_t*& p, const uint8_t* end)
 	uint8_t byte;
 	do {
 		if (p == end)
-			throw "malformed sleb128";
+			dyld::throwMessage("malformed sleb128");
 		byte = *p++;
 		result |= (((int64_t)(byte & 0x7f)) << bit);
 		bit += 7;
