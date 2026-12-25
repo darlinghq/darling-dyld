@@ -168,6 +168,56 @@ static void test_concurrent(void)
 	check("concurrent callers get distinct mapped slots", bad == 0);
 }
 
+static int in_window(uintptr_t a, size_t size)
+{
+	return a >= DARLING_SYSTEM_SLOT_BASE && a + size <= DARLING_SYSTEM_SLOT_END && a % DARLING_SYSTEM_SLOT_UNIT == 0;
+}
+
+static void test_system_slot_independent_of_order(void)
+{
+	const char* a_name = "/usr/lib/libobjc.A.dylib";
+	const char* b_name = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation";
+	reset(0);
+	uintptr_t a1 = darling_dylib_system_claim(a_name, SLOT_SIZE, mock_map);
+	uintptr_t b1 = darling_dylib_system_claim(b_name, 0x3000000, mock_map);
+	reset(0);
+	uintptr_t b2 = darling_dylib_system_claim(b_name, 0x3000000, mock_map);
+	uintptr_t a2 = darling_dylib_system_claim(a_name, SLOT_SIZE, mock_map);
+	check("a system library gets the same slot whatever was loaded before it", a1 && a1 == a2 && b1 && b1 == b2);
+	check("system slots lie in their window, on a unit boundary", in_window(a1, SLOT_SIZE) && in_window(b1, 0x3000000));
+	check("two system libraries get different slots", a1 != b1);
+}
+
+static void test_system_slot_only_for_system_names(void)
+{
+	reset(0);
+	check("an @rpath library gets no system slot", darling_dylib_system_claim("@rpath/QtCore.framework/QtCore", SLOT_SIZE, mock_map) == 0);
+	check("an application's library gets no system slot",
+		darling_dylib_system_claim("/Applications/X.app/Contents/Frameworks/libfoo.dylib", SLOT_SIZE, mock_map) == 0);
+	check("no install name gets no system slot", darling_dylib_system_claim(NULL, SLOT_SIZE, mock_map) == 0);
+	check("a prefix that only looks alike gets no system slot", darling_dylib_system_claim("/usr/libexec/x.dylib", SLOT_SIZE, mock_map) == 0);
+}
+
+static void test_system_slot_taken(void)
+{
+	const char* name = "/usr/lib/system/libsystem_kernel.dylib";
+	reset(1);
+	uintptr_t a = darling_dylib_system_claim(name, SLOT_SIZE, mock_map);
+	check("a taken system slot is retried at the name's next slot",
+		a == darling_dylib_system_slot(name, SLOT_SIZE, 1) && a != darling_dylib_system_slot(name, SLOT_SIZE, 0));
+	reset(DARLING_SYSTEM_SLOT_PROBES);
+	check("a system library whose slots are all taken gets none", darling_dylib_system_claim(name, SLOT_SIZE, mock_map) == 0);
+}
+
+static void test_system_slot_large(void)
+{
+	const size_t size = 3 * DARLING_SYSTEM_SLOT_UNIT + 1;
+	uintptr_t a = darling_dylib_system_slot("/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit", size, 0);
+	check("a library larger than a unit takes several and stays in the window", in_window(a, size));
+	check("a library larger than the window gets no slot",
+		darling_dylib_system_slot("/usr/lib/libbig.dylib", DARLING_SYSTEM_SLOT_END, 0) == 0);
+}
+
 int main(void)
 {
 	test_first_slot();
@@ -176,5 +226,9 @@ int main(void)
 	test_ceiling();
 	test_large_host_page();
 	test_concurrent();
+	test_system_slot_independent_of_order();
+	test_system_slot_only_for_system_names();
+	test_system_slot_taken();
+	test_system_slot_large();
 	return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
