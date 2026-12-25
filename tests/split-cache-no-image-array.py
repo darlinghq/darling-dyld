@@ -23,6 +23,7 @@ names = [
     r"const dyld_cache_image_info\* DyldSharedCache::imageTable\(",
     r"bool DyldSharedCache::isSplitCache\(",
     r"const dyld3::closure::ImageArray\* DyldSharedCache::cachedDylibsImageArray\(",
+    r"const uint8_t\* DyldSharedCache::objcOptROContent\(",
     r"const objc_opt::objc_opt_t\* DyldSharedCache::objcOpt\(",
     r"const void\* DyldSharedCache::objcOptPtrs\(",
     r"std::pair<const void\*, uint64_t> DyldSharedCache::getObjCConstantRange\(",
@@ -87,6 +88,7 @@ public:
     const dyld_cache_image_info* imageTable(uint32_t& count) const;
     bool isSplitCache() const;
     const dyld3::closure::ImageArray* cachedDylibsImageArray() const;
+    const uint8_t* objcOptROContent(size_t* sectionSize) const;
     const objc_opt::objc_opt_t* objcOpt() const;
     const void* objcOptPtrs() const;
     std::pair<const void*, uint64_t> getObjCConstantRange() const;
@@ -117,6 +119,8 @@ int main()
         dyld_cache_header& h = f.cache()->header;
         h.mappingOffset = 0x1c8; h.imagesOffsetSplit = 0x400; h.imagesCountSplit = 2; h.dylibsImageArrayAddr = 0;
         CHECK(f.cache()->isSplitCache() && f.cache()->cachedDylibsImageArray() == nullptr);
+        size_t roSize = 123;
+        CHECK(f.cache()->objcOptROContent(&roSize) == nullptr && roSize == 0);
         CHECK(f.cache()->objcOpt() == nullptr);
         CHECK(f.cache()->objcOptPtrs() == nullptr);
         std::pair<const void*, uint64_t> r = f.cache()->getObjCConstantRange();
@@ -142,6 +146,8 @@ int main()
         ((dyld_cache_image_info*)(f.bytes + 0x400))[0].pathFileOffset = 0x800;
         strcpy(f.bytes + 0x800, "/usr/lib/legacy.dylib");
         CHECK(!f.cache()->isSplitCache() && f.cache()->cachedDylibsImageArray() == (const dyld3::closure::ImageArray*)(f.bytes + 0x1000));
+        size_t roSize = 0;
+        CHECK(f.cache()->objcOptROContent(&roSize) == (const uint8_t*)&gOptContent && roSize == sizeof(gOptContent));
         CHECK(f.cache()->objcOpt() == &gOptContent);
         CHECK(f.cache()->objcOptPtrs() == gPointerSection);
         std::pair<const void*, uint64_t> r = f.cache()->getObjCConstantRange();
