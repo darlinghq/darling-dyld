@@ -26,7 +26,7 @@ def build_and_run(root, dir, name, header_text)
   out, st = Open3.capture2e(ENV.fetch('CXX', 'c++'), '-std=gnu++17', '-Wall', '-Wextra', '-O1', '-I', work,
                             "#{root}/tests/host-page-mapping-host.cpp", '-o', exe)
   return [:build_failed, out] unless st.success?
-  out, st = Open3.capture2e({ 'TMPDIR' => work }, 'timeout', '30', exe)
+  out, st = Open3.capture2e({ 'TMPDIR' => work }, 'timeout', '30', exe, rlimit_core: 0)
   return [:skip, out] if st.success? && out.include?('RESULT skip')
   [st.success? && out.include?('RESULT ok') ? :pass : :fail, out]
 end

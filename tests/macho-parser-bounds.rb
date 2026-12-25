@@ -54,7 +54,7 @@ def build_and_run(root, dir, name, text)
   out, st = Open3.capture2e(ENV.fetch('CXX', 'c++'), *ENV.fetch('MACHO_BOUNDS_CXXFLAGS', '').split, '-std=gnu++17', '-Wall', '-Wno-unused-function', '-O1', '-I', work,
                             "#{root}/tests/macho-parser-bounds-host.cpp", '-o', exe)
   return [:build_failed, out] unless st.success?
-  out, st = Open3.capture2e('timeout', '60', exe)
+  out, st = Open3.capture2e('timeout', '60', exe, rlimit_core: 0)
   [st.success? && out.include?('RESULT ok') ? :pass : :fail, out]
 end
 
