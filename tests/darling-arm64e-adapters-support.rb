@@ -60,9 +60,9 @@ module AdapterSupport
     [st.success? ? exe : nil, e]
   end
 
-  # a mutant that hangs counts as caught: the status is then not a success
+  # a mutant that hangs or faults counts as caught; disable core dumps so test crashes do not fill disk
   def self.run(exe, *args)
-    o, e, st = Open3.capture3('timeout', '20', exe, *args)
+    o, e, st = Open3.capture3('timeout', '20', exe, *args, rlimit_core: 0)
     [o + e, st]
   end
 end
