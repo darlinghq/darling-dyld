@@ -2682,13 +2682,33 @@ uintptr_t ImageLoaderMachO::reserveAnAddressRange(size_t length, const ImageLoad
 #if defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
 	/* Linux ARM64 kernels happily return 48-bit VAs (e.g. 0xeb..). Anything
 	 * above 2^47 collides with ObjC's FAST_DATA_MASK (47 bits) and crashes
-	 * class_initialize. Sequentially hand out low-VA slots so all dylibs
-	 * remain within the addressable range. */
+	 * class_initialize. Hand out low-VA slots so all dylibs remain within
+	 * the addressable range. */
 	static uintptr_t fgDarlingNextDylibAddr = DARLING_DYLIB_ARENA_BASE;
-	addr = darling_dylib_arena_claim(&fgDarlingNextDylibAddr, size, [](uintptr_t slot, size_t slotSize) -> int {
+	const auto mapFixed = [](uintptr_t slot, size_t slotSize) -> int {
 		vm_address_t fixedAddr = slot;
 		return vm_alloc(&fixedAddr, slotSize, VM_FLAGS_FIXED | VM_MAKE_TAG(VM_MEMORY_DYLIB)) == KERN_SUCCESS;
-	});
+	};
+	// A system library goes to the slot of its install name, the same in every process (DarlingDylibArena.h).
+	// The load commands are parsed only after the segments are mapped, so the install name is read from them here.
+	if ( ((const macho_header*)fMachOData)->filetype == MH_DYLIB ) {
+		const char* installName = nullptr;
+		const macho_header* mh = (const macho_header*)fMachOData;
+		const struct load_command* cmd = (const struct load_command*)(fMachOData + sizeof(macho_header));
+		for (uint32_t i = 0; i < mh->ncmds; ++i) {
+			if ( cmd->cmd == LC_ID_DYLIB ) {
+				const dylib_command* id = (const dylib_command*)cmd;
+				if ( id->dylib.name.offset < cmd->cmdsize && memchr((const char*)cmd + id->dylib.name.offset, 0, cmd->cmdsize - id->dylib.name.offset) )
+					installName = (const char*)cmd + id->dylib.name.offset;
+				break;
+			}
+			cmd = (const struct load_command*)(((const char*)cmd) + cmd->cmdsize);
+		}
+		addr = darling_dylib_system_claim(installName, size, mapFixed);
+		if ( addr != 0 )
+			return addr;
+	}
+	addr = darling_dylib_arena_claim(&fgDarlingNextDylibAddr, size, mapFixed);
 	if ( addr != 0 )
 		return addr;
 	/* fall back to ANYWHERE — at least the system might still be usable */
