@@ -60,6 +60,9 @@ public:
 	virtual bool						getCachedReExports(const ReExportInfo*& entries, unsigned int& count) const;
 	virtual void						doBind(const LinkContext& context, bool forceLazysBound, const ImageLoader* reExportParent);
 	virtual void						doBindJustLazies(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher);
+#if defined(DARLING) && defined(__arm64__)
+	void								bindLazyPointersAtLaunch(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher);
+#endif
 	virtual uintptr_t					doBindLazySymbol(uintptr_t* lazyPointer, const LinkContext& context,
 														 DyldSharedCache::DataConstLazyScopedWriter& patcher);
 	virtual uintptr_t					doBindFastLazySymbol(uint32_t lazyBindingInfoOffset, const LinkContext& context, void (*lock)(), void (*unlock)());
