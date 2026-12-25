@@ -804,6 +804,10 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 						case ARM_RELOC_PB_LA_PTR:
 							// do nothing
 							break;
+			#elif __ppc__
+						case PPC_RELOC_PB_LA_PTR:
+							// do nothing: resetPreboundLazyPointers() sets the lazy pointer
+							break;
 			#endif
 						default:
 							dyld::throwMessage("unknown local scattered relocation type");
