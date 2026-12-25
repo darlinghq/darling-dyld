@@ -993,6 +993,61 @@ void ImageLoaderMachOCompressed::throwBadBindingAddress(uintptr_t address, uintp
 		segActualLoadAddress(segmentIndex), segmentEndAddress); 
 }
 
+static bool cachedImageHasDiskOverride(uint32_t cacheImageNum)
+{
+	const uint32_t imageCount = dyld::getImageCount();
+	for (uint32_t i = 0; i < imageCount; ++i) {
+		const ImageLoader* img = dyld::getIndexedImage(i);
+		uint32_t overrideNum = 0;
+		if ( (img != nullptr) && img->overridesCachedDylib(overrideNum) && (overrideNum == cacheImageNum) )
+			return true;
+	}
+	return false;
+}
+
+static void collectCachedReExportChildren(const dyld3::closure::ImageArray* cachedImages, uint32_t rootImageNum,
+										  std::vector<const dyld3::closure::Image*>& outChildren)
+{
+	if ( cachedImages == nullptr )
+		return;
+	const uint32_t startNum = (uint32_t)cachedImages->startImageNum();
+	const uint32_t imgCount = cachedImages->imageCount();
+	if ( (rootImageNum < startNum) || ((rootImageNum - startNum) >= imgCount) )
+		return;
+	const dyld3::closure::Image* rootImage = cachedImages->imageForNum(rootImageNum);
+	if ( rootImage == nullptr )
+		return;
+
+	std::vector<bool> visited(imgCount, false);
+	visited[rootImageNum - startNum] = true;
+	std::vector<const dyld3::closure::Image*> worklist;
+	worklist.push_back(rootImage);
+
+	auto* visitedPtr = &visited;
+	auto* worklistPtr = &worklist;
+	auto* outPtr = &outChildren;
+	for (size_t wi = 0; wi < worklist.size(); ++wi) {
+		worklist[wi]->forEachDependentImage(^(uint32_t, dyld3::closure::Image::LinkKind kind, dyld3::closure::ImageNum childNum, bool& stop) {
+			(void)stop;
+			if ( kind != dyld3::closure::Image::LinkKind::reExport )
+				return;
+			if ( (childNum < startNum) || ((childNum - startNum) >= imgCount) )
+				return;
+			const uint32_t childIdx = childNum - startNum;
+			if ( (*visitedPtr)[childIdx] )
+				return;
+			(*visitedPtr)[childIdx] = true;
+			if ( cachedImageHasDiskOverride(childNum) )
+				return;
+			const dyld3::closure::Image* childImg = cachedImages->imageForNum(childNum);
+			if ( childImg == nullptr )
+				return;
+			outPtr->push_back(childImg);
+			worklistPtr->push_back(childImg);
+		});
+	}
+}
+
 void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLazysBound, const ImageLoader* reExportParent)
 {
 	CRSetCrashLogMessage2(this->getPath());
@@ -1084,37 +1139,47 @@ void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLa
 	// See if this dylib overrides something in the dyld cache
 	uint32_t dyldCacheOverrideImageNum;
 	if ( context.dyldCache && context.dyldCache->header.builtFromChainedFixups && overridesCachedDylib(dyldCacheOverrideImageNum) ) {
+		const dyld3::closure::ImageArray* cachedImages = context.dyldCache->cachedDylibsImageArray();
+		const dyld3::closure::Image* overriddenImage = (cachedImages != nullptr) ? cachedImages->imageForNum(dyldCacheOverrideImageNum) : nullptr;
+		if ( overriddenImage != nullptr ) {
+			// make the cache writable for this block
+			DyldSharedCache::DataConstLazyScopedWriter patcher(context.dyldCache, mach_task_self(), context.verboseMapping ? &dyld::log : nullptr);
+			auto* patcherPtr = &patcher;
+			const uintptr_t cacheStart = (uintptr_t)context.dyldCache;
+			const uint32_t startImageNum = (uint32_t)cachedImages->startImageNum();
 
-		// make the cache writable for this block
-		DyldSharedCache::DataConstLazyScopedWriter patcher(context.dyldCache, mach_task_self(), context.verboseMapping ? &dyld::log : nullptr);
-		auto* patcherPtr = &patcher;
+			void (^patchCachedImage)(const dyld3::closure::Image*) = ^(const dyld3::closure::Image* targetImage) {
+				const uint32_t imageIndex = targetImage->imageNum() - startImageNum;
+				context.dyldCache->forEachPatchableExport(imageIndex, ^(uint32_t cacheOffsetOfImpl, const char* exportName) {
+					uintptr_t newImpl = 0;
+					const ImageLoader* foundIn = nullptr;
+					if ( this->findExportedSymbolAddress(context, exportName, NULL, 0, false, &foundIn, &newImpl) ) {
+						if ( newImpl != (cacheStart + cacheOffsetOfImpl) )
+							patchCacheUsesOf(context, targetImage, cacheOffsetOfImpl, exportName, newImpl, *patcherPtr);
+					}
+					else if ( reExportParent != nullptr ) {
+						// <rdar://problem/59196856> allow patched impls to move between re-export sibling dylibs
+						reExportParent->forEachReExportDependent(^(const ImageLoader* reExportedDep, bool& stop) {
+							uintptr_t siblingImpl = 0;
+							const ImageLoader* foundInSibling = nullptr;
+							if ( reExportedDep->findExportedSymbolAddress(context, exportName, NULL, 0, false, &foundInSibling, &siblingImpl) ) {
+								stop = true;
+								if ( siblingImpl != (cacheStart + cacheOffsetOfImpl) )
+									patchCacheUsesOf(context, targetImage, cacheOffsetOfImpl, exportName, siblingImpl, *patcherPtr);
+							}
+						});
+					}
+				});
+			};
 
-		// need to patch all other places in cache that point to the overridden dylib, to point to this dylib instead
-		const dyld3::closure::Image* overriddenImage = context.dyldCache->cachedDylibsImageArray()->imageForNum(dyldCacheOverrideImageNum);
-		uint32_t imageIndex = dyldCacheOverrideImageNum - (uint32_t)context.dyldCache->cachedDylibsImageArray()->startImageNum();
-		//dyld::log("doBind() found override of %s\n", this->getPath());
-		context.dyldCache->forEachPatchableExport(imageIndex, ^(uint32_t cacheOffsetOfImpl, const char* exportName) {
-			uintptr_t newImpl = 0;
-			const ImageLoader* foundIn = nullptr;
-			if ( this->findExportedSymbolAddress(context, exportName, NULL, 0, false, &foundIn, &newImpl) ) {
-				//dyld::log("   patchCacheUsesOf(%s) found in %s\n", exportName, foundIn->getPath());
-				patchCacheUsesOf(context, overriddenImage, cacheOffsetOfImpl, exportName, newImpl, *patcherPtr);
-			}
-			else {
-				// <rdar://problem/59196856> allow patched impls to move between re-export sibling dylibs
-				if ( reExportParent != nullptr ) {
-					reExportParent->forEachReExportDependent(^(const ImageLoader* reExportedDep, bool& stop) {
-						uintptr_t siblingImpl = 0;
-						const ImageLoader* foundInSibling = nullptr;
-						if ( reExportedDep->findExportedSymbolAddress(context, exportName, NULL, 0, false, &foundInSibling, &siblingImpl) ) {
-							stop = true;
-							//dyld::log("   patchCacheUsesOf(%s) found in sibling %s\n", exportName, foundInSibling->getPath());
-							patchCacheUsesOf(context, overriddenImage, cacheOffsetOfImpl, exportName, siblingImpl, *patcherPtr);
-						}
-					});
-				}
-			}
-		});
+			patchCachedImage(overriddenImage);
+
+			// Also patch cached LC_REEXPORT_DYLIB children without their own disk override.
+			std::vector<const dyld3::closure::Image*> reExportChildren;
+			collectCachedReExportChildren(cachedImages, dyldCacheOverrideImageNum, reExportChildren);
+			for (const dyld3::closure::Image* childImage : reExportChildren)
+				patchCachedImage(childImage);
+		}
 	}
 
 	// set up dyld entry points in image
