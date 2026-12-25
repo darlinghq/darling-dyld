@@ -105,8 +105,10 @@ static void recordDynamicPool(dyld_static_pool* pool)
 	}
 }
 
-static bool isInDynamicPool(uintptr_t addr)
+static bool findDynamicPoolEnd(uintptr_t addr, uintptr_t* outEnd)
 {
+	if ( (sDynamicPoolCount == 0) || (addr < sDynamicPoolMin) || (addr >= sDynamicPoolMax) )
+		return false;
 	size_t lo = 0;
 	size_t hi = sDynamicPoolCount;
 	while ( lo < hi ) {
@@ -116,15 +118,25 @@ static bool isInDynamicPool(uintptr_t addr)
 		else
 			hi = mid;
 	}
-	if ( (lo > 0) && (addr < sDynamicPools[lo - 1].end) )
+	if ( (lo > 0) && (addr < sDynamicPools[lo - 1].end) ) {
+		*outEnd = sDynamicPools[lo - 1].end;
 		return true;
+	}
 	if ( sOverflowStopPool != NULL ) {
 		for (dyld_static_pool* p = currentPool; (p != sOverflowStopPool) && (p != NULL); p = p->previousPool) {
-			if ( ((uintptr_t)p->pool <= addr) && (addr < (uintptr_t)p->end) )
+			if ( ((uintptr_t)p->pool <= addr) && (addr < (uintptr_t)p->end) ) {
+				*outEnd = (uintptr_t)p->end;
 				return true;
+			}
 		}
 	}
 	return false;
+}
+
+static bool isInDynamicPool(uintptr_t addr)
+{
+	uintptr_t end = 0;
+	return findDynamicPoolEnd(addr, &end);
 }
 
 
@@ -218,11 +230,40 @@ void* calloc(size_t count, size_t size)
 
 void* realloc(void *ptr, size_t size)
 {
+	if ( ptr == NULL )
+		return malloc(size);
 	void* result = malloc(size);
+	if ( result == NULL )
+		return NULL;
 #ifdef DARLING
-	if (ptr) { memcpy(result, ptr, size); }
+	const uintptr_t addr = (uintptr_t)ptr;
+	uintptr_t poolEnd = 0;
+	if ( (ptr >= initialPoolContent) && (ptr < &initialPoolContent[DYLD_POOL_CHUNK_SIZE]) ) {
+		const size_t avail = (uintptr_t)&initialPoolContent[DYLD_POOL_CHUNK_SIZE] - addr;
+		const size_t copySize = (size < avail) ? size : avail;
+		if ( (copySize != 0) && (result != ptr) )
+			memcpy(result, ptr, copySize);
+	}
+	else if ( findDynamicPoolEnd(addr, &poolEnd) ) {
+		const size_t avail = poolEnd - addr;
+		const size_t copySize = (size < avail) ? size : avail;
+		if ( (copySize != 0) && (result != ptr) )
+			memcpy(result, ptr, copySize);
+	}
+	else if ( (dyld::gLibSystemHelpers != NULL) && (dyld::gLibSystemHelpers->version >= 6)
+		   && (dyld::gLibSystemHelpers->malloc_size != NULL) ) {
+		const size_t oldSize = dyld::gLibSystemHelpers->malloc_size(ptr);
+		const size_t copySize = (oldSize < size) ? oldSize : size;
+		if ( (copySize != 0) && (result != ptr) )
+			memcpy(result, ptr, copySize);
+		dyld::gLibSystemHelpers->free(ptr);
+	}
+	else {
+		dyld::halt("dyld realloc: unknown pointer size\n");
+	}
 #else
-	memcpy(result, ptr, size);
+	if ( (size != 0) && (result != ptr) )
+		memcpy(result, ptr, size);
 #endif
 	return result;
 }
