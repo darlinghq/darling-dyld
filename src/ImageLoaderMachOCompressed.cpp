@@ -1065,6 +1065,10 @@ void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLa
 			// there is no way to reset the lazy pointers, so force bind them now
 			if ( forceLazysBound || fInSharedCache )
 				this->doBindJustLazies(context, patcher);
+#if defined(DARLING) && defined(__arm64__)
+			else
+				this->bindLazyPointersAtLaunch(context, patcher);
+#endif
 
 			// this image is in cache, but something below it is not.  If
 			// this image has lazy pointer to a resolver function, then
@@ -1132,6 +1136,41 @@ void ImageLoaderMachOCompressed::doBindJustLazies(const LinkContext& context, Dy
 												  msg, patcher, last, runResolver);
 	});
 }
+
+#if defined(DARLING) && defined(__arm64__)
+// QUIRK: on arm64 the lazy pointers of an image with dyld info are bound when the image is bound, before any stub
+// runs, instead of on the first call through the stub helper. There are arm64 programs that run on macOS although
+// every one of their stub helper entries carries lazy binding offset 0 (through the helpers, every call would bind
+// the first lazy symbol), so arm64 macOS does not use the helpers; chained fixups, the format arm64 binaries
+// normally use, bind every import at launch as well.
+// Evidence: black-box (tier 2): the arm64 zig 0.13.0 release binary runs on arm64 macOS, and all of its stub helper
+// entries hold offset 0 (llvm-objdump). Not verified on a Mac in this change. Affected: arm64 macOS (11 and later).
+// Test: darling tests/mldr/dyld-lazy-bind-at-launch.c (an arm64 guest, see tests/mldr/dynarmic.md).
+// A symbol that cannot be bound now is left to the stub helper as before: a missing function only fails when called.
+void ImageLoaderMachOCompressed::bindLazyPointersAtLaunch(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher)
+{
+	auto* patcherPtr = &patcher;
+	try {
+		eachLazyBind(context, ^(const LinkContext& ctx, ImageLoaderMachOCompressed* image,
+								uintptr_t addr, uint8_t type, const char* symbolName,
+								uint8_t symbolFlags, intptr_t addend, long libraryOrdinal,
+								ExtraBindData *extraBindData,
+								const char* msg, LastLookup* last, bool runResolver) {
+			try {
+				return ImageLoaderMachOCompressed::bindAt(ctx, image, addr, type, symbolName, symbolFlags,
+														  addend, libraryOrdinal, extraBindData,
+														  msg, *patcherPtr, last, runResolver);
+			}
+			catch (const char*) {
+				// not every message thrown is allocated: it is not freed
+				return (uintptr_t)0;
+			}
+		});
+	}
+	catch (const char*) {
+	}
+}
+#endif
 
 void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const dyld_chained_fixups_header* fixupsHeader,
 											   DyldSharedCache::DataConstLazyScopedWriter& patcher)
