@@ -14,6 +14,11 @@
 // The largest slide info table a cache file may ask us to read into memory.
 static const uint64_t kDyldSplitMaxSlideInfo = 64ULL * 1024 * 1024;
 
+// Limits of the mapper and of the region walk of DyldSharedCache::forEachRegion.
+static const uint32_t kDyldSplitMaxFileMappings = 16;
+static const uint32_t kDyldSplitMaxMappings     = 64;
+static const uint32_t kDyldSplitMaxSubCaches    = 32;
+
 // One mapping of a split cache and the index of the file (0 = main file) that holds it.
 struct dyld_split_mapping {
     dyld_cache_mapping_and_slide_info   info;

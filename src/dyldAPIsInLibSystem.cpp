@@ -1606,8 +1606,7 @@ static const objc_opt::objc_opt_t* gObjCOpt = nullptr;
 // (ObjC2Abstraction.hpp:127-133): 16 on 64-bit, 8 on 32-bit. Each entry starts with a pointer-sized offset from the
 // entry to the image's mach header (ObjC2Abstraction.hpp:136-137), so a 32-bit process reads its own cache's layout.
 //
-// The table is validated once, against the section it lives in (not the cache: _dyld_get_shared_cache_range spans
-// only the main file of a split cache): entsize between two pointers and 64 (four times the known size, room for a
+// The table is validated once, against the section it lives in: entsize between two pointers and 64 (four times the known size, room for a
 // larger entry), and the whole table inside the section. A table that fails is not used and the caller keeps the
 // old delegation, so a guard can never turn into "false for every image". A lookup then only reads inside the
 // validated table, and the mach header address it returns is compared by value, never dereferenced.

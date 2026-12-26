@@ -28,7 +28,7 @@ root = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.pa
 src = open(f"{root}/dyld3/SharedCacheRuntime.cpp").read()
 generator = open(f"{root}/tests/gen-split-cache-fixture.py").read()
 reservation = re.search(r"^class DarlingCacheReservation \{.*?^\};", src, re.S | re.M)
-mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif // DARLING$)", src, re.S | re.M)
+mapper = re.search(r"^struct SplitCacheFiles \{.*?(?=^#endif // DARLING$)", src, re.S | re.M)
 stats = re.search(r"^enum SplitCacheAuthMode \{.*?^struct SplitCacheMapStats \{.*?^\};", open(f"{root}/dyld3/SharedCacheRuntime.h").read(), re.S | re.M)
 sign_pointer = re.search(r"^#if !__has_feature\(ptrauth_calls\).*?^uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}", open(f"{root}/dyld3/MachOLoaded.cpp").read(), re.S | re.M)
 variants = re.search(r"^VARIANTS = \[(.*?)\]", generator, re.S | re.M)
