@@ -84,9 +84,9 @@ static inline const char* dyld_split_auxv_pointer_auth_error(const uint64_t* ent
             break;
         if ( entries[2 * i] == kAtHwcap )
             return ((entries[2 * i + 1] & kHwcapPaca) != 0) ? nullptr
-                 : "split cache has authenticated pointers but the host has no pointer authentication (HWCAP_PACA is not set)";
+                 : "pointers must be signed but the host has no pointer authentication (HWCAP_PACA is not set)";
     }
-    return "split cache has authenticated pointers but the host auxiliary vector has no AT_HWCAP";
+    return "pointers must be signed but the host auxiliary vector has no AT_HWCAP";
 }
 
 // The pointer a plain entry becomes. It must lie in the region; the address one past the region's last byte counts

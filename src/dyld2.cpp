@@ -124,6 +124,7 @@ extern "C" int __fork();
 #include "ImageLoaderMachO.h"
 #include "dyldLibSystemInterface.h"
 #include "dyld_cache_format.h"
+#include "dyld_cache_select.h"
 #include "dyld_process_info_internal.h"
 
 #if SUPPORT_ACCELERATE_TABLES
@@ -394,6 +395,8 @@ struct EnvironmentVariables {
 	bool						DYLD_DISABLE_DOFS;
 	bool						hasOverride;
                             //  DYLD_SHARED_CACHE_DIR           ==> sSharedCacheOverrideDir
+                            //  DYLD_SHARED_CACHE_SPLIT_DIR     ==> sSharedCacheSplitDir (Darling only)
+                            //  DYLD_SHARED_CACHE_SPLIT_REBASED_DIR ==> sSharedCacheSplitRebasedDir (Darling only)
 							//	DYLD_ROOT_PATH					==> gLinkContext.rootPaths
 							//	DYLD_IMAGE_SUFFIX				==> gLinkContext.imageSuffix
 							//	DYLD_PRINT_OPTS					==> gLinkContext.verboseOpts
@@ -479,6 +482,10 @@ static ImageLoader*					sBundleBeingLoaded = NULL;	// hack until OFI is reworked
 static dyld3::SharedCacheLoadInfo	sSharedCacheLoadInfo;
 #endif
 static const char*					sSharedCacheOverrideDir;
+#ifdef DARLING
+static const char*					sSharedCacheSplitDir;	// DYLD_SHARED_CACHE_SPLIT_DIR, null when not set
+static const char*					sSharedCacheSplitRebasedDir;	// DYLD_SHARED_CACHE_SPLIT_REBASED_DIR, null when not set
+#endif
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
@@ -2504,6 +2511,20 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	else if ( (strcmp(key, "DYLD_SHARED_CACHE_DIR") == 0) && gLinkContext.allowEnvVarsSharedCache  ) {
 		sSharedCacheOverrideDir = value;
 	}
+#ifdef DARLING
+	// The checks of allowEnvVars* allow everything under Darling's default code signing policy, so a setuid process is
+	// kept from choosing the cache it maps by issetugid(). An empty value is no value.
+	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_DIR") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() ) {
+		if ( value[0] != '\0' )
+			sSharedCacheSplitDir = value;
+	}
+#if !__ppc__
+	else if ( (strcmp(key, "DYLD_SHARED_CACHE_SPLIT_REBASED_DIR") == 0) && gLinkContext.allowEnvVarsSharedCache && gLinkContext.allowEnvVarsPath && !issetugid() ) {
+		if ( value[0] != '\0' )
+			sSharedCacheSplitRebasedDir = value;
+	}
+#endif
+#endif
 	else if ( strcmp(key, "DYLD_USE_CLOSURES") == 0 ) {
 		// Handled elsewhere
 	}
@@ -3980,11 +4001,13 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 		}
 		bool useCache = false;
 		if ( shareCacheResults.image == nullptr ) {
-			// HACK to support old caches
+			// HACK to support old caches, and split caches, which have no closures: a file on disk wins
 			existsOnDisk = ( dyld3::stat(path, &statBuf) == 0 );
 			didStat = true;
 			statErrNo = errno;
 			useCache = !existsOnDisk;
+			if ( useCache )
+				bzero(&statBuf, sizeof(statBuf));	// a cache image has no file: no inode or mtime may stand in for it
 		}
 		else {
 			// <rdar://problem/7014995> zero out stat buffer so mtime, etc are zero for items from the shared cache
@@ -4674,6 +4697,19 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 
 
 #if !__ppc__ // no shared cache
+// update global state
+static void installSharedCacheGlobalState(bool forcePrivate)
+{
+	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
+		gLinkContext.dyldCache 								= sSharedCacheLoadInfo.loadAddress;
+		dyld::gProcessInfo->processDetachedFromSharedRegion = forcePrivate;
+		dyld::gProcessInfo->sharedCacheSlide                = sSharedCacheLoadInfo.slide;
+		dyld::gProcessInfo->sharedCacheBaseAddress          = (unsigned long)sSharedCacheLoadInfo.loadAddress;
+		sSharedCacheLoadInfo.loadAddress->getUUID(dyld::gProcessInfo->sharedCacheUUID);
+		dyld3::kdebug_trace_dyld_image(DBG_DYLD_UUID_SHARED_CACHE_A, sSharedCacheLoadInfo.path, (const uuid_t *)&dyld::gProcessInfo->sharedCacheUUID[0], {0,0}, {{ 0, 0 }}, (const mach_header *)sSharedCacheLoadInfo.loadAddress);
+	}
+}
+
 static void mapSharedCache(uintptr_t mainExecutableSlide)
 {
 	dyld3::SharedCacheOptions opts;
@@ -4689,16 +4725,7 @@ static void mapSharedCache(uintptr_t mainExecutableSlide)
     // <rdar://problem/56299169> kern.bootargs is now blocked
 	opts.disableASLR		= (mainExecutableSlide == 0) && dyld3::internalInstall(); // infer ASLR is off if main executable is not slid
 	loadDyldCache(opts, &sSharedCacheLoadInfo);
-
-	// update global state
-	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
-		gLinkContext.dyldCache 								= sSharedCacheLoadInfo.loadAddress;
-		dyld::gProcessInfo->processDetachedFromSharedRegion = opts.forcePrivate;
-		dyld::gProcessInfo->sharedCacheSlide                = sSharedCacheLoadInfo.slide;
-		dyld::gProcessInfo->sharedCacheBaseAddress          = (unsigned long)sSharedCacheLoadInfo.loadAddress;
-		sSharedCacheLoadInfo.loadAddress->getUUID(dyld::gProcessInfo->sharedCacheUUID);
-		dyld3::kdebug_trace_dyld_image(DBG_DYLD_UUID_SHARED_CACHE_A, sSharedCacheLoadInfo.path, (const uuid_t *)&dyld::gProcessInfo->sharedCacheUUID[0], {0,0}, {{ 0, 0 }}, (const mach_header *)sSharedCacheLoadInfo.loadAddress);
-	}
+	installSharedCacheGlobalState(opts.forcePrivate);
 
 //#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
 // RAM disk booting does not have shared cache yet
@@ -5399,6 +5426,54 @@ static const char* basename(const char* path)
     }
     return last;
 }
+
+#if defined(DARLING) && !__ppc__ // the ppc dyld has no shared cache
+// The user asked for this cache with DYLD_SHARED_CACHE_SPLIT_DIR, so a failure to map it must not leave the process running without it.
+// The exceptions, which return false and run without a cache, are a process whose architecture has no split mapper (the variable
+// reaches every child, x86_64 and i386 ones included) and a directory with no cache file for the process's architecture.
+// No message names the host's directory, only the file.
+static bool mapSplitSharedCache(const macho_header* mainExecutableMH)
+{
+	char path[sizeof(sSharedCacheLoadInfo.path)];
+	dyld_select_file_result found;
+	if ( const char* error = dyld3::splitCacheMainFile(sSharedCacheSplitDir, mainExecutableMH->cputype, mainExecutableMH->cpusubtype, path, sizeof(path), &found) )
+		halt(mkstringf("DYLD_SHARED_CACHE_SPLIT_DIR: %s\n", error));
+	if ( found == kDyldSelectNoCacheForArch ) {
+		if ( gLinkContext.verboseMapping )
+			dyld::log("dyld: no split dyld cache mapper for this architecture, running without a split dyld cache\n");
+		return false;
+	}
+	if ( found == kDyldSelectNoFile ) {
+		dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_DIR has no split dyld cache file for this architecture, running without one\n");
+		return false;
+	}
+	// mapSplitCachePrivate maps __DATA_CONST read-only, and nothing patches a split cache yet
+	if ( !gEnableSharedCacheDataConst )
+		halt("the split dyld cache needs __DATA_CONST read-only, but this process has it read-write (DYLD_SHARED_REGION_DATA_CONST or the boot-args)\n");
+	dyld3::SplitCacheMapStats stats;
+	dyld3::SplitCacheRebasedOptions rebased;
+	const dyld3::SplitCacheRebasedOptions* rebasedOptions = nullptr;
+	if ( sSharedCacheSplitRebasedDir != nullptr ) {
+		// The file is an optimization, so a bad directory only costs the speed-up
+		if ( const char* error = dyld_select_dir_error(sSharedCacheSplitRebasedDir) )
+			dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR: %s, rebasing eagerly\n", error);
+		else {
+			memset(&rebased, 0, sizeof(rebased));
+			rebased.dir = sSharedCacheSplitRebasedDir;
+			// 0 means no policy; the contents of a policy file must be hashed in here once one is read on this path
+			rebased.policyHash = 0;
+			// A dyld without LC_UUID leaves the UUID zero, which the mapper refuses loudly
+			((dyld3::MachOFile*)&__dso_handle)->getUuid(rebased.dyldUuid);
+			rebasedOptions = &rebased;
+		}
+	}
+	// halt() prints the mapper's reason
+	if ( !dyld3::mapSplitCachePrivate(path, gLinkContext.verboseMapping, &sSharedCacheLoadInfo, &stats, dyld3::kSplitCacheAuthSign, rebasedOptions) )
+		halt(mkstringf("could not map the split dyld cache file '%s'\n", basename(path)));
+	installSharedCacheGlobalState(true);
+	return true;
+}
+#endif
 
 static void setContext(const macho_header* mainExecutableMH, int argc, const char* argv[], const char* envp[], const char* apple[])
 {
@@ -7398,6 +7473,18 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 																		 (gLinkContext.verboseMapping ? &dyld::log : nullptr));
 		}
 	}
+#else
+#if !__ppc__ // the ppc dyld has no shared cache
+	// Off unless DYLD_SHARED_CACHE_SPLIT_DIR names a directory with a split macOS cache. A split cache has no prebuilt closures.
+	if ( sSharedCacheSplitDir != nullptr ) {
+		checkSharedRegionDisable((dyld3::MachOLoaded*)mainExecutableMH, mainExecutableSlide);
+		if ( (gLinkContext.sharedRegionMode != ImageLoader::kDontUseSharedRegion) && mapSplitSharedCache(mainExecutableMH) ) {
+			// the cache is private to this process, and addImage only records its dylibs' UUIDs in that mode
+			gLinkContext.sharedRegionMode = ImageLoader::kUsePrivateSharedRegion;
+			sClosureMode = ClosureMode::Off;
+		}
+	}
+#endif // !__ppc__
 #endif // !DARLING
 
 #if !TARGET_OS_SIMULATOR && !defined(DARLING)
