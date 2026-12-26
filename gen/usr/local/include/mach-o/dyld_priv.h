@@ -177,6 +177,16 @@ extern bool dyld_minos_at_least(const struct mach_header* mh, dyld_build_version
 extern bool dyld_program_sdk_at_least(dyld_build_version_t version) __API_AVAILABLE(macos(10.14), ios(12.0), watchos(5.0), tvos(12.0), bridgeos(3.0));
 extern bool dyld_program_minos_at_least(dyld_build_version_t version) __API_AVAILABLE(macos(10.14), ios(12.0), watchos(5.0), tvos(12.0), bridgeos(3.0));
 
+//
+// The same checks on a version token: the platform and the version of the program in one value, so that a caller can
+// keep it and compare it later.
+//
+// Exists in Mac OS X 15.0 and later
+extern uint64_t dyld_get_program_sdk_version_token(void) __API_AVAILABLE(macos(15.0), ios(18.0), watchos(11.0), tvos(18.0), bridgeos(9.0));
+extern uint64_t dyld_get_program_minos_version_token(void) __API_AVAILABLE(macos(15.0), ios(18.0), watchos(11.0), tvos(18.0), bridgeos(9.0));
+extern dyld_platform_t dyld_version_token_get_platform(uint64_t token) __API_AVAILABLE(macos(15.0), ios(18.0), watchos(11.0), tvos(18.0), bridgeos(9.0));
+extern bool dyld_version_token_at_least(uint64_t token, dyld_build_version_t version) __API_AVAILABLE(macos(15.0), ios(18.0), watchos(11.0), tvos(18.0), bridgeos(9.0));
+
 // Function that walks through the load commands and calls the internal block for every version found
 // Intended as a fallback for very complex (and rare) version checks, or for tools that need to
 // print our everything for diagnostic reasons

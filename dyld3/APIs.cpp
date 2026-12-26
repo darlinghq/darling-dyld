@@ -372,23 +372,25 @@ bool dyld_is_simulator_platform(dyld_platform_t platform) {
 }
 
 static
-dyld_build_version_t mapFromVersionSet(dyld_build_version_t version) {
+dyld_build_version_t mapFromVersionSet(dyld_build_version_t version, dyld_platform_t platform) {
     if (version.platform != 0xffffffff) return version;
     auto i = std::lower_bound(sVersionMap.begin(), sVersionMap.end(), version.version);
-    assert(i != sVersionMap.end());
-    switch(dyld3::dyld_get_base_platform(::dyld_get_active_platform())) {
+    // a set newer than the table: nothing is at least it
+    if (i == sVersionMap.end()) return { .platform = 0, .version = 0xffffffff };
+    switch(dyld3::dyld_get_base_platform(platform)) {
         case PLATFORM_MACOS: return { .platform = PLATFORM_MACOS, .version = i->macos };
         case PLATFORM_IOS: return { .platform = PLATFORM_IOS, .version = i->ios };
         case PLATFORM_WATCHOS: return { .platform = PLATFORM_WATCHOS, .version = i->watchos };
         case PLATFORM_TVOS: return { .platform = PLATFORM_TVOS, .version = i->tvos };
         case PLATFORM_BRIDGEOS: return { .platform = PLATFORM_BRIDGEOS, .version = i->bridgeos };
-        default: return { .platform = 0, .version = 0 };
+        // a platform without a column in the table meets every set in it
+        default: return { .platform = dyld3::dyld_get_base_platform(platform), .version = 0 };
     }
 }
 
 bool dyld_sdk_at_least(const struct mach_header* mh, dyld_build_version_t version) {
     __block bool retval = false;
-    version = mapFromVersionSet(version);
+    version = mapFromVersionSet(version, ::dyld_get_active_platform());
     dyld3::dyld_get_image_versions(mh, ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
         if (dyld3::dyld_get_base_platform(platform) == version.platform && sdk_version >= version.version) {
             retval = true;
@@ -399,13 +401,53 @@ bool dyld_sdk_at_least(const struct mach_header* mh, dyld_build_version_t versio
 
 bool dyld_minos_at_least(const struct mach_header* mh, dyld_build_version_t version) {
     __block bool retval = false;
-    version = mapFromVersionSet(version);
+    version = mapFromVersionSet(version, ::dyld_get_active_platform());
     dyld3::dyld_get_image_versions(mh, ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
         if (dyld3::dyld_get_base_platform(platform) == version.platform && min_version >= version.version) {
             retval = true;
         }
     });
     return retval;
+}
+
+// A version token is the dyld_build_version_t of the program, with the version as its load command records it
+static uint64_t programVersionToken(bool minOS)
+{
+    __block dyld_build_version_t token = { ::dyld_get_active_platform(), 0 };
+    dyld3::dyld_get_image_versions((const struct mach_header*)_NSGetMachExecuteHeader(), ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
+        if (platform == token.platform)
+            token.version = minOS ? min_version : sdk_version;
+    });
+    uint64_t result;
+    static_assert(sizeof(result) == sizeof(token), "a version token is a dyld_build_version_t");
+    memcpy(&result, &token, sizeof(result));
+    return result;
+}
+
+uint64_t dyld_get_program_sdk_version_token()
+{
+    return programVersionToken(false);
+}
+
+uint64_t dyld_get_program_minos_version_token()
+{
+    return programVersionToken(true);
+}
+
+dyld_platform_t dyld_version_token_get_platform(uint64_t token)
+{
+    dyld_build_version_t tokenVersion;
+    memcpy(&tokenVersion, &token, sizeof(tokenVersion));
+    return tokenVersion.platform;
+}
+
+bool dyld_version_token_at_least(uint64_t token, dyld_build_version_t version)
+{
+    dyld_build_version_t tokenVersion;
+    memcpy(&tokenVersion, &token, sizeof(tokenVersion));
+    version = mapFromVersionSet(version, tokenVersion.platform);
+    return tokenVersion.platform != 0 && dyld3::dyld_get_base_platform(tokenVersion.platform) == version.platform
+        && tokenVersion.version >= version.version;
 }
 
 #if TARGET_OS_OSX
