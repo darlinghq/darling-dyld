@@ -114,13 +114,6 @@ extern const char* dyld_image_path_containing_address(const void* addr);
 extern const struct mach_header* dyld_image_header_containing_address(const void* addr);
 
 //
-// Returns the mach header of the image that a handle returned by dlopen()
-// refers to. Returns NULL for the special RTLD_* handles and for handles that
-// do not refer to a loaded image.
-//
-extern const struct mach_header* _dyld_get_dlopen_image_header(void* handle);
-
-//
 // Return the mach header of the process
 //
 // Exists in Mac OS X 10.16 and later
@@ -882,6 +875,9 @@ extern const void *_dyld_find_pointer_hash_table_entry(const void *table,
 
 // Defined when the lookup above is available.
 #define DYLD_FIND_POINTER_HASH_TABLE_ENTRY_DEFINED 1
+// Called only by the Swift runtime to find the shared cache's prespecialized metadata. NULL when there is none.
+extern const void* _dyld_get_swift_prespecialized_data(void);
+#define DYLD_GET_SWIFT_PRESPECIALIZED_DATA_DEFINED 1
 
 //
 // Returns if the given app needs a closure built.
@@ -1101,6 +1097,76 @@ extern struct _dyld_section_info_result _dyld_lookup_section_info(const struct m
 // The cache's pre-optimized objc tables, null when the cache does not carry libobjc.
 extern const void* _dyld_for_objc_header_opt_ro(void);
 extern void* _dyld_for_objc_header_opt_rw(void);
+
+
+// The dyld4 callback interface the shared cache's libobjc registers with, with dyld-1378's shapes.
+// v1 is the shape _dyld_objc_notify_register takes; v4 carries callback pointers the arm64e libobjc
+// ptrauth-signs (IB, diversity 1, a string discriminator) into plain fields, which Darling's plain
+// arm64 loader authenticates and strips by hand (dyld3/DarlingObjCCallbacks.h). The plain field
+// types below are what both loaders read; the signing is not the header's business.
+// >>> Darling dyld4 objc callbacks
+typedef void (*_dyld_objc_notify_patch_class)(const struct mach_header* originalMH, void* originalClass,
+                                              const struct mach_header* replacementMH, const void* replacementClass);
+struct _dyld_objc_notify_mapped_info {
+    const struct mach_header*       mh;
+    const char*                     path;
+    _dyld_section_location_info_t   sectionLocationMetadata;
+    uint32_t                        dyldObjCRefsOptimized   :  1,
+                                    flags                   : 31;
+};
+typedef void (*_dyld_objc_notify_mapped2)(unsigned count, const struct _dyld_objc_notify_mapped_info infos[]);
+typedef void (*_dyld_objc_notify_init2)(const struct _dyld_objc_notify_mapped_info* info);
+
+#if __BLOCKS__
+typedef void (^_dyld_objc_mark_image_mutable)(uint32_t objcImageIndex);
+typedef void (*_dyld_objc_notify_mapped3)(unsigned count, const struct _dyld_objc_notify_mapped_info infos[],
+                                          _dyld_objc_mark_image_mutable callback);
+#endif /* __BLOCKS__ */
+
+struct _dyld_objc_callbacks
+{
+    uintptr_t version;
+};
+
+struct _dyld_objc_callbacks_v2
+{
+    uintptr_t                       version; // == 2
+    _dyld_objc_notify_mapped2       mapped;
+    _dyld_objc_notify_init2         init;
+    _dyld_objc_notify_unmapped      unmapped;
+    _dyld_objc_notify_patch_class   patches;
+};
+
+// v3 and v4 take a block, so they exist only where the compiler has Blocks (the ppc slices build with GCC)
+#if __BLOCKS__
+struct _dyld_objc_callbacks_v3
+{
+    uintptr_t                       version; // == 3
+    _dyld_objc_notify_mapped3       mapped;
+    _dyld_objc_notify_init2         init;
+    _dyld_objc_notify_unmapped      unmapped;
+    _dyld_objc_notify_patch_class   patches;
+};
+
+struct _dyld_objc_callbacks_v4
+{
+    uintptr_t                       version; // == 4
+    _dyld_objc_notify_mapped3       mapped;     // signed IB, "_dyld_objc_notify_mapped4"
+    _dyld_objc_notify_init2         init;       // signed IB, "_dyld_objc_notify_init3"
+    _dyld_objc_notify_unmapped      unmapped;   // signed IB, "_dyld_objc_notify_unmapped2"
+    _dyld_objc_notify_patch_class   patches;    // signed IB, "_dyld_objc_notify_patch_class2"
+};
+#endif /* __BLOCKS__ */
+
+// Exists in Mac OS X 13.0 and later; accepts versions 2 through 4 and halts on any other.
+extern void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks*);
+// <<< Darling dyld4 objc callbacks
+
+
+// The mach header of the image a dlopen() handle names: RTLD_MAIN_ONLY for the main executable, a
+// handle from dlopen otherwise, null when the handle is not a loaded image. RTLD_SELF is answered in
+// libdyld, where the caller's return address is still visible.
+extern const struct mach_header* _dyld_get_dlopen_image_header(void* handle);
 
 
 // called by exit() before it calls cxa_finalize() so that thread_local
