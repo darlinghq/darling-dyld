@@ -60,13 +60,19 @@
 #include "objc-shared-cache.h"
 #include "MachOFile.h"
 #endif
+#ifdef DARLING
+#include "DarlingArm64eAdapters.h"
+#endif
+#if defined(DARLING) && !__ppc__ // the ppc dyld is built by GCC, which has no Blocks for the dyld4 callbacks
+#include "DarlingObjCCallbacks.h"
+#endif
 
 #undef _POSIX_C_SOURCE
 #include <dlfcn.h>
 
 #if __has_feature(ptrauth_calls)
 	#define DARLING_DLSYM_SIGN(p) __builtin_ptrauth_sign_unauthenticated(p, ptrauth_key_asia, 0)
-	#define DARLING_DLSYM_SIGN_FOR_CALLER(p, callerAddress) DARLING_DLSYM_SIGN(p)
+	#define DARLING_DLSYM_SIGN_FOR_CALLER(p, callerAddress, machoName) DARLING_DLSYM_SIGN(p)
 #elif defined(DARLING) && defined(__arm64__) && defined(__LP64__)
 	// DARLING arm64e compat: arm64e code calls dlsym results with BLRAA (IA key, zero discriminator), so sign
 	// them with the same software PAC helper dyld uses for chained fixups.
@@ -75,14 +81,32 @@
 	// Darling's own libraries are plain arm64 even in an arm64e process, and call a dlsym result with a
 	// plain BLR, which faults on a signed pointer. So only sign for callers in arm64e images; code outside
 	// any Mach-O image (e.g. Darling's ELF side) gets the plain pointer too.
-	static void* darlingDlsymSignForCaller(void* result, void* callerAddress)
+	static void* darlingDlsymSignForCaller(void* result, void* callerAddress, const char* machoName)
 	{
 		const ImageLoader* callerImage = dyld::findImageContainingAddress(callerAddress);
-		if ( (callerImage == NULL) || ((callerImage->machHeader()->cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) )
+		// A cache image that a stand-in replaced (ImageIO, CoreGraphics, ...) has no loader, yet its code runs: the exports the stand-in
+		// does not define stay the cache's, and cache code calls dlsym from there. Such a caller is in no image's mapped range, but it
+		// is inside the cache region, and an arm64e cache holds arm64e code. Without the signature the soft-linked call by cache code
+		// is an authenticated branch to a plain pointer.
+		bool callerIsArm64e = false;
+		if ( callerImage != NULL ) {
+			callerIsArm64e = ((callerImage->machHeader()->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E);
+		}
+		else {
+			const DyldSharedCache* cache = (const DyldSharedCache*)dyld::imMemorySharedCacheHeader();
+			callerIsArm64e = (cache != nullptr) && (strcmp(cache->header.magic, "dyld_v1  arm64e") == 0)
+						  && ((uintptr_t)callerAddress >= (uintptr_t)cache)
+						  && ((uintptr_t)callerAddress < (uintptr_t)cache + (uintptr_t)cache->mappedSize());
+		}
+		if ( !callerIsArm64e )
 			return result;
+		// a callback-taking export of a plain image is handed out as the thunk that authenticates the caller's signatures
+		const ImageLoader* resultImage = dyld::findImageContainingAddress(result);
+		if ( resultImage != NULL )
+			result = (void*)dyld3::darling::adaptedTarget(machoName, (uint64_t)result, dyld3::darling::cpusubtypeIsArm64e(resultImage->machHeader()->cpusubtype));
 		return DARLING_DLSYM_SIGN(result);
 	}
-	#define DARLING_DLSYM_SIGN_FOR_CALLER(p, callerAddress) darlingDlsymSignForCaller(p, callerAddress)
+	#define DARLING_DLSYM_SIGN_FOR_CALLER(p, callerAddress, machoName) darlingDlsymSignForCaller(p, callerAddress, machoName)
 #endif
 
 #if __has_feature(ptrauth_calls)
@@ -216,6 +240,7 @@ static const struct dyld_func dyld_funcs[] = {
     {"__dyld_dlopen_preflight",							(void*)dlopen_preflight_compat },
 	{"__dyld_image_count",								(void*)_dyld_image_count },
     {"__dyld_get_image_header",							(void*)_dyld_get_image_header },
+    {"__dyld_get_dlopen_image_header",					(void*)_dyld_get_dlopen_image_header },
     {"__dyld_get_image_vmaddr_slide",					(void*)_dyld_get_image_vmaddr_slide },
     {"__dyld_get_image_name",							(void*)_dyld_get_image_name },
     {"__dyld_get_image_slide",							(void*)_dyld_get_image_slide },
@@ -240,11 +265,13 @@ static const struct dyld_func dyld_funcs[] = {
 	{"__dyld_shared_cache_file_path",					(void*)dyld::getStandardSharedCacheFilePath },
 	{"__dyld_has_inserted_or_interposing_libraries",	(void*)dyld::hasInsertedOrInterposingLibraries },
     {"__dyld_get_image_header_containing_address",		(void*)dyld_image_header_containing_address },
-    {"__dyld_get_dlopen_image_header",					(void*)_dyld_get_dlopen_image_header },
     {"__dyld_is_memory_immutable",						(void*)_dyld_is_memory_immutable },
     {"__dyld_objc_notify_register",						(void*)_dyld_objc_notify_register },
 #if !__ppc__
+    {"__dyld_objc_register_callbacks",					(void*)_dyld_objc_register_callbacks },
     {"__dyld_lookup_section_info",						(void*)_dyld_lookup_section_info },
+    {"__dyld_for_each_objc_class",						(void*)_dyld_for_each_objc_class },
+    {"__dyld_for_each_objc_protocol",					(void*)_dyld_for_each_objc_protocol },
 #endif
     {"__dyld_get_shared_cache_uuid",					(void*)_dyld_get_shared_cache_uuid },
     {"__dyld_is_preoptimized_objc_image_loaded",		(void*)_dyld_is_preoptimized_objc_image_loaded },
@@ -423,6 +450,26 @@ const struct mach_header* _dyld_get_image_header(uint32_t image_index)
 	if ( dyld::gLogAPIs )
 		dyld::log("%s(%u)\n", __func__, image_index);
 	return allImagesIndexedMachHeader(image_index);
+}
+
+// RTLD_SELF is answered in libdyld, which still sees its caller's return address; this side never sees it.
+const struct mach_header* _dyld_get_dlopen_image_header(void* handle)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s(%p)\n", __func__, handle);
+
+	if ( handle == RTLD_MAIN_ONLY )
+		return dyld::mainExecutable()->machHeader();
+	if ( (handle == RTLD_DEFAULT) || (handle == RTLD_NEXT) || (handle == RTLD_SELF) )
+		return NULL;
+#if SUPPORT_ACCELERATE_TABLES
+	if ( dyld::isCacheHandle(handle) )
+		return dyld::cacheImageMachHeader(handle);
+#endif
+	ImageLoader* image = (ImageLoader*)(((uintptr_t)handle) & (-4));	// clear mode bits
+	if ( dyld::validImage(image) )
+		return image->machHeader();
+	return NULL;
 }
 
 intptr_t _dyld_get_image_vmaddr_slide(uint32_t image_index)
@@ -1766,22 +1813,6 @@ void* dlopen_internal(const char* path, int mode, void* callerAddress)
 	return result;
 }
 
-// The mach header of the image that a dlopen() handle refers to, or NULL when
-// the handle is one of the special RTLD_* handles or refers to no loaded image.
-const struct mach_header* _dyld_get_dlopen_image_header(void* handle)
-{
-	if ( dyld::gLogAPIs )
-		dyld::log("%s(%p)\n", __func__, handle);
-
-	if ( (handle == RTLD_DEFAULT) || (handle == RTLD_MAIN_ONLY) || (handle == RTLD_NEXT) || (handle == RTLD_SELF) )
-		return NULL;
-
-	ImageLoader* image = (ImageLoader*)(((uintptr_t)handle) & (-4));	// clear mode bits
-	if ( dyld::validImage(image) )
-		return image->machHeader();
-	return NULL;
-}
-
 int dlclose(void* handle)
 {
 	if ( dyld::gLogAPIs )
@@ -1942,7 +1973,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress, underscoredName);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -1976,7 +2007,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress, underscoredName);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -2022,7 +2053,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress, underscoredName);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -2067,7 +2098,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress, underscoredName);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -2118,7 +2149,7 @@ void* dlsym_internal(void* handle, const char* symbolName, void* callerAddress)
 				}
 				const macho_section *sect = symbolImage ? symbolImage->findSection(result) : NULL;
 				if ( sect && ((sect->flags & S_ATTR_PURE_INSTRUCTIONS) || (sect->flags & S_ATTR_SOME_INSTRUCTIONS)) )
-					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress);
+					result = DARLING_DLSYM_SIGN_FOR_CALLER(result, callerAddress, underscoredName);
 			}
 #endif
 			if ( dyld::gLogAPIs )
@@ -2301,6 +2332,35 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
 	dyld::registerObjCNotifiers(mapped, init, unmapped);
 }
 
+#if !__ppc__ // the dyld4 callbacks hand libobjc a block, which GCC cannot compile
+// The block a v3/v4 mapped callback is handed, called when libobjc makes a cache image's data mutable
+// before remapping a class or protocol reference. The cache runtime maps each mapping with the cache
+// header's protections, and the data mapping's include write (dyld3/SharedCacheRuntime.cpp:601, :634), so
+// there is nothing to change; the line is the guest evidence that libobjc asked.
+static void markImageMutableImpl(void*, uint32_t objcImageIndex)
+{
+	dyld::log("dyld: objc mark_image_mutable index=%u\n", objcImageIndex);
+}
+
+static void logObjCSkip(const char* format, const char* path)
+{
+	dyld::log(format, path);
+}
+
+void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks* callbacks)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s(%p)\n", __func__, callbacks);
+
+	dyld3::darling::ObjCCallbackState& state = dyld3::darling::objcCallbackState();
+	state.markImageMutableInvoke = markImageMutableImpl;
+	state.logSkip = logObjCSkip;
+	if ( !state.registerCallbacks(callbacks) )
+		dyld::halt(state.error);
+	dyld::registerObjCNotifiers(dyld3::darling::objcMappedThunk, dyld3::darling::objcInitThunk, dyld3::darling::objcUnmappedThunk);
+}
+#endif
+
 
 bool _dyld_get_shared_cache_uuid(uuid_t uuid)
 {
@@ -2325,9 +2385,7 @@ const void* _dyld_get_shared_cache_range(size_t* length)
 #if !__ppc__
     const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
     if ( cache != nullptr ) {
-        const dyld_cache_mapping_info* const mappings = (dyld_cache_mapping_info*)((char*)cache + cache->header.mappingOffset);
-		const dyld_cache_mapping_info* lastMapping = &mappings[cache->header.mappingCount - 1];
-        *length = (size_t)((lastMapping->address + lastMapping->size) - cache->unslidLoadAddress());
+        *length = (size_t)cache->mappedSize();
         return cache;
     }
 #endif
@@ -2359,6 +2417,85 @@ uint32_t _dyld_objc_class_count()
 	return (classes != nullptr) ? classes->classCount() : 0;
 #endif
 }
+
+#if !__ppc__ // the enumerations hand libobjc a block, which GCC cannot compile
+// libobjc asks for every implementation of a class or protocol name. The cache's version-16 tables hold
+// each implementation's offset from the cache base and the index of the image that defines it; the
+// headeropt rw table holds whether libobjc has mapped that image yet.
+static void forEachObjCName(const char* name,
+							void (^callback)(void* objectPtr, bool isLoaded, bool* stop),
+							bool protocols)
+{
+	if ( dyld::gLogAPIs )
+		dyld::log("%s(%s)\n", protocols ? "_dyld_for_each_objc_protocol" : "_dyld_for_each_objc_class", name);
+	const DyldSharedCache* cache = (const DyldSharedCache*)dyld::imMemorySharedCacheHeader();
+	const objc_opt::objc_opt_t* opt = (cache != nullptr) ? cache->objcOpt() : nullptr;
+	if ( opt == nullptr )
+		return;
+	const objc_opt::objc_headeropt_rw_view_t* images = opt->headeropt_rw_view();
+	const uint8_t* cacheBase = (const uint8_t*)cache;
+	// The rw table is cache content, and the split-cache directory is chosen by the environment. A null
+	// table and an absent one both lie outside the mapping, like a count that would place entries past
+	// its end; rejecting them here is what keeps isLoaded() from reading outside the cache.
+	const uint64_t cacheBegin = (uint64_t)(uintptr_t)cacheBase;
+	const uint64_t mappedSize = cache->mappedSize();
+	const uint64_t cacheEnd   = cacheBegin + mappedSize;
+	const uint64_t table      = (uint64_t)(uintptr_t)images;
+	const uint64_t entries    = table + offsetof(objc_opt::objc_headeropt_rw_view_t, headers);
+	if ( (table < cacheBegin) || (entries > cacheEnd)
+			|| ((uint64_t)images->count * images->entsize > cacheEnd - entries) )
+		return;
+	// An entry names an object only when its offset lands in a mapped region, not merely inside the span
+	// those regions cover: the split runtime leaves the rest of the region PROT_NONE. forEachRegion reports
+	// unslid mapping addresses, so the offset is applied to the first mapping's address.
+	auto inMappedRegion = [cache](uint64_t objectCacheOffset) {
+		struct Lookup { uint64_t firstAddress; uint64_t offset; bool sawFirst; bool inside; };
+		Lookup lookup = { 0, objectCacheOffset, false, false };
+		Lookup* p = &lookup;
+		cache->forEachRegion(^(const void* content, uint64_t vmAddr, uint64_t size, uint32_t initProt, uint32_t maxProt, uint64_t flags) {
+			if ( !p->sawFirst ) {
+				p->firstAddress = vmAddr;
+				p->sawFirst = true;
+			}
+			const uint64_t address = p->firstAddress + p->offset;
+			if ( (address >= vmAddr) && (address < vmAddr + size) )
+				p->inside = true;
+		});
+		return lookup.inside;
+	};
+	auto visit = [callback, cacheBase, images, &inMappedRegion](uint64_t objectCacheOffset, uint16_t dylibObjCIndex, bool& stopObjects) {
+		// The offset is cache content as well; an entry outside the mapped regions names no object.
+		if ( !inMappedRegion(objectCacheOffset) )
+			return;
+		bool stop = false;
+		bool isLoaded = images->isLoaded(dylibObjCIndex);
+		dyld3::darling::callObjCEnumerationBlock(callback, (void*)(cacheBase + objectCacheOffset), isLoaded, &stop);
+		stopObjects = stop;
+	};
+	if ( protocols ) {
+		const objc::ProtocolHashTable* table = opt->protocolOpt();
+		if ( table != nullptr )
+			table->forEachProtocol(name, visit);
+	}
+	else {
+		const objc::ClassHashTable* table = opt->classOpt();
+		if ( table != nullptr )
+			table->forEachClass(name, visit);
+	}
+}
+
+void _dyld_for_each_objc_class(const char* className,
+							   void (^callback)(void* classPtr, bool isLoaded, bool* stop))
+{
+	forEachObjCName(className, callback, false);
+}
+
+void _dyld_for_each_objc_protocol(const char* protocolName,
+								  void (^callback)(void* protocolPtr, bool isLoaded, bool* stop))
+{
+	forEachObjCName(protocolName, callback, true);
+}
+#endif
 
 void _dyld_images_for_addresses(unsigned count, const void* addresses[], struct dyld_image_uuid_offset infos[])
 {

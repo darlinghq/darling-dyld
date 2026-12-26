@@ -46,6 +46,7 @@
 #include "Array.h"
 #ifdef DARLING
 #include "DarlingCollectMissing.h"
+#include "DarlingArm64eAdapters.h"
 #endif
 
 #ifndef BIND_SUBOPCODE_THREADED_SET_JOP
@@ -788,7 +789,14 @@ uintptr_t ImageLoaderMachOCompressed::resolveWeak(const LinkContext& context, co
 			// and use that to trigger patching the cache to use the implementation outside the cache.
 			uintptr_t implAddr = implIn->getExportedSymbolAddress(implSym, context, nullptr, false, symbolName);
 			if ( ((dyld3::MachOLoaded*)implMh)->inDyldCache() ) {
-				if ( foundOutsideCache != 0 ) {
+				if ( (foundOutsideCache != 0) && (context.dyldCache->cachedDylibsImageArray() == nullptr) ) {
+					// A split cache has no closure images, which the patching below needs, so the cache's own uses of this
+					// weak definition keep the cache's copy. Known gap: the patch info v4 has no per-symbol override yet.
+					lastFoundInCache = implAddr;
+					if ( context.verboseWeakBind )
+						dyld::log("dyld: weak bind, cache has no image array: not patching uses of %s in the cache\n", symbolName);
+				}
+				else if ( foundOutsideCache != 0 ) {
 					// have an implementation in cache and and earlier one not in the cache, patch cache to use earlier one
 					lastFoundInCache = implAddr;
 					uint32_t imageIndex;
@@ -1253,10 +1261,16 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 	__block Diagnostics diag;
 	const dyld3::MachOAnalyzer* ma = (dyld3::MachOAnalyzer*)ml;
 	ma->forEachChainedFixupTarget(diag, ^(int libOrdinal, const char* symbolName, uint64_t addend, bool weakImport, bool& stop) {
-		const ImageLoader*	targetImage;
+		const ImageLoader*	targetImage = NULL;
 		uint8_t symbolFlags = weakImport ? BIND_SYMBOL_FLAGS_WEAK_IMPORT : 0;
 		try {
 			uintptr_t symbolAddress = this->resolve(context, symbolName, symbolFlags, libOrdinal, &targetImage, patcher, NULL, true);
+#ifdef DARLING
+			// arm64e code binding a plain image's callback-taking export gets a thunk that authenticates the signatures; an
+			// address outside the target image (a missing weak import is 0) is an interposer's, which resolve applied and is arm64e code, and is not wrapped
+			if ( (addend == 0) && (targetImage != NULL) && targetImage->containsAddress((void*)symbolAddress) && dyld3::darling::cpusubtypeIsArm64e(this->machHeader()->cpusubtype) )
+				symbolAddress = dyld3::darling::adaptedTarget(symbolName, symbolAddress, dyld3::darling::cpusubtypeIsArm64e(targetImage->machHeader()->cpusubtype));
+#endif
 			targetAddrs.push_back((void*)(symbolAddress + addend));
 		}
 		catch (const char* msg) {
