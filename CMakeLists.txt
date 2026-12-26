@@ -20,6 +20,35 @@ add_compile_options(
 	"$<$<AND:$<OR:$<CONFIG:>,$<CONFIG:Debug>>,$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>>:-O2>"
 )
 
+# The documentation and the host tests are the same for both dylds
+install(FILES
+	doc/man/man1/dyld.1
+	doc/man/man1/dyld_usage.1
+	DESTINATION
+	libexec/darling/usr/share/man/man1
+)
+install(FILES
+	doc/man/man3/dladdr.3
+	doc/man/man3/dlclose.3
+	doc/man/man3/dlerror.3
+	doc/man/man3/dlopen.3
+	doc/man/man3/dlopen_preflight.3
+	doc/man/man3/dlsym.3
+	doc/man/man3/dyld.3
+	DESTINATION
+	libexec/darling/usr/share/man/man3
+)
+
+# Host-side unit tests, run with ctest; they need no Darling build.
+enable_testing()
+add_test(NAME dyld_host_tests COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/darling/tests/run-host-tests.sh)
+
+option(DARLING_DYLD4 "Build dyld and libdyld from dyld4 (dyld-1378) instead of dyld 852.2" OFF)
+if (DARLING_DYLD4)
+	include(dyld4/darling/dyld4.cmake)
+	return()
+endif ()
+
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT CMAKE_CXX_COMPILER_VERSION VERSION_LESS "18")
 	# Apple files that use variable length arrays on purpose; other files keep the warning
 	set_property(SOURCE
@@ -178,6 +207,7 @@ add_executable(system_loader
 	dyld3/Loading.cpp
 	dyld3/Diagnostics.cpp
 	dyld3/DarlingCollectMissing.cpp
+	dyld3/DarlingArm64eAdapters.cpp
 	dyld3/SharedCacheRuntime.cpp
 	dyld3/shared-cache/DyldSharedCache.cpp
 	#dyld3/shared-cache/FileUtils.cpp
@@ -272,25 +302,3 @@ endif ()
 
 install(TARGETS system_dyld DESTINATION libexec/darling/usr/lib/system)
 install(TARGETS system_loader DESTINATION libexec/darling/usr/lib)
-install(FILES
-	doc/man/man1/dyld.1
-	doc/man/man1/dyld_usage.1
-	DESTINATION
-	libexec/darling/usr/share/man/man1
-)
-install(FILES
-	doc/man/man3/dladdr.3
-	doc/man/man3/dlclose.3
-	doc/man/man3/dlerror.3
-	doc/man/man3/dlopen.3
-	doc/man/man3/dlopen_preflight.3
-	doc/man/man3/dlsym.3
-	doc/man/man3/dyld.3
-	DESTINATION
-	libexec/darling/usr/share/man/man3
-)
-
-
-# Host-side unit tests, run with ctest; they need no Darling build.
-enable_testing()
-add_test(NAME dyld_host_tests COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/darling/tests/run-host-tests.sh)
