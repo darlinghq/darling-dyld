@@ -2267,11 +2267,9 @@ bool _dyld_is_memory_immutable(const void* addr, size_t length)
 	// quick check to see if in r/o region of shared cache.  If so return true.
     const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
     if ( cache != nullptr ) {
-        const dyld_cache_mapping_info* const mappings = (dyld_cache_mapping_info*)((char*)cache + cache->header.mappingOffset);
-		uintptr_t roStart    = (uintptr_t)cache;
-		uintptr_t roEnd      = roStart + (uintptr_t)mappings[0].size;
-		if ( (roStart < checkStart) && (checkEnd < roEnd) )
-			return true;
+        bool ro;
+        if ( cache->inCache(addr, length, ro) )
+            return ro;
     }
 #endif
 
@@ -2325,9 +2323,7 @@ const void* _dyld_get_shared_cache_range(size_t* length)
 #if !__ppc__
     const DyldSharedCache* cache = (DyldSharedCache*)dyld::imMemorySharedCacheHeader();
     if ( cache != nullptr ) {
-        const dyld_cache_mapping_info* const mappings = (dyld_cache_mapping_info*)((char*)cache + cache->header.mappingOffset);
-		const dyld_cache_mapping_info* lastMapping = &mappings[cache->header.mappingCount - 1];
-        *length = (size_t)((lastMapping->address + lastMapping->size) - cache->unslidLoadAddress());
+        *length = (size_t)cache->mappedSize();
         return cache;
     }
 #endif
