@@ -23,17 +23,21 @@ namespace dyld {
 //    frame: return address, then the slot). The region is read-write while an entry is written and read-execute while it
 //    runs, never both. dyld signs the address like any resolved one, so an arm64e importer's authenticated call works and
 //    reaches the trap. The trap halts with the symbol's name.
-//  - Data binds to a slot in a PROT_NONE region: a read faults at that slot. A bind records no type, so "data" is a name
-//    test (GUESS, see collectMissingNameLooksLikeData). A data symbol it misses gets a thunk: a read returns instruction
-//    bytes and the app fails soon after, not at the read.
+//  - Data binds to a slot in a PROT_NONE region: a read faults in that slot. A guard slot is 256 bytes and the bound address
+//    is its middle, so a read a little before or after the symbol (a field, a value witness pointer at -8) stays in it.
+//    Only -128 to +127 do: a read far into a large witness table or class metadata names a neighbour.
+//    Slot = (fault address - guard base) / 256. A bind records no type, so "data" is read
+//    off the name: from the mangling for a Swift symbol, else by a guess (see collectMissingNameLooksLikeData). A data
+//    symbol it misses gets a thunk: a read returns instruction bytes and the app fails soon after, not at the read.
 //  - No printf family: dyld's _main runs before libc's locale state is usable (it crashed in localeconv_l).
 namespace dyld3 {
 namespace darling {
 
-static const size_t kStride = 16;
+static const size_t kStride = 16;			// one thunk
+static const size_t kGuardStride = 256;	// one guard slot, bound at its middle
 static const size_t kSlotsPerKind = 8192;
 static const size_t kThunkRegionBytes = 0x30000;	// the trap address, then kSlotsPerKind entries, rounded to 64 KiB
-static const size_t kGuardRegionBytes = 0x20000;
+static const size_t kGuardRegionBytes = kSlotsPerKind * kGuardStride;
 
 static const char* sOutputPath = nullptr;
 static uint8_t* sThunks = nullptr;
@@ -165,7 +169,7 @@ static void writeRegionHeader()
 	n = appendHex(line, n, (uint64_t)(uintptr_t)sThunks);
 	n = appendStr(line, n, " guard=");
 	n = appendHex(line, n, (uint64_t)(uintptr_t)sGuards);
-	n = appendStr(line, n, " stride=16\n");
+	n = appendStr(line, n, " stride=16 guard-stride=256\n");
 	writeLine(line, n);
 }
 
@@ -275,7 +279,7 @@ static uintptr_t newGuard(const MissingImport& import)
 		sGuardSlots[sGuardCount] = { strdup(import.symbol), strdup(import.referrer), strdup(import.expectedIn) };
 		++sGuardCount;
 	}
-	return (uintptr_t)(sGuards + kStride * slot);
+	return (uintptr_t)(sGuards + kGuardStride * slot + kGuardStride / 2);
 }
 
 static bool startsWith(const char* s, const char* prefix)
@@ -289,11 +293,42 @@ static bool endsWith(const char* s, const char* suffix)
 	return (n >= m) && (strcmp(s + n - m, suffix) == 0);
 }
 
-// GUESS, no Apple fact behind it: Cocoa-style constants end in Key/Identifier/AttributeName/..., Objective-C class and
-// exception-type symbols are data by construction, and `k` constants are a naming convention. A function that happens to end
-// the same way (_NSAccessibilityPostNotification) is vetoed by a verb followed by a capital anywhere in the name.
+// A mangled Swift name ends in the operator that says what it is. These are the data endings we know, from the grammar in
+// docs/ABI/Mangling.rst of swiftlang/swift; "MV" (property descriptor) is not listed there and comes from that repository's
+// compiler (IRGenMangler::manglePropertyDescriptor in lib/IRGen/IRGenMangler.h). Every other ending is taken for code.
+// Before adding one: a function ends in "F" after any type, so an ending like "HF" or "MF" also matches a function whose
+// last type is a substitution ("AHF").
+static bool swiftNameIsData(const char* symbol)
+{
+	static const char* const endings[] = {
+		// descriptors: nominal type, opaque type, protocol, self and normal conformance, module, extension, anonymous
+		// context, method, requirements base, associated type, associated and base conformance, property
+		"Mn", "MQ", "Mp", "MS", "Mc", "MXM", "MXE", "MXX", "MXY", "Tq", "TL", "Tl", "Tn", "Tb", "MV",
+		// type metadata, class metaclass, member base offset, ObjC resilient class stub
+		"N", "Mm", "Mo", "Ms",
+		// value and protocol witness tables and patterns, field offset, enum tag index
+		"WV", "WP", "WS", "Wp", "Wvd", "WC",
+		// async and coroutine function pointers (a record, not code), variable storage
+		"Tu", "Twc", "vp", "vpZ",
+	};
+	if ( endsWith(symbol, "TN") )	// default associated conformance witness accessor, a function that would match "N"
+		return false;
+	for (const char* ending : endings) {
+		if ( endsWith(symbol, ending) )
+			return true;
+	}
+	return false;
+}
+
+// For every other name it is a GUESS, no Apple fact behind it: Cocoa-style constants end in Key/Identifier/AttributeName/...,
+// Objective-C class and exception-type symbols are data by construction, and `k` constants are a naming convention. A
+// function that happens to end the same way (_NSAccessibilityPostNotification) is vetoed by a verb followed by a capital
+// anywhere in the name.
 bool collectMissingNameLooksLikeData(const char* symbol)
 {
+	// before the verb veto: Swift names contain Get, Set and Add
+	if ( startsWith(symbol, "_$s") || startsWith(symbol, "_$S") )
+		return swiftNameIsData(symbol);
 	if ( startsWith(symbol, "_OBJC_CLASS_$_") || startsWith(symbol, "_OBJC_METACLASS_$_") || startsWith(symbol, "_OBJC_EHTYPE_$_") )
 		return true;
 	if ( (symbol[0] == '_') && (symbol[1] == 'k') && (symbol[2] >= 'A') && (symbol[2] <= 'Z') )
@@ -342,7 +377,7 @@ uintptr_t collectMissingBind(const MissingImport& import)
 		const bool data = (import.kind != BindKind::Lazy) && collectMissingNameLooksLikeData(import.symbol);
 		binding = data ? "guard" : "trap";
 		address = data ? newGuard(import) : newThunk(import);
-		slot = data ? (size_t)(address - (uintptr_t)sGuards) / kStride : (size_t)(address - (uintptr_t)sThunks) / kStride - 1;
+		slot = data ? (size_t)(address - (uintptr_t)sGuards) / kGuardStride : (size_t)(address - (uintptr_t)sThunks) / kStride - 1;
 	}
 	// one line per referrer and symbol
 	const size_t keyBytes = strlen(import.referrer) + strlen(import.symbol) + 2;
