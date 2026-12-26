@@ -115,6 +115,16 @@ BEHAVIOUR_DRIVER = <<~'CPP'
   struct AllImagesStub { const objc_opt::objc_opt_t* dyldCacheObjCOpt() const { return gCurrentOpt; } } gAllImages;
   static const objc_opt::objc_opt_t* gObjCOpt = nullptr;
   static bool gUseDyld3 = false;
+  #define DYLD_NO_LOCK_THIS_BLOCK
+  #define __ptrauth_dyld_function_ptr
+  // The loader's answer for the class count: what the dyld2 branch of libSystem must report, whatever its own table says.
+  static uint32_t gLoaderCount = 0;
+  static uint32_t loaderCount() { return gLoaderCount; }
+  static void dyld_func_lookup_and_resign(const char* name, uint32_t (**address)(void))
+  {
+    if ( strcmp(name, "__dyld_objc_class_count") != 0 ) abort();
+    *address = loaderCount;
+  }
   namespace dyld3 {
   @@D3@@
   }
@@ -162,17 +172,21 @@ BEHAVIOUR_DRIVER = <<~'CPP'
     CHECK(_dyld_for_objc_header_opt_ro() == buf + 0x100);
     CHECK(_dyld_for_objc_header_opt_rw() == buf + 0x200);
     CHECK(_dyld_objc_class_count() == 10);
-    // ... and reads its own copy of the table under dyld2
+    // ... and under dyld2 reads its own copy of the table for the header_opt SPIs, while the class count
+    // is the loader's answer, which is 0 for a libobjc that is not the cache's whatever the copy holds
     gUseDyld3 = false;
     gCurrentOpt = nullptr;
     gObjCOpt = opt;
     CHECK(_dyld_for_objc_header_opt_ro() == buf + 0x100);
     CHECK(_dyld_for_objc_header_opt_rw() == buf + 0x200);
-    CHECK(_dyld_objc_class_count() == 10);
+    gLoaderCount = 0;
+    CHECK(_dyld_objc_class_count() == 0);
+    gLoaderCount = 77;
+    CHECK(_dyld_objc_class_count() == 77);
     gObjCOpt = nullptr;
     CHECK(_dyld_for_objc_header_opt_ro() == nullptr);
     CHECK(_dyld_for_objc_header_opt_rw() == nullptr);
-    CHECK(_dyld_objc_class_count() == 0);
+    CHECK(_dyld_objc_class_count() == 77);
     if ( failures != 0 )
       return 1;
     printf("all objc data SPI cases pass\n");
@@ -195,7 +209,8 @@ Dir.mktmpdir('dyld-objc-data-apis-') do |dir|
   next unless ok
   # Each mutant must fail the same driver.
   mutants = [
-    ['libSystem _dyld_objc_class_count returns 0', :sys, '_dyld_objc_class_count(void)', /return \(classes != nullptr\) \? classes->classCount\(\) : 0;/, 'return 0;'],
+    ['libSystem _dyld_objc_class_count answers from its own table', :sys, '_dyld_objc_class_count(void)', /return p\(\);/, 'return (gObjCOpt != nullptr) ? gObjCOpt->classOpt()->classCount() : 0;'],
+    ['libSystem _dyld_objc_class_count asks the wrong loader row', :sys, '_dyld_objc_class_count(void)', /"__dyld_objc_class_count"/, '"__dyld_objc_class_countx"'],
     ['libdyld _dyld_for_objc_header_opt_rw returns null', :d3, '_dyld_for_objc_header_opt_rw()', /return \(opt != nullptr\) \? opt->headeropt_rw\(\) : nullptr;/, 'return nullptr;'],
     ['libdyld _dyld_for_objc_header_opt_ro returns null', :d3, '_dyld_for_objc_header_opt_ro()', /return \(opt != nullptr\) \? opt->headeropt_ro\(\) : nullptr;/, 'return nullptr;'],
   ]
