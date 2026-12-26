@@ -3,8 +3,12 @@
 `DARLING_DYLD_COLLECT_MISSING=<file>` on a guest command makes dyld record every unresolved symbol (one TAB-separated line
 each: referrer, symbol, expected library, ordinal, strong|weak, lazy|nonlazy|chained, zero|trap|guard, slot, pid) and keep going
 instead of aborting at the first one. Functions bind to a per-symbol thunk that halts with "a collected missing symbol was
-called: <name>"; names that look like data bind to a slot of a region with no access, so a read faults. It also binds all lazy
+called: <name>"; names that look like data (by the Swift endings we know, else by a guess) bind to a slot of a region with no access, so a read faults. It also binds all lazy
 pointers at link, else a missing lazy import would only show when called. Unset, nothing differs.
+
+The `#` line of each process gives the bases of the two regions: `# process pid=N regions thunk=0x.. guard=0x.. stride=16
+guard-stride=256`. `stride` is the size of a thunk. A guard slot is `guard-stride` bytes with the symbol bound at its middle,
+so the slot of a fault is `(address - guard) / guard-stride`, and the `G<n>` line with that number and pid names the symbol.
 
 ## Host check
 

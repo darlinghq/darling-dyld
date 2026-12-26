@@ -202,7 +202,8 @@ int main(int argc, char** argv)
 		read = (int)*(volatile long*)d;
 		CHECK(false, "reading the guard returned %d instead of faulting", read);
 	}
-	CHECK(sFaultAddress == (void*)d, "reading the data guard faults at its own slot");
+	CHECK(sFaultAddress == (void*)d, "reading the data guard faults at the bound address");
+	CHECK(header.size() > 27 && header.compare(header.size() - 27, 27, " stride=16 guard-stride=256") == 0, "the region line ends in both strides: %s", header.c_str());
 
 	// 5. the regions are never writable and executable at once
 	CHECK(mapsPermsOf(a).substr(0, 3) == "r-x", "thunk region is r-x: %s", mapsPermsOf(a).c_str());
@@ -216,6 +217,37 @@ int main(int argc, char** argv)
 		{ "_CGContextGetLineDashCount", false }, { "_CTFontCopySampleLettersWithLanguages", false }, { "_NSAccessibilityPostNotification", false },
 		{ "_NSAccessibilityPointInView", false }, { "_CGBitmapGetAlignedBytesPerRow", false }, { "_CGImageSourceCreateThumbnailAtIndex", false },
 		{ "_CGContextSetCompositeOperation", false }, { "_CGFloatIsValid", false },
+		// Swift: the mangled name ends in what it is. Imports of an app, then a few made up for the kinds it has none of.
+		{ "_$s10AppIntents20FileEntityIdentifierVMn", true },
+		{ "_$s7SwiftUI4ViewPAAE10searchable4text9placement6promptQrAA7BindingVySSG_AA20SearchFieldPlacementVAA18LocalizedStringKeyVtFQOMQ", true },
+		{ "_$s10AppIntents11EntityQueryMp", true },
+		{ "_$s10AppIntents10IntentFileVAA01_C5ValueAAMc", true },
+		{ "_$s10AppIntents10FileEntityP21supportedContentTypesSay22UniformTypeIdentifiers6UTTypeVGvgZTq", true },
+		{ "_$s10AppIntents11EntityQueryP8entities3forSay0C0QzGSayAF_2IDQZG_tYaKFTq", true },
+		{ "_$s6Entity10AppIntents0A5QueryPTl", true },
+		{ "_$s10AppIntents11EntityQueryP0C0AC_AA0aC0Tn", true },
+		{ "_$s10AppIntents10FileEntityPAA0aD0Tb", true },
+		{ "_$s10AppIntents20FileEntityIdentifierVAA0dE11ConvertibleAAWP", true },
+		{ "_$s10AppIntents11EntityQueryPAAE7results6ResultQzyYaKFTu", true },
+		{ "_$s10AppIntents16_AssistantIntentV11PhraseTokenO15applicationNameyA2EmFWC", true },
+		{ "_$s10AppIntents10IntentFileVMa", false },
+		{ "_$s10AppIntents10IntentFileV7fileURL8filename4typeAC10Foundation0F0V_SSSg22UniformTypeIdentifiers6UTTypeVSgtcfC", false },
+		{ "_$s10AppIntents17EqualToComparatorC16mappingTransformACyxq_q0_Gq0_q_c_tcfc", false },
+		{ "_$s10AppIntents14EntityPropertyC12wrappedValuexvg", false },
+		{ "_$s10AppIntents14EntityPropertyC12wrappedValuexvs", false },
+		{ "_$s10AppIntents15IntentParameterC12wrappedValuexvM", false },
+		{ "_$s10AppIntents12IntentResultPAAE6resultAA0cD9ContainerVys5NeverOA3HGyAIRszrlFZ", false },
+		{ "_$s7SwiftUI4ViewPAAE10searchable4text9placement6promptQrAA7BindingVySSG_AA20SearchFieldPlacementVAA18LocalizedStringKeyVtF", false },
+		{ "_$s10AppIntents010_AssistantB8ProviderPAAE14uniqueEntitiesSayAA01_C19UniqueEntityExampleVGvgZ", false },
+		{ "_$s10AppIntents11EntityQueryPAAE7results6ResultQzyYaKF", false },
+		{ "_$s10Foundation3URLVN", true },
+		{ "_$S10Foundation3URLVMn", true },
+		{ "_$s4Main6sharedSivpZ", true },
+		{ "_$s10AppIntents11EntityQueryPAA22DynamicOptionsProviderTN", false },
+		{ "_$s4Main3addyyF", false },
+		{ "_$s4Main5PointV1xSivpMV", true },
+		// ends in "HF", which is also a runtime record: a function whose last type is a substitution
+		{ "_$s19TokenGenerationCore19StopSequenceMonitorV18handleOutputTokensySay0aB00A0VG6tokens_SSSg04stopE0tAHF", false },
 	};
 	for (const auto& n : names)
 		CHECK(collectMissingNameLooksLikeData(n.name) == n.data, "%s is %s", n.name, n.data ? "data" : "a function");
@@ -238,7 +270,18 @@ int main(int argc, char** argv)
 	uintptr_t g1Again = collectMissingBind({ "/usr/lib/libother.dylib", "_kMissingData2", lib, 3, false, BindKind::NonLazy });
 	CHECK(g1 != g2 && g1 != d && g2 != d, "every data symbol has its own guard slot");
 	CHECK(g1Again == g1, "the same data symbol shares its guard slot across referrers");
-	CHECK(g1 == d + 16 && g2 == d + 32, "guard slots are consecutive 16-byte slots");
+	CHECK(g1 == d + 256 && g2 == d + 512, "guard slots are consecutive 256-byte slots");
+	// a read a little before or after a symbol faults in that symbol's own slot, found the way a reader of the file does it
+	{
+		const uintptr_t base = (uintptr_t)strtoull(header.c_str() + header.find("guard=") + 6, nullptr, 16);
+		const uintptr_t stride = (uintptr_t)strtoull(header.c_str() + header.find("guard-stride=") + 13, nullptr, 10);
+		for (long offset : { -8L, 0L, 16L, 100L }) {
+			sFaultAddress = nullptr;
+			if ( sigsetjmp(sJump, 1) == 0 )
+				(void)*(volatile char*)(g2 + offset);
+			CHECK(sFaultAddress == (void*)(g2 + offset) && ((uintptr_t)sFaultAddress - base) / stride == 2, "a read at %ld from guard slot 2 faults in slot 2", offset);
+		}
+	}
 
 	// 9. what the recorder asks of the kernel: close-on-exec and no symlink following; failures are loud
 	{
@@ -321,7 +364,7 @@ int main(int argc, char** argv)
 		};
 		fill("_capFunction%d", BindKind::Lazy, thunkRegion + 16 + 16 * 8191, "functions");
 		const uintptr_t guardRegion = (uintptr_t)strtoull(header.c_str() + header.find("guard=") + 6, nullptr, 16);
-		fill("_kCapData%d", BindKind::NonLazy, guardRegion + 16 * 8191, "data symbols");
+		fill("_kCapData%d", BindKind::NonLazy, guardRegion + 256 * 8191 + 128, "data symbols");
 	}
 
 	printf(failures == 0 ? "RESULT ok\n" : "RESULT failed (%d)\n", failures);
