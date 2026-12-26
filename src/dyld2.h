@@ -66,6 +66,7 @@ namespace dyld {
 	extern ImageLoader::LinkContext			gLinkContext;
 	extern struct dyld_all_image_infos*		gProcessInfo;
 	extern bool								gLogAPIs;
+	extern bool								gLogObjCNotifications;
 #if SUPPORT_ACCELERATE_TABLES
 	extern bool								gLogAppAPIs;
 #endif
@@ -119,6 +120,14 @@ namespace dyld {
 	extern const void*			imMemorySharedCacheHeader();
 	extern uintptr_t			fastBindLazySymbol(ImageLoader** imageLoaderCache, uintptr_t lazyBindingInfoOffset);
 	extern bool					inSharedCache(const char* path);
+
+	// A disk image loaded at a path that a split cache also serves. Recorded by loadPhase5; the split cache GOT override
+	// (overrideSplitCacheGotSlots) takes its exporters from these.
+	struct DiskOverrideOfCacheImage {
+		const ImageLoader*	image;
+		uint32_t			cacheImageIndex;	// position in the cache's image table
+	};
+	extern const std::vector<DiskOverrideOfCacheImage>&	diskOverridesOfCacheImages();
 #if LOG_BINDINGS
 	extern void					logBindings(const char* format, ...);
 #endif
@@ -144,6 +153,7 @@ namespace dyld {
 	bool						dladdrFromCache(const void* address, Dl_info* info);
 	bool						isPathInCache(const char* path);
 	const char*					getPathFromIndex(unsigned cacheIndex);
+	const mach_header*			cacheImageMachHeader(void* handle);
 #endif
 #if defined(__x86_64__)
 	bool 						isTranslated();
