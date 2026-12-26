@@ -35,6 +35,9 @@
 #include <sys/syslog.h>
 #include <sys/sysctl.h>
 #include <sys/mman.h>
+#include <sys/file.h>
+#include <sys/mount.h>
+#include <sys/resource.h>
 #include <mach/mach.h>
 #include <mach-o/fat.h>
 #include <stdlib.h>
@@ -48,6 +51,8 @@
 #include "dyld_cache_format.h"
 #include "dyld_cache_ranges.h"
 #include "dyld_cache_split.h"
+#include "dyld_cache_prerebased.h"
+#include "dyld_cache_select.h"
 #include "SharedCacheRuntime.h"
 #include "Loading.h"
 #include "BootArgs.h"
@@ -1181,9 +1186,11 @@ static bool mapCachePrivate(const SharedCacheOptions& options, SharedCacheLoadIn
 static const uint32_t kDyldSplitMaxFileMappings = 16;
 static const uint32_t kDyldSplitMaxMappings     = 64;
 static const uint32_t kDyldSplitMaxSubCaches    = 32;
+static_assert(kDyldPrerebasedMaxSources == kDyldSplitMaxSubCaches + 1, "the key holds the main file and every sub-cache");
 
 struct SplitCacheFiles {
     int         fds[kDyldSplitMaxSubCaches + 1];
+    dyld_prerebased_source sources[kDyldSplitMaxSubCaches + 1];
     uint32_t    count = 0;
     ~SplitCacheFiles() {
         for (uint32_t i = 0; i != count; ++i)
@@ -1223,7 +1230,7 @@ static const char* splitSignPointer(void* context, uint64_t target, void* locati
         uint64_t auxv[256];
         const int fd = dyld3::open("/proc/self/auxv", O_RDONLY, 0);
         if ( fd == -1 )
-            return "split cache has authenticated pointers but the host auxiliary vector cannot be opened to check pointer authentication";
+            return "pointers must be signed but the host auxiliary vector cannot be opened to check pointer authentication";
         size_t length = 0;
         ssize_t n;
         while ( (length < sizeof(auxv)) && ((n = ::pread(fd, (uint8_t*)auxv + length, sizeof(auxv) - length, (off_t)length)) > 0) )
@@ -1233,7 +1240,7 @@ static const char* splitSignPointer(void* context, uint64_t target, void* locati
             return error;
         signer->verified = true;
 #else
-        return "split cache has authenticated pointers but pointer authentication needs an arm64 host";
+        return "pointers must be signed but pointer authentication needs an arm64 host";
 #endif
     }
     *result = MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, location, addrDiv, diversity, key);
@@ -1254,10 +1261,24 @@ static const char* splitOpenFile(const char* path, SplitCacheFiles& files, int* 
     if ( ::fstat(*fd, &statBuf) != 0 )
         return "split cache file fstat() failed";
     *length = (uint64_t)statBuf.st_size;
+#if defined(__APPLE__)
+    const struct timespec mtime = statBuf.st_mtimespec;
+    const struct timespec ctime = statBuf.st_ctimespec;
+#else
+    const struct timespec mtime = statBuf.st_mtim;
+    const struct timespec ctime = statBuf.st_ctim;
+#endif
+    dyld_prerebased_source& source = files.sources[files.count - 1];
+    source.dev = (uint64_t)statBuf.st_dev;
+    source.ino = (uint64_t)statBuf.st_ino;
+    source.size = *length;
+    source.mtimeNs = (uint64_t)mtime.tv_sec * 1000000000ULL + (uint64_t)mtime.tv_nsec;
+    source.ctimeNs = (uint64_t)ctime.tv_sec * 1000000000ULL + (uint64_t)ctime.tv_nsec;
     if ( (*length < sizeof(*header)) || !splitPreadAll(*fd, 0, header, sizeof(*header)) )
         return "split cache file header unreadable";
     if ( strncmp(header->magic, "dyld_v1", 7) != 0 )
         return "split cache file has wrong magic";
+    memcpy(source.uuid, header->uuid, sizeof source.uuid);
     if ( (mainHeader != nullptr)
       && ((memcmp(header->magic, mainHeader->magic, sizeof(header->magic)) != 0) || (header->platform != mainHeader->platform)) )
         return "split cache sub-cache does not match the main file";
@@ -1294,14 +1315,385 @@ static int splitMmapProtection(uint32_t vmProt)
     return ((vmProt & VM_PROT_READ) ? PROT_READ : 0) | ((vmProt & VM_PROT_WRITE) ? PROT_WRITE : 0) | ((vmProt & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
 }
 
+static const uint64_t kSplitPrerebasedReserve = 1ULL << 30;   // free space that must stay after the file: /home is small
+static const uint64_t kSplitWriteChunk        = 1ULL << 20;
+// 16 KiB each, static: not on dyld's stack. Single threaded this early.
+static dyld_prerebased_header sSplitSealed;
+static dyld_prerebased_header sSplitExisting;
+
+static bool splitWriteAll(int fd, const void* data, uint64_t length)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    while ( length != 0 ) {
+        ssize_t n = ::write(fd, p, (size_t)(length < kSplitWriteChunk ? length : kSplitWriteChunk));
+        if ( n < 0 && errno == EINTR )
+            continue;
+        if ( n <= 0 )
+            return false;
+        p += n;
+        length -= (uint64_t)n;
+    }
+    return true;
+}
+
+// Under Darling stat and geteuid report the caller's own uid for every file (conversion/stat/common.c), so an owner check on them
+// always passes. The real owner and the real euid come from the Linux kernel through libsystem_kernel's raw syscall entry. The
+// Linux stat layouts differ per architecture; only st_uid is read.
+#if defined(DARLING)
+// the exact prototype of libsystem_kernel (emulation/src/common/base.c): a variadic declaration would pass the arguments on the stack
+extern "C" int __linux_syscall(int nr, long a1, long a2, long a3, long a4, long a5, long a6);
+#if defined(__aarch64__)
+enum { kLinuxFstat = 80, kLinuxGeteuid = 175, kLinuxStatUidOffset = 24 };
+#elif defined(__x86_64__)
+enum { kLinuxFstat = 5, kLinuxGeteuid = 107, kLinuxStatUidOffset = 28 };
+#else
+// Darling also builds i386 slices, which have no layout here: report the owner as unknown, and the caller refuses the directory.
+enum { kLinuxFstat = -1, kLinuxGeteuid = -1, kLinuxStatUidOffset = 0 };
+#endif
+static bool splitRealOwner(int fd, uid_t* owner)
+{
+    if ( kLinuxFstat < 0 )
+        return false;
+    alignas(8) uint8_t linuxStat[256] = {};
+    if ( __linux_syscall(kLinuxFstat, (long)fd, (long)linuxStat, 0L, 0L, 0L, 0L) != 0 )
+        return false;
+    uint32_t uid;
+    memcpy(&uid, linuxStat + kLinuxStatUidOffset, sizeof uid);
+    *owner = (uid_t)uid;
+    return true;
+}
+static uid_t splitRealEuid() { return kLinuxGeteuid < 0 ? (uid_t)-1 : (uid_t)__linux_syscall(kLinuxGeteuid, 0L, 0L, 0L, 0L, 0L, 0L); }
+#else
+static bool splitRealOwner(int fd, uid_t* owner)
+{
+    struct stat st;
+    if ( ::fstat(fd, &st) != 0 )
+        return false;
+    *owner = st.st_uid;
+    return true;
+}
+static uid_t splitRealEuid() { return ::geteuid(); }
+#endif
+
+// Opens the directory of the pre-rebased files, or returns -1 with the reason in *why. The directory must be ours and closed to
+// group and others, or another user could plant a file there that every guest process would map as its shared-cache pointers.
+// Every later open, unlink and rename is relative to the returned fd. That narrows a path swap but does not rule it out
+// (Darling resolves *at calls through the fd's current path), so the ancestor directories must be trusted (see the doc).
+static int splitOpenPrerebasedDir(const char* dir, const char** why)
+{
+    int fd = ::open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if ( fd < 0 ) {
+        *why = "cannot be opened as a directory";
+        return -1;
+    }
+    struct stat st;
+    uid_t owner;
+    *why = nullptr;
+    if ( ::fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) )
+        *why = "is not a directory";
+    else if ( !splitRealOwner(fd, &owner) )
+        *why = "owner is unknown";
+    else if ( owner != splitRealEuid() )
+        *why = "is owned by another user";
+    else if ( (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 )
+        *why = "is writable by group or others";
+    if ( *why == nullptr )
+        return fd;
+    ::close(fd);
+    return -1;
+}
+
+// Why an open file cannot be mapped for key, or null when it can: what every reader requires (a regular file of ours that
+// nobody else can write, with a matching header), so the writer never calls a file done that a reader would refuse.
+static const char* splitValidatePrerebasedFd(int fd, const dyld_prerebased_key& key)
+{
+    struct stat st;
+    uid_t owner;
+    if ( ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) )
+        return "not a regular file";
+    if ( !splitRealOwner(fd, &owner) )
+        return "owner is unknown";
+    if ( owner != splitRealEuid() )
+        return "owned by another user";
+    if ( (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 )
+        return "writable by group or others";
+    if ( ::pread(fd, &sSplitExisting, sizeof sSplitExisting, 0) != (ssize_t)sizeof sSplitExisting )
+        return "file is smaller than its header";
+    return dyld_prerebased_validate(&sSplitExisting, sizeof sSplitExisting, (uint64_t)st.st_size, key);
+}
+
+// Called with the lock held. Null = done (written, or an equal valid file is already there).
+static const char* splitWriteLocked(int dirFd, const char* finalPath, const char* tmpPath, const dyld_prerebased_key& key)
+{
+    // another winner may have finished while this one waited for the lock
+    // O_NONBLOCK: a FIFO planted at the name must not block dyld before the regular-file check
+    int existing = ::openat(dirFd, finalPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if ( existing >= 0 ) {
+        const char* why = splitValidatePrerebasedFd(existing, key);
+        ::close(existing);
+        if ( why == nullptr )
+            return nullptr;
+        dyld::log("dyld: existing prerebased split cache is refused: %s, writing it again\n", why);
+    }
+    ::unlinkat(dirFd, tmpPath, 0);      // a crashed writer's leftover: under the lock no live writer owns it
+    errno = 0;              // so the log line below shows only the failure's own errno
+    int fd = ::openat(dirFd, tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if ( fd < 0 )
+        return "cannot create the temporary file";
+    const char* error = nullptr;
+    static const uint8_t zeros[kDyldPrerebasedDataAlign] = {};
+    if ( !splitWriteAll(fd, &sSplitSealed, sizeof sSplitSealed) )
+        error = "write of the header failed";
+    for (uint32_t i = 0; i != key.mapCount && error == nullptr; ++i) {
+        uint64_t padded = (key.maps[i].size + kDyldPrerebasedDataAlign - 1) & ~(kDyldPrerebasedDataAlign - 1);
+        if ( !splitWriteAll(fd, (const void*)(uintptr_t)key.maps[i].address, key.maps[i].size) || !splitWriteAll(fd, zeros, padded - key.maps[i].size) )
+            error = "write of the data failed";
+    }
+    // the data must be on disk before the name exists, or a crash leaves a complete-looking file with a hole
+    if ( error == nullptr && ::fsync(fd) != 0 )
+        error = "fsync failed";
+    ::close(fd);
+    if ( error == nullptr && ::renameat(dirFd, tmpPath, dirFd, finalPath) != 0 )
+        error = "rename failed";
+    if ( error != nullptr )
+        ::unlinkat(dirFd, tmpPath, 0);
+    return error;
+}
+
+// Writes dir/name for key from the rebased mappings in memory (read in place at their addresses): one process at a time
+// (flock; the others skip and keep their eager result). Never fatal: a failure is logged and leaves no file.
+static bool splitWritePrerebased(const char* dir, const char* name, const dyld_prerebased_key& key)
+{
+    const char* error = nullptr;
+    char tmpName[256], lockName[256];
+    int lockFd = -1;
+    errno = 0;
+    memset(&sSplitSealed, 0, sizeof sSplitSealed);
+    struct statfs fs;
+    struct rlimit fsizeLimit;
+    const char* dirWhy;
+    const int dirFd = splitOpenPrerebasedDir(dir, &dirWhy);
+    if ( dirFd < 0 ) {
+        dyld::log("dyld: prerebased split cache '%s' not written: directory %s\n", name, dirWhy);
+        return false;
+    }
+    if ( strlcpy(tmpName, name, sizeof tmpName) >= sizeof tmpName || strlcat(tmpName, ".tmp", sizeof tmpName) >= sizeof tmpName
+      || strlcpy(lockName, name, sizeof lockName) >= sizeof lockName || strlcat(lockName, ".lock", sizeof lockName) >= sizeof lockName )
+        error = "path is too long";
+    else if ( !dyld_prerebased_seal(&sSplitSealed, key) )
+        error = "mapping sizes overflow";
+    else if ( ::getrlimit(RLIMIT_FSIZE, &fsizeLimit) != 0 || (fsizeLimit.rlim_cur != RLIM_INFINITY && fsizeLimit.rlim_cur < sSplitSealed.totalSize) )
+        error = "RLIMIT_FSIZE is smaller than the file";
+    else if ( ::fstatfs(dirFd, &fs) != 0 || (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize < sSplitSealed.totalSize + kSplitPrerebasedReserve )
+        error = "not enough free space";
+    else if ( (lockFd = ::openat(dirFd, lockName, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0 )
+        error = "cannot open the lock file";
+    else if ( ::flock(lockFd, LOCK_EX | LOCK_NB) != 0 )
+        error = (errno == EWOULDBLOCK) ? "another process is writing it" : "flock failed";
+    else
+        error = splitWriteLocked(dirFd, name, tmpName, key);
+    if ( lockFd >= 0 )
+        ::close(lockFd);
+    ::close(dirFd);
+    if ( error != nullptr )
+        dyld::log("dyld: prerebased split cache '%s' not written: %s (errno %d)\n", name, error, errno);
+    return error == nullptr;
+}
+
+static dyld_prerebased_key sSplitLive;
+static char sSplitLiveName[160];
+static uint8_t sSplitHashBuffer[16384];
+
+static void splitHex(char* out, const void* bytes, size_t length)
+{
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i != length; ++i) {
+        out[2 * i] = digits[((const uint8_t*)bytes)[i] >> 4];
+        out[2 * i + 1] = digits[((const uint8_t*)bytes)[i] & 15];
+    }
+}
+
+static char* splitAppendDecimal(char* p, uint32_t value)
+{
+    char digits[10];
+    unsigned n = 0;
+    do { digits[n++] = (char)('0' + value % 10); value /= 10; } while ( value != 0 );
+    while ( n != 0 )
+        *p++ = digits[--n];
+    return p;
+}
+
+// <dyldUUID>-<policy>-<mainUUID>-pac<mode>-pg<host page>-v<kDyldPrerebasedVersion>.rebased; the key inside is what decides, the name only separates files.
+static void splitPrerebasedName(const dyld_prerebased_key& key, char* name)
+{
+    uint8_t policy[8];
+    for (unsigned i = 0; i != 8; ++i)
+        policy[i] = (uint8_t)(key.policyHash >> (56 - 8 * i));
+    char* p = name;
+    splitHex(p, key.dyldUuid, 16);  p += 32;  *p++ = '-';
+    splitHex(p, policy, 8);         p += 16;  *p++ = '-';
+    splitHex(p, key.mainUuid, 16);  p += 32;
+    memcpy(p, "-pac", 4);           p += 4;
+    p = splitAppendDecimal(p, key.pacMode);
+    memcpy(p, "-pg", 3);            p += 3;
+    p = splitAppendDecimal(p, key.hostPage);
+    memcpy(p, "-v", 2);             p += 2;
+    p = splitAppendDecimal(p, kDyldPrerebasedVersion);
+    strcpy(p, ".rebased");
+}
+
+// Signing is the identity only in a process whose keys are disabled (mldr does that when pointer authentication is turned
+// off): then the rebased bytes do not depend on the process. Both keys, a nonzero target and address diversity, because
+// signing 0 proves nothing and a single key can be left on. *mode is 0 when a key is live; the result is the signer's error.
+static const char* splitProbePacMode(void* signerContext, uint32_t* mode)
+{
+    static uint64_t slot;
+    const uint64_t target = 0x1234567890ULL;
+    // all four keys: a process with only IB or DB live would write signatures tied to itself into a shared file
+    for (uint8_t key = 0; key != 4; ++key) {
+        uint64_t signedValue;
+        if ( const char* error = splitSignPointer(signerContext, target, &slot, true, 0x4d2, key, &signedValue) )
+            return error;
+        if ( signedValue != target ) {
+            *mode = 0;
+            return nullptr;
+        }
+    }
+    *mode = kDyldPrerebasedPacIdentity;
+    return nullptr;
+}
+
+// Fills sSplitLive from what the mapper already read: the files' identity and every slid mapping with its slide info.
+static const char* splitBuildLiveKey(const SplitCacheFiles& files, const dyld_split_mapping* mappings, uint32_t mappingCount,
+                                     const dyld_cache_header& mainHeader, uint32_t pacMode, const SplitCacheRebasedOptions& options)
+{
+    dyld_prerebased_key& key = sSplitLive;
+    dyld_prerebased_key_init(&key);
+    memcpy(key.dyldUuid, options.dyldUuid, 16);
+    memcpy(key.mainUuid, mainHeader.uuid, 16);
+    key.policyHash = options.policyHash;
+    key.regionStart = mainHeader.sharedRegionStart;
+    key.regionSize = mainHeader.sharedRegionSize;
+    key.pacMode = pacMode;
+    key.hostPage = (uint32_t)getpagesize();
+    for (uint32_t i = 0; i != files.count; ++i)
+        if ( !dyld_prerebased_key_add_source(&key, files.sources[i]) )
+            return "too many source files";
+    for (uint32_t i = 0; i != mappingCount; ++i) {
+        const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
+        if ( info.slideInfoFileSize == 0 )
+            continue;
+        dyld_cache_slide_info5 slide;
+        const int fd = files.fds[mappings[i].file];
+        if ( info.slideInfoFileSize < sizeof slide || !splitPreadAll(fd, info.slideInfoFileOffset, &slide, sizeof slide) )
+            return "slide info unreadable";
+        dyld_prerebased_map map;
+        memset(&map, 0, sizeof map);
+        map.address = info.address;
+        map.size = info.size;
+        map.fileOffset = info.fileOffset;
+        map.slideInfoFileSize = info.slideInfoFileSize;
+        map.valueAdd = slide.value_add;
+        map.pageSize = slide.page_size;
+        map.file = mappings[i].file;
+        map.slideInfoHash = 0xcbf29ce484222325ULL;
+        for (uint64_t done = 0; done != info.slideInfoFileSize; ) {
+            const uint64_t n = (info.slideInfoFileSize - done < sizeof sSplitHashBuffer) ? info.slideInfoFileSize - done : sizeof sSplitHashBuffer;
+            if ( !splitPreadAll(fd, info.slideInfoFileOffset + done, sSplitHashBuffer, (size_t)n) )
+                return "slide info unreadable";
+            map.slideInfoHash = dyld_prerebased_fnv(sSplitHashBuffer, n, map.slideInfoHash);
+            done += n;
+        }
+        if ( !dyld_prerebased_key_add_map(&key, map) )
+            return "too many slid mappings";
+    }
+    return nullptr;
+}
+
+// The validated file, kept open for the mapping that follows; closed on every way out of mapSplitCachePrivate.
+static int sSplitPrerebasedFd = -1;
+struct SplitPrerebasedFdGuard {
+    ~SplitPrerebasedFdGuard() {
+        if ( sSplitPrerebasedFd >= 0 )
+            ::close(sSplitPrerebasedFd);
+        sSplitPrerebasedFd = -1;
+    }
+};
+
+// Decides and logs whether a valid pre-rebased file exists for this cache; maps nothing yet, so the result is the eager one.
+// True when the file is missing or stale, which is the only case where this process writes it after its own rebase.
+static bool splitCheckPrerebased(const SplitCacheFiles& files, const dyld_split_mapping* mappings, uint32_t mappingCount,
+                                 const dyld_cache_header& mainHeader, bool signing, SplitPointerSigner& pointerSigner,
+                                 const SplitCacheRebasedOptions& options, bool verbose)
+{
+    static const uint8_t noUuid[16] = {};
+    if ( options.optional ) {
+        // A default nobody asked for says nothing unless verbose: every process would print it
+        const char* why;
+        const int probe = splitOpenPrerebasedDir(options.dir, &why);
+        if ( probe < 0 ) {
+            if ( verbose )
+                dyld::log("dyld: default prerebased split cache directory %s ignored: %s, rebasing eagerly\n", options.dir, why);
+            return false;
+        }
+        ::close(probe);
+    }
+    uint32_t pacMode = kDyldPrerebasedPacLeftAlone;
+    const char* error = signing ? splitProbePacMode(&pointerSigner, &pacMode) : nullptr;
+    if ( error == nullptr && pacMode == 0 ) {
+        if ( !options.optional )
+            dyld::log("dyld: DYLD_SHARED_CACHE_SPLIT_REBASED_DIR set but pointer authentication is active; mapping eagerly\n");
+        else if ( verbose )
+            dyld::log("dyld: default prerebased split cache directory %s not used: pointer authentication is active; mapping eagerly\n", options.dir);
+        return false;
+    }
+    if ( error == nullptr )
+        error = (options.dir[0] == '\0') ? "empty directory"
+              : (memcmp(options.dyldUuid, noUuid, sizeof noUuid) == 0) ? "dyld has no UUID"
+              : splitBuildLiveKey(files, mappings, mappingCount, mainHeader, pacMode, options);
+    int dirFd = -1;
+    if ( error == nullptr ) {
+        const char* dirWhy;
+        if ( (dirFd = splitOpenPrerebasedDir(options.dir, &dirWhy)) < 0 ) {
+            dyld::log("dyld: prerebased split cache not used: directory %s, rebasing eagerly\n", dirWhy);
+            return false;
+        }
+        splitPrerebasedName(sSplitLive, sSplitLiveName);
+    }
+    if ( error != nullptr ) {
+        if ( !options.optional || verbose )
+            dyld::log("dyld: prerebased split cache not used: %s, rebasing eagerly\n", error);
+        return false;
+    }
+    const int fd = ::openat(dirFd, sSplitLiveName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    const int openErrno = errno;
+    ::close(dirFd);
+    if ( fd < 0 && openErrno == ENOENT ) {
+        dyld::log("dyld: prerebased split cache '%s' missing, rebasing eagerly\n", sSplitLiveName);
+        return true;
+    }
+    const char* why = (fd < 0) ? "cannot be opened" : splitValidatePrerebasedFd(fd, sSplitLive);
+    if ( why == nullptr ) {
+        sSplitPrerebasedFd = fd;
+        if ( verbose )
+            dyld::log("dyld: prerebased split cache '%s' is valid\n", sSplitLiveName);
+        return false;
+    }
+    if ( fd >= 0 )
+        ::close(fd);
+    dyld::log("dyld: prerebased split cache '%s' is stale: %s, rebasing eagerly\n", sSplitLiveName, why);
+    return true;
+}
+
 bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLoadInfo* results, SplitCacheMapStats* stats,
-                          SplitCacheAuthMode authMode)
+                          SplitCacheAuthMode authMode, const SplitCacheRebasedOptions* rebased)
 {
     memset(stats, 0, sizeof(*stats));
     results->loadAddress = nullptr;
     results->slide = 0;
     results->errorMessage = nullptr;
 
+    SplitPrerebasedFdGuard prerebasedFd;
     SplitPointerSigner pointerSigner;
     const dyld_split_signer signer = { splitSignPointer, &pointerSigner };
     const dyld_split_signer* const authSigner = (authMode == kSplitCacheAuthSign) ? &signer : nullptr;
@@ -1395,24 +1787,58 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    bool generate = false;
+    if ( (rebased != nullptr) && (rebased->dir != nullptr) )
+        generate = splitCheckPrerebased(files, mappings, mappingCount, mainHeader, authMode == kSplitCacheAuthSign, pointerSigner, *rebased, verbose);
+
     // Reserve the whole region first so that a collision fails before any live mapping is replaced.
     DarlingCacheReservation reservation;
     if ( !reservation.acquire(regionStart, regionSize) ) {
         results->errorMessage = "could not reserve unoccupied private shared cache region";
         return false;
     }
+    // A slid mapping comes from the pre-rebased file when there is a valid one, so there is nothing to read or rebase for it.
+    // Every mmap happens before reservation.keep(), so a failure still releases the region.
+    bool fromRebased[kDyldSplitMaxMappings] = {};
+    uint32_t rebasedCount = 0;
+    uint32_t slidIndex = 0;
     for (uint32_t i = 0; i != mappingCount; ++i) {
-        void* address = (void*)(uintptr_t)mappings[i].info.address;
-        if ( ::mmap(address, (size_t)mappings[i].info.size, PROT_READ, MAP_FIXED | MAP_PRIVATE,
-                    files.fds[mappings[i].file], (off_t)mappings[i].info.fileOffset) != address ) {
+        const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
+        void* address = (void*)(uintptr_t)info.address;
+        if ( (sSplitPrerebasedFd >= 0) && (info.slideInfoFileSize != 0) ) {
+            const char* step = "mmap";
+            int failedErrno = 0;
+            if ( ::mmap(address, (size_t)info.size, PROT_READ, MAP_FIXED | MAP_PRIVATE, sSplitPrerebasedFd,
+                        (off_t)sSplitExisting.extents[slidIndex].offset) != address ) {
+                failedErrno = errno;
+            }
+            else if ( ::mprotect(address, (size_t)info.size, splitMmapProtection(info.initProt)) != 0 ) {
+                step = "mprotect";
+                failedErrno = errno;
+            }
+            ++slidIndex;
+            if ( failedErrno == 0 ) {
+                fromRebased[i] = true;
+                ++rebasedCount;
+                continue;
+            }
+            dyld::log("dyld: prerebased split cache '%s': %s of the mapping at 0x%llx failed (errno %d), rebasing this mapping eagerly\n",
+                      sSplitLiveName, step, (unsigned long long)info.address, failedErrno);
+        }
+        if ( ::mmap(address, (size_t)info.size, PROT_READ, MAP_FIXED | MAP_PRIVATE,
+                    files.fds[mappings[i].file], (off_t)info.fileOffset) != address ) {
             results->errorMessage = "could not mmap() part of split dyld cache";
             return false;
         }
     }
+    if ( sSplitPrerebasedFd >= 0 ) {
+        ::close(sSplitPrerebasedFd);
+        sSplitPrerebasedFd = -1;
+    }
 
     for (uint32_t i = 0; i != mappingCount; ++i) {
         const dyld_cache_mapping_and_slide_info& info = mappings[i].info;
-        if ( info.slideInfoFileSize == 0 )
+        if ( (info.slideInfoFileSize == 0) || fromRebased[i] )
             continue;
         uint8_t* slideInfo = (uint8_t*)::malloc((size_t)info.slideInfoFileSize);
         if ( (slideInfo == nullptr) || !splitPreadAll(files.fds[mappings[i].file], info.slideInfoFileOffset, slideInfo, (size_t)info.slideInfoFileSize) ) {
@@ -1433,7 +1859,14 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    // After the whole rebase and before any mapping is made read-only. The writer's failures are logged and not fatal: this
+    // process keeps its own eager result either way.
+    if ( generate )
+        splitWritePrerebased(rebased->dir, sSplitLiveName, sSplitLive);
+
     for (uint32_t i = 0; i != mappingCount; ++i) {
+        if ( fromRebased[i] )
+            continue;
         if ( ::mprotect((void*)(uintptr_t)mappings[i].info.address, (size_t)mappings[i].info.size,
                         splitMmapProtection(mappings[i].info.initProt)) != 0 ) {
             results->errorMessage = "could not apply split cache mapping protections";
@@ -1441,6 +1874,8 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         }
     }
 
+    if ( verbose && (rebasedCount != 0) )
+        dyld::log("dyld: prerebased split cache '%s' mapped (%u mappings)\n", sSplitLiveName, rebasedCount);
     stats->files = files.count;
     stats->mappings = mappingCount;
     results->loadAddress = (const DyldSharedCache*)(uintptr_t)regionStart;
@@ -1456,6 +1891,42 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     return true;
 }
 #endif // DARLING
+
+
+#if defined(DARLING)
+static_assert(kDyldSelectCpuTypeArm64 == CPU_TYPE_ARM64, "dyld_cache_select.h CPU type");
+static_assert(kDyldSelectCpuSubtypeMask == CPU_SUBTYPE_MASK, "dyld_cache_select.h subtype mask");
+static_assert(kDyldSelectSubtypeArm64All == CPU_SUBTYPE_ARM64_ALL, "dyld_cache_select.h subtype");
+static_assert(kDyldSelectSubtypeArm64V8 == CPU_SUBTYPE_ARM64_V8, "dyld_cache_select.h subtype");
+static_assert(kDyldSelectSubtypeArm64E == CPU_SUBTYPE_ARM64E, "dyld_cache_select.h subtype");
+
+// Only a file that is certainly missing from a directory that exists counts as missing: a directory that cannot be read
+// is a mistake in the setup, and a file that cannot be looked at is for the mapper to report.
+static bool splitCacheFileMayExist(const char* dir, const char* path)
+{
+    struct stat statBuf;
+    if ( dyld3::stat(dir, &statBuf) != 0 )
+        return true;
+    return (dyld3::stat(path, &statBuf) == 0) || (errno != ENOENT);
+}
+
+const char* splitCacheMainFile(const char* dir, uint32_t cputype, uint32_t cpusubtype, char* path, size_t pathSize,
+                               dyld_select_file_result* result)
+{
+    const char* names[2];
+    const unsigned count = dyld_select_arch_names(cputype, cpusubtype, names);
+    *result = (count == 0) ? kDyldSelectNoCacheForArch : kDyldSelectNoFile;
+    for (unsigned i = 0; i != count; ++i) {
+        if ( const char* error = dyld_select_main_file_path(dir, names[i], path, pathSize) )
+            return error;
+        if ( splitCacheFileMayExist(dir, path) ) {
+            *result = kDyldSelectFile;
+            break;
+        }
+    }
+    return nullptr;
+}
+#endif // DARLING split cache file selection
 
 
 bool loadDyldCache(const SharedCacheOptions& options, SharedCacheLoadInfo* results)
@@ -1489,18 +1960,22 @@ bool loadDyldCache(const SharedCacheOptions& options, SharedCacheLoadInfo* resul
 
 bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dylibPathToFind, SharedCacheFindDylibResults* results)
 {
+    results->cacheImageIndex = kNoCacheImageIndex;
     if ( loadInfo.loadAddress == nullptr )
         return false;
 
     if ( (loadInfo.loadAddress->header.formatVersion != dyld3::closure::kFormatVersion)
-      || (loadInfo.loadAddress->header.dylibsImageArrayAddr == 0) ) {
-        // support for older cache with a different Image* format
+      || (loadInfo.loadAddress->header.dylibsImageArrayAddr == 0)
+      || loadInfo.loadAddress->isSplitCache() ) {
+        // support for older cache with a different Image* format, and for split caches, which have no closures
 #if TARGET_OS_IPHONE
         uint64_t hash = 0;
         for (const char* s=dylibPathToFind; *s != '\0'; ++s)
                 hash += hash*4 + *s;
 #endif
-        const dyld_cache_image_info* const start = (dyld_cache_image_info*)((uint8_t*)loadInfo.loadAddress + loadInfo.loadAddress->header.imagesOffset);
+        uint32_t imagesCount;
+        const dyld_cache_image_info* const start = loadInfo.loadAddress->imageTable(imagesCount);
+        const dyld_cache_image_info* const end = &start[imagesCount];
         // The path trie can outlive the dyld3 ImageArray format. Use recorded
         // aliases (including framework Current paths), not guessed versions.
         if ( loadInfo.loadAddress->header.mappingCount > 0
@@ -1512,18 +1987,18 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
             if ( mappings[0].fileOffset == 0 ) {
                 uint32_t aliasIndex = 0;
                 if ( loadInfo.loadAddress->hasImagePath(dylibPathToFind, aliasIndex)
-                  && aliasIndex < loadInfo.loadAddress->header.imagesCount ) {
+                  && aliasIndex < imagesCount ) {
                     const dyld_cache_image_info* p = &start[aliasIndex];
                     results->mhInCache = (const mach_header*)(p->address + loadInfo.slide);
                     results->pathInCache = (const char*)loadInfo.loadAddress + p->pathFileOffset;
                     results->slideInCache = loadInfo.slide;
                     results->image = nullptr;
+                    results->cacheImageIndex = aliasIndex;
                     return true;
                 }
                 return false;
             }
         }
-        const dyld_cache_image_info* const end = &start[loadInfo.loadAddress->header.imagesCount];
         for (const dyld_cache_image_info* p = start; p != end; ++p) {
 #if TARGET_OS_IPHONE
             // on iOS, inode is used to hold hash of path
@@ -1536,6 +2011,7 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
                 results->pathInCache  = aPath;
                 results->slideInCache = loadInfo.slide;
                 results->image        = nullptr;
+                results->cacheImageIndex = (uint32_t)(p - start);
                 return true;
             }
         }
@@ -1555,6 +2031,7 @@ bool findInSharedCacheImage(const SharedCacheLoadInfo& loadInfo, const char* dyl
     results->mhInCache    = (const mach_header*)((uintptr_t)loadInfo.loadAddress + results->image->cacheOffset());
     results->pathInCache  = results->image->path();
     results->slideInCache = loadInfo.slide;
+    results->cacheImageIndex = imageIndex;
     return true;
 }
 
