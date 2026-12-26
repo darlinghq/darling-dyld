@@ -43,7 +43,7 @@ end
 end
 check('the result struct is a kind then a value, and the kind enum has dyld4\'s order',
       DYLDPRIV.include?("  _dyld_protocol_conformance_result_kind_found_descriptor,\n  _dyld_protocol_conformance_result_kind_found_witness_table,\n  _dyld_protocol_conformance_result_kind_not_found,\n  _dyld_protocol_conformance_result_kind_definitive_failure\n") &&
-      DYLDPRIV.match?(/struct _dyld_protocol_conformance_result \{\n.*\n    uintptr_t kind;\n.*\n.*\n.*\n    const void \*value;\n\};/))
+      DYLDPRIV.match?(/struct _dyld_protocol_conformance_result \{\n.*\n    uintptr_t kind;\n.*\n.*\n    const void \*value;\n\};/))
 
 # the type declarations and the prototypes, as one block, cut out of the header
 block_from = DYLDPRIV.index("enum _dyld_protocol_conformance_result_kind {") or abort 'result kind enum not found'
