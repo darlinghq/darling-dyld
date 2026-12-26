@@ -99,7 +99,7 @@ DRIVER = <<~'CPP'
       EXPECT(dyld_version_token_at_least(catalyst, (dyld_build_version_t){0xffffffff, 0x007e70901}));
       uint64_t olderCatalyst = 6 | ((uint64_t)0x00100900 << 32);
       EXPECT(!dyld_version_token_at_least(olderCatalyst, (dyld_build_version_t){0xffffffff, 0x007e70901}));
-      // DriverKit has no column in the table: it meets every set there
+      // DriverKit is not mapped, although the table has a column for it: it meets every set
       uint64_t driverKit = 10 | ((uint64_t)0x00130000 << 32);
       EXPECT(dyld_version_token_at_least(driverKit, (dyld_build_version_t){0xffffffff, 0x007e70901}));
       EXPECT(!dyld_version_token_at_least(driverKit, (dyld_build_version_t){0xffffffff, 0x007e80901}));
@@ -169,7 +169,7 @@ MUTANTS = {
                                                'mapFromVersionSet(version, ::dyld_get_active_platform())'],
   'iOS is mapped from the tvOS column' => ['i->ios', 'i->tvos'],
   'iOS is mapped from the watchOS column' => ['i->ios', 'i->watchos'],
-  'a platform without a column meets no set' => ['.platform = dyld3::dyld_get_base_platform(platform), .version = 0', '.platform = 0, .version = 0'],
+  'a platform that is not mapped meets no set' => ['.platform = dyld3::dyld_get_base_platform(platform), .version = 0', '.platform = 0, .version = 0'],
   'the SDK check maps for macOS only' => ["retval = false;\n    version = mapFromVersionSet(version, ::dyld_get_active_platform());",
                                           "retval = false;\n    version = mapFromVersionSet(version, PLATFORM_MACOS);"],
   'the platform is not compared' => ['dyld3::dyld_get_base_platform(tokenVersion.platform) == version.platform', 'true'],

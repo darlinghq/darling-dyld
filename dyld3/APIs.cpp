@@ -383,7 +383,7 @@ dyld_build_version_t mapFromVersionSet(dyld_build_version_t version, dyld_platfo
         case PLATFORM_WATCHOS: return { .platform = PLATFORM_WATCHOS, .version = i->watchos };
         case PLATFORM_TVOS: return { .platform = PLATFORM_TVOS, .version = i->tvos };
         case PLATFORM_BRIDGEOS: return { .platform = PLATFORM_BRIDGEOS, .version = i->bridgeos };
-        // a platform without a column in the table meets every set in it
+        // DriverKit meets every set, as in dyld4. visionOS does too, which dyld4 maps: no Darling program has that platform.
         default: return { .platform = dyld3::dyld_get_base_platform(platform), .version = 0 };
     }
 }
