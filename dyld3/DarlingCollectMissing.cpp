@@ -24,8 +24,9 @@ namespace dyld {
 //    runs, never both. dyld signs the address like any resolved one, so an arm64e importer's authenticated call works and
 //    reaches the trap. The trap halts with the symbol's name.
 //  - Data binds to a slot in a PROT_NONE region: a read faults in that slot. A guard slot is 256 bytes and the bound address
-//    is its middle, so a read a little before or after the symbol (a field, a value witness pointer at -8) stays in it:
-//    slot = (fault address - guard base) / 256. A bind records no type, so "data" is read
+//    is its middle, so a read a little before or after the symbol (a field, a value witness pointer at -8) stays in it.
+//    Only -128 to +127 do: a read far into a large witness table or class metadata names a neighbour.
+//    Slot = (fault address - guard base) / 256. A bind records no type, so "data" is read
 //    off the name: from the mangling for a Swift symbol, else by a guess (see collectMissingNameLooksLikeData). A data
 //    symbol it misses gets a thunk: a read returns instruction bytes and the app fails soon after, not at the read.
 //  - No printf family: dyld's _main runs before libc's locale state is usable (it crashed in localeconv_l).
@@ -294,7 +295,7 @@ static bool endsWith(const char* s, const char* suffix)
 
 // A mangled Swift name ends in the operator that says what it is. These are the data endings we know, from the grammar in
 // docs/ABI/Mangling.rst of swiftlang/swift; "MV" (property descriptor) is not listed there and comes from that repository's
-// mangler (ASTMangler::manglePropertyDescriptor in lib/AST/ASTMangler.cpp). Every other ending is taken for code.
+// compiler (IRGenMangler::manglePropertyDescriptor in lib/IRGen/IRGenMangler.h). Every other ending is taken for code.
 // Before adding one: a function ends in "F" after any type, so an ending like "HF" or "MF" also matches a function whose
 // last type is a substitution ("AHF").
 static bool swiftNameIsData(const char* symbol)

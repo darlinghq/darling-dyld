@@ -9,6 +9,7 @@ pointers at link, else a missing lazy import would only show when called. Unset,
 The `#` line of each process gives the bases of the two regions: `# process pid=N regions thunk=0x.. guard=0x.. stride=16
 guard-stride=256`. `stride` is the size of a thunk. A guard slot is `guard-stride` bytes with the symbol bound at its middle,
 so the slot of a fault is `(address - guard) / guard-stride`, and the `G<n>` line with that number and pid names the symbol.
+This holds for reads from 128 bytes before the symbol to 127 after it; one further into a large table names a neighbour.
 
 ## Host check
 
