@@ -48,7 +48,7 @@ def build_and_run(root, dir, name, source_text)
                             '-I', "#{root}/dyld3", "#{root}/tests/dyld-collect-missing-host.cpp",
                             File.join(work, 'DarlingCollectMissing.cpp'), '-o', exe)
   return [:build_failed, out] unless st.success?
-  out, st = Open3.capture2e('timeout', '120', exe, File.join(work, 'list.txt'), chdir: work)
+  out, st = Open3.capture2e('timeout', '120', exe, File.join(work, 'list.txt'), chdir: work, rlimit_core: 0)
   [st.success? && out.include?('RESULT ok') ? :pass : :fail, out]
 end
 
