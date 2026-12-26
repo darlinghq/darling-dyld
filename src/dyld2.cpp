@@ -89,6 +89,8 @@
 #if TARGET_OS_SIMULATOR || defined(DARLING)
 	enum {
 		AMFI_DYLD_INPUT_PROC_IN_SIMULATOR = (1 << 0),
+		AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG = (1 << 1),
+		AMFI_DYLD_INPUT_PROC_HAS_SET_ID_BIT = (1 << 2),
 	};
 	enum amfi_dyld_policy_output_flag_set {
 		AMFI_DYLD_OUTPUT_ALLOW_AT_PATH = (1 << 0),
@@ -280,8 +282,11 @@ static bool darlingHasTrueEntitlement(const char* key)
 
 // Darling's stand-in for AMFI's dyld policy.
 //
-// By default (CodeSigningPolicy "off" or "warn", SealImages off) every DYLD_*
-// variable, @path and fallback path is allowed, whatever the program's code
+// A process with a __RESTRICT,__restrict section or a set-user-ID or set-group-ID
+// program (or for which issetugid() is true) is restricted: it gets no DYLD_*
+// variable, @path or default fallback path. Otherwise, by default (CodeSigningPolicy
+// "off" or "warn", SealImages off) every DYLD_* variable, @path and fallback path
+// is allowed, whatever the program's code
 // signature says. macOS ignores DYLD_* variables for programs that use the
 // hardened runtime (CS_RUNTIME) unless they carry the get-task-allow or the
 // allow-dyld-environment-variables entitlement; Darling does the same only
@@ -301,8 +306,18 @@ int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
 		// Newer dyld_sim drops __interpose tuples without this bit.
 		AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
 
-	(void)input_flags;
-	*output_flags = allowEverything;
+	// A restricted process gets no DYLD_ variables: with neither path, print nor
+	// shared cache allowed, _main removes them. Interposing stays, as in
+	// configureProcessRestrictions.
+	const bool restricted = issetugid() ||
+		(input_flags & (AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG | AMFI_DYLD_INPUT_PROC_HAS_SET_ID_BIT));
+	*output_flags = restricted ? (uint64_t)AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING : allowEverything;
+
+	// as in configureProcessRestrictions, library validation lets a restricted
+	// process use @ paths
+	uint32_t lvFlags = 0;
+	if ( restricted && (csops(0, CS_OPS_STATUS, &lvFlags, sizeof(lvFlags)) == 0) && (lvFlags & CS_REQUIRE_LV) )
+		*output_flags |= AMFI_DYLD_OUTPUT_ALLOW_AT_PATH;
 
 	dserver_system_config_t config;
 	if ( __darling_get_system_config(&config) != 0 )
@@ -331,7 +346,7 @@ int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
 	sDarlingCodeSigning.snapshotImages = enforce || sDarlingCodeSigning.sealImages;
 
 	if ( enforce && hardened && !darlingHasTrueEntitlement("com.apple.security.cs.allow-dyld-environment-variables") ) {
-		*output_flags = AMFI_DYLD_OUTPUT_ALLOW_AT_PATH |
+		*output_flags &= AMFI_DYLD_OUTPUT_ALLOW_AT_PATH |
 			AMFI_DYLD_OUTPUT_ALLOW_FALLBACK_PATHS |
 			AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION;
 	}
@@ -2686,7 +2701,12 @@ static void pruneEnvironmentVariables(const char* envp[], const char*** applep)
 	const char** d = envp;
 	for(const char** s = envp; *s != NULL; s++) {
 		
-	    if ( (strncmp(*s, "DYLD_", 5) != 0) && (strncmp(*s, "LD_LIBRARY_PATH=", 16) != 0) ) {
+		bool remove = (strncmp(*s, "DYLD_", 5) == 0) || (strncmp(*s, "LD_LIBRARY_PATH=", 16) == 0);
+#ifdef DARLING
+		// an unrestricted child's dyld would act on these
+		remove = remove || (strncmp(*s, "DARLING_DYLD_", 13) == 0) || (strncmp(*s, "__DARLING_SYSTEM_ROOT=", 22) == 0);
+#endif
+	    if ( !remove ) {
 			*d++ = *s;
 		}
 		else {
@@ -2780,11 +2800,9 @@ static void checkEnvironmentVariables(const char* envp[])
 		}
 #ifdef DARLING
 		// record every unresolved symbol into the named file and keep going (dyld3/DarlingCollectMissing.h). All lazy
-		// pointers are bound at link, else a missing lazy import would only show when it is called. allowEnvVarsPrint is
-		// always true on Darling (the AMFI stub above allows everything), so it protects nothing here: a setuid or AT_SECURE
-		// process must not be told to append to a file the caller names, hence issetugid(). DYLD_PRINT_TO_FILE and
-		// DYLD_INSERT_LIBRARIES are exposed on Darling the same way and are not changed by this.
-		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_COLLECT_MISSING=", 29) == 0) && gLinkContext.allowEnvVarsPrint && !issetugid() ) {
+		// pointers are bound at link, else a missing lazy import would only show when it is called. A restricted process
+		// must not be told to append to a file the caller names; it does not get here with allowEnvVarsPrint set.
+		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_COLLECT_MISSING=", 29) == 0) && gLinkContext.allowEnvVarsPrint ) {
 			dyld3::darling::collectMissingEnable(&keyEqualsValue[29]);
 			sEnv.DYLD_BIND_AT_LAUNCH = dyld3::darling::collectMissingEnabled() || sEnv.DYLD_BIND_AT_LAUNCH;
 		}
@@ -5489,6 +5507,20 @@ static bool hasRestrictedSegment(const macho_header* mh)
 		
 	return false;
 }
+
+#ifdef DARLING
+// Darling's exec ignores the set-ID bits, so issetugid() is false for such a
+// program and dyld has to look at the file.
+static bool darlingHasSetIDBit(const char* apple[])
+{
+	const char* path = _simple_getenv(apple, "executable_path");
+	if ( path == NULL )
+		path = apple[0];
+	// by path, failing open: the bits grant no privilege in Darling
+	struct stat sb;
+	return (dyld3::stat(path, &sb) == 0) && (sb.st_mode & (S_ISUID | S_ISGID));
+}
+#endif
 #endif
 
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
@@ -5820,14 +5852,18 @@ static void loadInsertedDylib(const char* path)
 }
 
 
-static void configureProcessRestrictions(const macho_header* mainExecutableMH, const char* envp[])
+static void configureProcessRestrictions(const macho_header* mainExecutableMH, const char* envp[], const char* apple[])
 {
 	uint64_t amfiInputFlags = 0;
 #if TARGET_OS_SIMULATOR
 	amfiInputFlags |= AMFI_DYLD_INPUT_PROC_IN_SIMULATOR;
-#elif TARGET_OS_OSX && !defined(DARLING)
+#elif TARGET_OS_OSX
 	if ( hasRestrictedSegment(mainExecutableMH) )
 		amfiInputFlags |= AMFI_DYLD_INPUT_PROC_HAS_RESTRICT_SEG;
+#ifdef DARLING
+	if ( darlingHasSetIDBit(apple) )
+		amfiInputFlags |= AMFI_DYLD_INPUT_PROC_HAS_SET_ID_BIT;
+#endif
 #elif TARGET_OS_IPHONE
 	if ( isFairPlayEncrypted(mainExecutableMH) )
 		amfiInputFlags |= AMFI_DYLD_INPUT_PROC_IS_ENCRYPTED;
@@ -6087,6 +6123,10 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 		return "dyld_sim cannot be loaded in a restricted process";
 	if ( issetugid() )
 		return "dyld_sim cannot be loaded in a setuid process";
+#ifdef DARLING
+	if ( darlingHasSetIDBit(apple) )
+		return "dyld_sim cannot be loaded in a setuid process";
+#endif
 	if ( hasRestrictedSegment(mainExecutableMH) )
 		return "dyld_sim cannot be loaded in a restricted process";
 
@@ -7248,7 +7288,7 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 	}
 #endif
 
-    configureProcessRestrictions(mainExecutableMH, envp);
+    configureProcessRestrictions(mainExecutableMH, envp, apple);
 
 	// Check if we should force dyld3.  Note we have to do this outside of the regular env parsing due to AMFI
 	if ( dyld3::internalInstall() ) {
@@ -7316,7 +7356,7 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 	// the root of the file system (mldr sets this private variable instead of
 	// DYLD_ROOT_PATH, so that it applies to every program). It is not passed
 	// on: the program it is meant for removes it before running another.
-	if ( gLinkContext.rootPaths == NULL ) {
+	if ( (gLinkContext.rootPaths == NULL) && gLinkContext.allowEnvVarsPath ) {
 		const char* systemRoot = _simple_getenv(envp, "__DARLING_SYSTEM_ROOT");
 		if ( (systemRoot != NULL) && (systemRoot[0] == '/') && (strcmp(systemRoot, "/") != 0) ) {
 			gLinkContext.rootPaths = parseColonList(systemRoot, NULL);
