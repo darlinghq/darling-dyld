@@ -1027,7 +1027,8 @@ bool ImageLoader::EqualCString::equal(const char* s1, const char* s2) {
 // right address already.
 static void bindOwnWeakDefinition(ImageLoader::CoalIterator& it, const ImageLoader::LinkContext& context)
 {
-	if ( it.image->inSharedCache() )
+	// an iterator that was never incremented has no symbol yet: there is no address to read for it
+	if ( (it.curIndex == 0) || it.image->inSharedCache() )
 		return;
 	uintptr_t address = it.image->getAddressCoalIterator(it, context);
 	if ( address != 0 )
