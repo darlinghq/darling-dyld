@@ -38,6 +38,7 @@
 #include <libkern/OSAtomic.h>
 #include <string_view>
 
+#include <algorithm>
 #include <atomic>
 
 #include "Tracing.h"
@@ -1021,6 +1022,82 @@ bool ImageLoader::EqualCString::equal(const char* s1, const char* s2) {
     return strcmp(s1, s2) == 0;
 }
 
+// For a weak symbol that no other image has. Some linkers leave 0 in the pointers to a weak definition of the image itself
+// and count on dyld to bind them (seen in libraries made with ld 1015.7). Only the images of the cache are known to hold the
+// right address already.
+static void bindOwnWeakDefinition(ImageLoader::CoalIterator& it, const ImageLoader::LinkContext& context)
+{
+	// an iterator that was never incremented has no symbol yet: there is no address to read for it
+	if ( (it.curIndex == 0) || it.image->inSharedCache() )
+		return;
+	uintptr_t address = it.image->getAddressCoalIterator(it, context);
+	if ( address != 0 )
+		it.image->updateUsesCoalIterator(it, address, it.image, (unsigned)it.imageIndex, context);
+}
+
+// The symbols of a weak binding table in the order of their names, which the traditional algorithm needs. Apple's linkers
+// mostly sort the table; lld does not, and neither did ld 1015.7.
+struct SortedCoalSymbols
+{
+	ImageLoader::CoalIterator*	symbols;	// NULL when the table is in order
+	size_t						count;
+	size_t						next;
+};
+
+static void sortCoalSymbols(ImageLoader::CoalIterator it, SortedCoalSymbols& sorted)
+{
+	const ImageLoader::CoalIterator start = it;
+	sorted.symbols = NULL;
+	sorted.count = sorted.next = 0;
+	bool inOrder = true;
+	const char* previous = "";
+	while ( !it.image->incrementCoalIterator(it) ) {
+		if ( strcmp(previous, it.symbolName) > 0 )
+			inOrder = false;
+		previous = it.symbolName;
+		++sorted.count;
+	}
+	if ( inOrder )
+		return;
+	// Not from malloc(): before libSystem runs, dyld's own pool gives at most DYLD_POOL_CHUNK_SIZE and halts for more.
+	vm_address_t memory = 0;
+	if ( vm_allocate(mach_task_self(), &memory, sorted.count * sizeof(ImageLoader::CoalIterator), VM_FLAGS_ANYWHERE) != KERN_SUCCESS )
+		dyld::throwf("no memory to sort %lu weak symbols", (unsigned long)sorted.count);
+	sorted.symbols = (ImageLoader::CoalIterator*)memory;
+	it = start;
+	for (size_t i=0; i < sorted.count; ++i) {
+		it.image->incrementCoalIterator(it);
+		sorted.symbols[i] = it;
+	}
+	std::sort(sorted.symbols, sorted.symbols + sorted.count, [](const ImageLoader::CoalIterator& a, const ImageLoader::CoalIterator& b) {
+		const int result = strcmp(a.symbolName, b.symbolName);
+		return result != 0 ? result < 0 : a.curIndex < b.curIndex;
+	});
+}
+
+static void freeCoalSymbols(SortedCoalSymbols& sorted)
+{
+	if ( sorted.symbols != NULL )
+		vm_deallocate(mach_task_self(), (vm_address_t)sorted.symbols, sorted.count * sizeof(ImageLoader::CoalIterator));
+	sorted.symbols = NULL;
+}
+
+// incrementCoalIterator() in the order of the names
+static bool nextCoalSymbol(ImageLoader::CoalIterator& it, SortedCoalSymbols& sorted)
+{
+	if ( sorted.symbols == NULL )
+		return it.image->incrementCoalIterator(it);
+	if ( it.done )
+		return false;
+	if ( sorted.next == sorted.count ) {
+		it.done = true;
+		it.symbolName = "~~~"; // sorts to end
+		return true;
+	}
+	it = sorted.symbols[sorted.next++];
+	return false;
+}
+
 void ImageLoader::weakBind(const LinkContext& context)
 {
 
@@ -1158,7 +1235,8 @@ void ImageLoader::weakBind(const LinkContext& context)
 						}
 					}
 				}
-				if ( (targetAddr != 0) && (coalIterator.image != targetImage) ) {
+				// an image's own definition: see bindOwnWeakDefinition()
+				if ( (targetAddr != 0) && ((coalIterator.image != targetImage) || !imageBeingFixedUpInCache) ) {
 					if ( coalIterator.image->inSharedCache() )
 						patcher.makeWriteable();
 					coalIterator.image->updateUsesCoalIterator(coalIterator, targetAddr, (ImageLoader*)targetImage, 0, context);
@@ -1190,9 +1268,11 @@ void ImageLoader::weakBind(const LinkContext& context)
 		// make symbol iterators for each
 		ImageLoader::CoalIterator iterators[count];
 		ImageLoader::CoalIterator* sortedIts[count];
+		SortedCoalSymbols sortedSymbols[count];
 		for(int i=0; i < count; ++i) {
 			imagesNeedingCoalescing[i]->initializeCoalIterator(iterators[i], i, imageIndexes[i]);
 			sortedIts[i] = &iterators[i];
+			sortCoalSymbols(iterators[i], sortedSymbols[i]);
 			if ( context.verboseWeakBind )
 				dyld::log("dyld: weak bind load order %d/%d for %s\n", i, count, imagesNeedingCoalescing[i]->getIndexedPath(imageIndexes[i]));
 		}
@@ -1200,12 +1280,17 @@ void ImageLoader::weakBind(const LinkContext& context)
 		// walk all symbols keeping iterators in sync by 
 		// only ever incrementing the iterator with the lowest symbol 
 		int doneCount = 0;
+		// the symbol that was bound last, and to what
+		const char* processedSymbol = "";
+		ImageLoader* processedImage = NULL;
+		unsigned processedImageIndex = 0;
+		uintptr_t processedAddr = 0;
 		while ( doneCount != count ) {
 			//for(int i=0; i < count; ++i)
 			//	dyld::log("sym[%d]=%s ", sortedIts[i]->loadOrder, sortedIts[i]->symbolName);
 			//dyld::log("\n");
 			// increment iterator with lowest symbol
-			if ( sortedIts[0]->image->incrementCoalIterator(*sortedIts[0]) )
+			if ( nextCoalSymbol(*sortedIts[0], sortedSymbols[sortedIts[0] - iterators]) )
 				++doneCount; 
 			// re-sort iterators
 			for(int i=1; i < count; ++i) {
@@ -1221,6 +1306,16 @@ void ImageLoader::weakBind(const LinkContext& context)
 				if ( result < 0 )
 					break;
 			}
+			const bool alreadyBound = sortedIts[0]->image->weakSymbolsBound((unsigned)sortedIts[0]->imageIndex);
+			if ( !sortedIts[0]->done && (strcmp(sortedIts[0]->symbolName, processedSymbol) == 0) ) {
+				// The symbol was just processed: its other images come here for it once more, and an image can have it twice in
+				// its table.
+				if ( (processedAddr != 0) && !alreadyBound && !sortedIts[0]->image->inSharedCache() )
+					sortedIts[0]->image->updateUsesCoalIterator(*sortedIts[0], processedAddr, processedImage, processedImageIndex, context);
+				sortedIts[0]->symbolMatches = false;
+			}
+			else if ( !sortedIts[0]->symbolMatches && !sortedIts[0]->done && !alreadyBound )
+				bindOwnWeakDefinition(*sortedIts[0], context);
 			// process all matching symbols just before incrementing the lowest one that matches
 			if ( sortedIts[0]->symbolMatches && !sortedIts[0]->done ) {
 				const char* nameToCoalesce = sortedIts[0]->symbolName;
@@ -1252,6 +1347,10 @@ void ImageLoader::weakBind(const LinkContext& context)
 						}
 					}
 				}
+				processedSymbol = nameToCoalesce;
+				processedImage = targetImage;
+				processedImageIndex = targetImageIndex;
+				processedAddr = targetAddr;
 				// tell each to bind to this symbol (unless already bound)
 				if ( targetAddr != 0 ) {
 					if ( context.verboseWeakBind ) {
@@ -1314,6 +1413,9 @@ void ImageLoader::weakBind(const LinkContext& context)
 			}
 #endif
 		}
+
+		for(int i=0; i < count; ++i)
+			freeCoalSymbols(sortedSymbols[i]);
 
 		// mark all as having all weak symbols bound
 		for(int i=0; i < count; ++i) {
@@ -1407,7 +1509,8 @@ void ImageLoader::weakBindOld(const LinkContext& context)
 						}
 					}
 				}
-				if ( (targetAddr != 0) && (coalIterator.image != targetImage) ) {
+				// an image's own definition: see bindOwnWeakDefinition()
+				if ( (targetAddr != 0) && ((coalIterator.image != targetImage) || !imageBeingFixedUpInCache) ) {
 					if ( coalIterator.image->inSharedCache() )
 						patcher.makeWriteable();
 					coalIterator.image->updateUsesCoalIterator(coalIterator, targetAddr, (ImageLoader*)targetImage, 0, context);
@@ -1424,9 +1527,11 @@ void ImageLoader::weakBindOld(const LinkContext& context)
 		// make symbol iterators for each
 		ImageLoader::CoalIterator iterators[count];
 		ImageLoader::CoalIterator* sortedIts[count];
+		SortedCoalSymbols sortedSymbols[count];
 		for(int i=0; i < count; ++i) {
 			imagesNeedingCoalescing[i]->initializeCoalIterator(iterators[i], i, imageIndexes[i]);
 			sortedIts[i] = &iterators[i];
+			sortCoalSymbols(iterators[i], sortedSymbols[i]);
 			if ( context.verboseWeakBind )
 				dyld::log("dyld: weak bind load order %d/%d for %s\n", i, count, imagesNeedingCoalescing[i]->getIndexedPath(imageIndexes[i]));
 		}
@@ -1434,12 +1539,17 @@ void ImageLoader::weakBindOld(const LinkContext& context)
 		// walk all symbols keeping iterators in sync by
 		// only ever incrementing the iterator with the lowest symbol
 		int doneCount = 0;
+		// the symbol that was bound last, and to what
+		const char* processedSymbol = "";
+		ImageLoader* processedImage = NULL;
+		unsigned processedImageIndex = 0;
+		uintptr_t processedAddr = 0;
 		while ( doneCount != count ) {
 			//for(int i=0; i < count; ++i)
 			//	dyld::log("sym[%d]=%s ", sortedIts[i]->loadOrder, sortedIts[i]->symbolName);
 			//dyld::log("\n");
 			// increment iterator with lowest symbol
-			if ( sortedIts[0]->image->incrementCoalIterator(*sortedIts[0]) )
+			if ( nextCoalSymbol(*sortedIts[0], sortedSymbols[sortedIts[0] - iterators]) )
 				++doneCount;
 			// re-sort iterators
 			for(int i=1; i < count; ++i) {
@@ -1455,6 +1565,16 @@ void ImageLoader::weakBindOld(const LinkContext& context)
 				if ( result < 0 )
 					break;
 			}
+			const bool alreadyBound = sortedIts[0]->image->weakSymbolsBound((unsigned)sortedIts[0]->imageIndex);
+			if ( !sortedIts[0]->done && (strcmp(sortedIts[0]->symbolName, processedSymbol) == 0) ) {
+				// The symbol was just processed: its other images come here for it once more, and an image can have it twice in
+				// its table.
+				if ( (processedAddr != 0) && !alreadyBound && !sortedIts[0]->image->inSharedCache() )
+					sortedIts[0]->image->updateUsesCoalIterator(*sortedIts[0], processedAddr, processedImage, processedImageIndex, context);
+				sortedIts[0]->symbolMatches = false;
+			}
+			else if ( !sortedIts[0]->symbolMatches && !sortedIts[0]->done && !alreadyBound )
+				bindOwnWeakDefinition(*sortedIts[0], context);
 			// process all matching symbols just before incrementing the lowest one that matches
 			if ( sortedIts[0]->symbolMatches && !sortedIts[0]->done ) {
 				const char* nameToCoalesce = sortedIts[0]->symbolName;
@@ -1486,6 +1606,10 @@ void ImageLoader::weakBindOld(const LinkContext& context)
 						}
 					}
 				}
+				processedSymbol = nameToCoalesce;
+				processedImage = targetImage;
+				processedImageIndex = targetImageIndex;
+				processedAddr = targetAddr;
 				// tell each to bind to this symbol (unless already bound)
 				if ( targetAddr != 0 ) {
 					if ( context.verboseWeakBind ) {
@@ -1541,6 +1665,9 @@ void ImageLoader::weakBindOld(const LinkContext& context)
 			}
 #endif
 		}
+
+		for(int i=0; i < count; ++i)
+			freeCoalSymbols(sortedSymbols[i]);
 
 		// mark all as having all weak symbols bound
 		for(int i=0; i < count; ++i) {
