@@ -2735,19 +2735,19 @@ bool ImageLoaderMachO::reserveAddressRange(uintptr_t start, size_t length)
 // (dyldMeasureHostPageSize) and not read from vm_page_size or host_page_size(): in a ppc guest on a 16K host vm_page_size reads
 // 4096, so the gate saw every 4K-granular segment as aligned and the whole fix never ran. A success is cached for the process;
 // a failure is not (a later image retries) and is logged once, with the new path left off so the original mmap reports.
-static uint64_t hostPageSizeForMapping(int fd, uint64_t fileLen, const ImageLoader::LinkContext& context, const char* path)
+static uint64_t hostPageSizeForMapping(int fd, const ImageLoader::LinkContext& context, const char* path)
 {
 	static uint64_t sSize = 0;
 	static unsigned sProbes = 0;
 	static bool sLoggedFailure = false;
 	if ( sSize == 0 ) {
 		int reason = 0;
-		sSize = dyldMeasureHostPageSize(fd, fileLen, &xmmap, &sProbes, &reason);
+		sSize = dyldMeasureHostPageSize(fd, &xmmap, &sProbes, &reason);
 		if ( (sSize == 0) && !sLoggedFailure ) {
 			sLoggedFailure = true;
 			dyld::log("dyld: cannot measure the host page size for %s after %u mmap() offset probes (%s); "
 					  "segments that are not host-page-aligned will fail to map\n", path, sProbes,
-					  (reason == 0) ? "file too short to tell" : (reason == EINVAL) ? "every offset up to 256 KiB refused" : strerror(reason));
+					  (reason == EINVAL) ? "every offset up to 256 KiB refused" : strerror(reason));
 		}
 	}
 	if ( context.verboseMapping && (sSize != 0) )
@@ -2827,7 +2827,7 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 			seg.prot = segmentProtection(i);
 			return seg;
 		};
-		hostPageSize = hostPageSizeForMapping(fd, fileLen, context, getPath());
+		hostPageSize = hostPageSizeForMapping(fd, context, getPath());
 		if ( hostPageSize != 0 ) {
 			// test the alignment over the segments themselves; dyld's allocator never frees, so build the array only when the gate fires
 			bool needed = false;
