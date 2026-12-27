@@ -22,10 +22,14 @@ mkdir -p "$D/a" "$D/b"
 cp "$D/normal" "$D/setuid" && chmod u+s "$D/setuid"
 cp "$D/normal" "$D/setgid" && chmod g+s "$D/setgid"
 "$CC" "$@" -Wl,-sectcreate,__RESTRICT,__restrict,/dev/null -o "$D/restrict" "$src" "$D/a/libwhich.dylib"
+for p in loader executable; do
+	"$CC" "$@" -dynamiclib -DWHICH_LIB="\"$p\"" -install_name "@${p}_path/lib$p.dylib" -o "$D/lib$p.dylib" "$src"
+	"$CC" "$@" -Wl,-sectcreate,__RESTRICT,__restrict,/dev/null -o "$D/$p" "$src" "$D/lib$p.dylib"
+done
 
 status=0
 check() {   # program, expected output
-	got=$(DYLD_INSERT_LIBRARIES="$D/libinserted.dylib" DYLD_LIBRARY_PATH="$D/b" "$D/$1" $3 2>&1) || got="$got
+	got=$(DYLD_INSERT_LIBRARIES="$D/libinserted.dylib" DYLD_LIBRARY_PATH="$D/b" "$D/$1" ${3:-} 2>&1) || got="$got
 exit $?"
 	if [ "$got" = "$2" ]; then
 		echo "ok $1${3:+ then normal}"
@@ -41,4 +45,12 @@ for p in setuid setgid restrict; do
 	check "$p" "parent: library=a dyld_vars=0
 program: library=a dyld_vars=0" "$D/normal"
 done
+# of the @ paths, macOS 26 lets a restricted program use only @loader_path
+check loader "program: library=loader dyld_vars=0"
+if got=$("$D/executable" 2>&1) || ! echo "$got" | grep -Eq 'unsafe use of @executable_path|does not allow @ path'; then
+	echo "FAIL executable: expected a refusal of @executable_path, got:"; echo "$got"
+	status=1
+else
+	echo "ok executable"
+fi
 exit $status
