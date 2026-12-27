@@ -62,6 +62,10 @@ extern "C" void __darling_maxprot_record(unsigned long addr, unsigned long len, 
 #endif
 
 #include "ImageLoaderMachO.h"
+#if DARLING && __arm64__
+#include "dyld_tsd_rewrite.h"
+extern "C" unsigned long sys_thread_get_native_tsd_slot_offset(void);
+#endif
 #include "HostPageMapping.h"
 #if __ppc__
 #include "dyld2ppc.h"
@@ -2961,6 +2965,10 @@ void ImageLoaderMachO::mapSegments(int fd, uint64_t offsetInFat, uint64_t lenInF
 	this->setSlide(slide);
 
 #ifdef DARLING
+#if __arm64__
+	// before sealing, which makes code unchangeable
+	this->darlingRewriteTSDReads(hostPageSize != 0 ? (uintptr_t)hostPageSize : dyld_page_size);
+#endif
 	if ( dyld::darlingSealImages() )
 		this->darlingSealSegments();
 #endif
@@ -3098,6 +3106,57 @@ void ImageLoaderMachO::segProtect(unsigned int segIndex, const ImageLoader::Link
 			(protection & PROT_READ) ? 'r' : '.',  (protection & PROT_WRITE) ? 'w' : '.',  (protection & PROT_EXEC) ? 'x' : '.' );
 	}
 }	
+
+#if DARLING && __arm64__
+// mldr rewrites these reads only in the main executable and dyld; Linux keeps
+// TPIDRRO_EL0 at zero (see dyld_tsd_rewrite.h). Pages without a hit are only read.
+// Images loaded from memory (NSCreateObjectFileImageFromMemory) are not covered.
+void ImageLoaderMachO::darlingRewriteTSDReads(uintptr_t pageSize)
+{
+	const unsigned long slot = sys_thread_get_native_tsd_slot_offset();
+	if ( (machHeader()->cputype != CPU_TYPE_ARM64) || !dyld_tsd_slot_offset_valid(slot) )
+		return;
+	for (unsigned int i = 0, e = segmentCount(); i < e; ++i) {
+		if ( !segExecutable(i) || !segReadable(i) )
+			continue;
+		const struct macho_segment_command* seg = segLoadCommand(i);
+		const struct macho_section* const sectionsStart = (struct macho_section*)((char*)seg + sizeof(struct macho_segment_command));
+		const struct macho_section* const sectionsEnd = &sectionsStart[seg->nsects];
+		for (const struct macho_section* sect = sectionsStart; sect < sectionsEnd; ++sect) {
+			// only what is marked as instructions, so that data which looks like a pair stays
+			if ( !(sect->flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) )
+				continue;
+			const uint64_t offset = sect->addr - seg->vmaddr;
+			if ( (sect->addr < seg->vmaddr) || (offset >= seg->filesize) || (sect->addr & 3) )
+				continue;
+			// a section can run past the file-backed part of its segment
+			const uint64_t size = (sect->size < seg->filesize - offset) ? sect->size : seg->filesize - offset;
+			uint32_t* insn = (uint32_t*)(sect->addr + fSlide);
+			uint32_t* const end = insn + size / sizeof(uint32_t);
+			for (; insn + 1 < end; ++insn) {
+				uint32_t dest;
+				if ( !dyld_tsd_read_pair(insn[0], insn[1], &dest) )
+					continue;
+				// one host page, or two when the pair crosses a border
+				const uintptr_t page = (uintptr_t)insn & -pageSize;
+				const size_t length = (((uintptr_t)(insn + 2) + pageSize - 1) & -pageSize) - page;
+				// segments can share a host page: restore the union of their protections
+				int protection = 0;
+				for (unsigned int j = 0; j < e; ++j) {
+					if ( (segActualLoadAddress(j) < page + length) && (segActualLoadAddress(j) + segSize(j) > page) )
+						protection |= protectionForSegIndex(this, j);
+				}
+				if ( ::mprotect((void*)page, length, PROT_READ | PROT_WRITE) != 0 )
+					dyld::throwf("cannot make TSD read at %p writable, errno=%d, in %s", insn, errno, this->getPath());
+				dyld_tsd_patch_pair(insn, dest, slot);
+				sys_icache_invalidate(insn, 2 * sizeof(uint32_t));
+				if ( ::mprotect((void*)page, length, protection) != 0 )
+					dyld::throwf("cannot restore protection after TSD rewrite at %p, errno=%d, in %s", insn, errno, this->getPath());
+			}
+		}
+	}
+}
+#endif
 
 #if TEXT_RELOC_SUPPORT
 void ImageLoaderMachO::segMakeWritable(unsigned int segIndex, const ImageLoader::LinkContext& context)

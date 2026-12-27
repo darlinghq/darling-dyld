@@ -10,6 +10,7 @@
  * instruction when it is set, trap through the private UDF when it is not, and
  * leave the condition flags alone. The CPU number veneers are run the same
  * way: they return the rseq CPU number zero-extended in the read's register.
+ * The in-place pair rewrite of disk images is checked word for word.
  *
  * cc -I dyld3/shared-cache tests/tsd-rewrite.c -o t && ./t
  */
@@ -221,8 +222,34 @@ static void test_cpu_veneer(void)
     }
 }
 
+static void test_pair(void)
+{
+    uint32_t d = 99;
+    /* words the LLVM assembler produces */
+    CHECK(dyld_tsd_read_pair(0xD53BD068u, 0x927DF108u, &d) && d == 8);    /* mrs x8; and x8, x8, #~7 */
+    CHECK(dyld_tsd_read_pair(0xD53BD063u, 0x927DF065u, &d) && d == 5);    /* mrs x3; and x5, x3, #~7 */
+    int ok = 1;
+    for (uint32_t t = 0; t < 32; t++)
+        for (uint32_t r = 0; r < 32; r++)
+            ok &= dyld_tsd_read_pair(DYLD_A64_MRS_TPIDRRO_EL0 | t, DYLD_A64_AND_X_CLEAR_LOW3 | (t << 5) | r, &d)
+                  == (t != 31 && r != 31);
+    CHECK(ok);
+    CHECK(!dyld_tsd_read_pair(DYLD_A64_MRS_TPIDR_EL0 | 8, 0x927DF108u, &d));   /* CPU number register */
+    CHECK(!dyld_tsd_read_pair(0xD53BD068u, 0x927DF129u, &d));                  /* and x9, x9, #~7 */
+    CHECK(!dyld_tsd_read_pair(0xD53BD068u, 0x92400908u, &d));                  /* and x8, x8, #7 */
+    CHECK(!dyld_tsd_read_pair(0xD53BD068u, 0x121D7108u, &d));                  /* and w8, w8, #~7 */
+    CHECK(!dyld_tsd_read_pair(0xD53BD068u, DYLD_A64_NOP, &d));                 /* lone read */
+
+    uint32_t pair[2] = { 0xD53BD063u, 0x927DF065u };
+    dyld_tsd_patch_pair(pair, 5, 32760);
+    CHECK(pair[0] == 0xD53BD043u);              /* mrs x3, TPIDR_EL0 */
+    CHECK(pair[1] == 0xF97FFC65u);              /* ldr x5, [x3, #32760] */
+    CHECK(!dyld_tsd_read_pair(pair[0], pair[1], &d));
+}
+
 int main(void)
 {
+    test_pair();
     test_encodings();
     test_branch();
     test_veneer();
