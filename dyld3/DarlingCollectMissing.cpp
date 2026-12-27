@@ -13,6 +13,7 @@ namespace dyld {
 // Design (DARLING_DYLD_COLLECT_MISSING):
 //  - One line per (referring image, symbol), TAB separated, appended to the file as it is found, so an abort or a crash
 //    leaves a complete file: referrer, symbol, expected library, ordinal, strong|weak, lazy|nonlazy|chained, zero|trap|guard, slot, pid.
+//    A library that cannot be loaded has a line too: referrer, "(library)", its path, ordinal, strong|weak, -, absent|unusable, -, pid.
 //    The pid attributes lines when children inherit the variable; a relative path resolves against the cwd at each write.
 //    Ordinals are signed as in the bind opcodes: 0 self, -1 main executable, -2 flat lookup, -3 weak lookup. The expected-library
 //    column is the install name as the image records it (so it may start with @), the referrer falls back to the path.
@@ -112,7 +113,7 @@ static uint32_t mapInsert(KeyMap& map, const char* key, uint32_t value, bool& fo
 	return value;
 }
 
-static KeyMap sLines;		// "referrer TAB symbol"
+static KeyMap sLines;		// "referrer TAB symbol" or "referrer TAB library path"
 static KeyMap sThunkMap;	// symbol
 static KeyMap sGuardMap;	// symbol
 
@@ -365,6 +366,45 @@ bool collectMissingEnabled()
 	return sOutputPath != nullptr;
 }
 
+// one line per referrer and name
+static bool alreadyRecorded(const char* referrer, const char* name)
+{
+	char* key = (char*)malloc(strlen(referrer) + strlen(name) + 2);
+	if ( key == nullptr )
+		dyld::halt("DARLING_DYLD_COLLECT_MISSING: out of memory");
+	size_t k = appendStr(key, 0, referrer);
+	key[k++] = '\t';
+	k = appendStr(key, k, name);
+	key[k] = '\0';
+	bool found;
+	mapInsert(sLines, key, 0, found);
+	free(key);
+	return found;
+}
+
+void collectMissingLibrary(const char* referrer, const char* library, long ordinal, bool weak, bool notFound)
+{
+	if ( sOutputPath == nullptr )
+		return;
+	makeRegions();
+	if ( alreadyRecorded(referrer, library) )
+		return;
+	char* line = (char*)malloc(strlen(referrer) + strlen(library) + 128);
+	if ( line == nullptr )
+		dyld::halt("DARLING_DYLD_COLLECT_MISSING: out of memory");
+	size_t n = appendStr(line, 0, referrer);
+	n = appendStr(line, n, "\t(library)\t");
+	n = appendStr(line, n, library);
+	line[n++] = '\t';
+	n = appendDec(line, n, (uint64_t)ordinal);
+	n = appendStr(line, n, weak ? "\tweak\t-\t" : "\tstrong\t-\t");
+	n = appendStr(line, n, notFound ? "absent\t-\t" : "unusable\t-\t");
+	n = appendDec(line, n, (uint64_t)getpid());
+	line[n++] = '\n';
+	writeLine(line, n);
+	free(line);
+}
+
 uintptr_t collectMissingBind(const MissingImport& import)
 {
 	if ( sOutputPath == nullptr )
@@ -379,19 +419,7 @@ uintptr_t collectMissingBind(const MissingImport& import)
 		address = data ? newGuard(import) : newThunk(import);
 		slot = data ? (size_t)(address - (uintptr_t)sGuards) / kGuardStride : (size_t)(address - (uintptr_t)sThunks) / kStride - 1;
 	}
-	// one line per referrer and symbol
-	const size_t keyBytes = strlen(import.referrer) + strlen(import.symbol) + 2;
-	char* key = (char*)malloc(keyBytes);
-	if ( key == nullptr )
-		dyld::halt("DARLING_DYLD_COLLECT_MISSING: out of memory");
-	size_t k = appendStr(key, 0, import.referrer);
-	key[k++] = '\t';
-	k = appendStr(key, k, import.symbol);
-	key[k] = '\0';
-	bool found;
-	mapInsert(sLines, key, 0, found);
-	free(key);
-	if ( found )
+	if ( alreadyRecorded(import.referrer, import.symbol) )
 		return address;
 	const size_t lineBytes = strlen(import.referrer) + strlen(import.symbol) + strlen(import.expectedIn) + 128;
 	char* line = (char*)malloc(lineBytes);

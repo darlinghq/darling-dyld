@@ -44,6 +44,9 @@
 #include "Tracing.h"
 
 #include "ImageLoader.h"
+#ifdef DARLING
+#include "DarlingCollectMissing.h"
+#endif
 #include "TrieWalkInline.h"
 
 
@@ -809,7 +812,17 @@ void ImageLoader::recursiveLoadLibraries(const LinkContext& context, bool prefli
 			catch (const char* msg) {
 				//if ( context.verbosePrebinding )
 				//	fprintf(stderr, "dyld: exception during processing for %s referencing %s\n", this->getPath(), dependentLib->getPath());		
-				if ( requiredLibInfo.required ) {
+				bool required = requiredLibInfo.required;
+#ifdef DARLING
+				// DARLING_DYLD_COLLECT_MISSING: record the library and go on as if it were a weak one. A preflight must still
+				// answer no, and a required library of the wrong version was loaded: treating it as absent would list all its symbols.
+				const char* referrer = dyld3::darling::collectMissingEnabled() ? this->collectMissingReferrer() : NULL;
+				if ( (referrer != NULL) && !preflightOnly && (!required || (strstr(msg, "Incompatible library version") == NULL)) ) {
+					dyld3::darling::collectMissingLibrary(referrer, requiredLibInfo.name, i + 1, !required, strstr(msg, "image not found") != NULL);
+					required = false;
+				}
+#endif
+				if ( required ) {
 					fState = dyld_image_state_mapped;
 					// record values for possible use by CrashReporter or Finder
 					if ( strstr(msg, "Incompatible library version") != NULL )

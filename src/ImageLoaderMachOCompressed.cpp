@@ -696,12 +696,15 @@ const char* ImageLoaderMachOCompressed::importedSymbolName(const Symbol* symbol)
 // and non-lazy opcode binds); chained fixups and the other callers of resolve() leave it unknown.
 static dyld3::darling::BindKind sBindKind = dyld3::darling::BindKind::Unknown;
 
+const char* ImageLoaderMachOCompressed::collectMissingReferrer() const
+{
+	const char* name = this->getInstallPath();
+	return ((name == NULL) || (name[0] == '\0') || (name[0] == '@')) ? this->getPath() : name;
+}
+
 static uintptr_t darlingCollectMissing(const ImageLoader* referrer, const char* symbolName, const char* expectedIn, long ordinal, bool weak)
 {
-	const char* referrerName = referrer->getInstallPath();
-	if ( (referrerName == NULL) || (referrerName[0] == '\0') || (referrerName[0] == '@') )
-		referrerName = referrer->getPath();
-	return dyld3::darling::collectMissingBind({ referrerName, symbolName, expectedIn, ordinal, weak, sBindKind });
+	return dyld3::darling::collectMissingBind({ referrer->collectMissingReferrer(), symbolName, expectedIn, ordinal, weak, sBindKind });
 }
 #endif
 
@@ -923,6 +926,13 @@ uintptr_t ImageLoaderMachOCompressed::resolve(const LinkContext& context, const 
 				libraryOrdinal, libraryCount(), symbolName, this->getPath());
 		}
 		if ( *targetImage == NULL ) {
+#ifdef DARLING
+			if ( dyld3::darling::collectMissingEnabled() ) {
+				const char* depPath = libPath((unsigned int)libraryOrdinal-1);
+				symbolAddress = darlingCollectMissing(this, symbolName, (depPath != NULL) ? depPath : "unknown", libraryOrdinal, weak_import);
+			}
+			else
+#endif
 			if ( weak_import ) {
 				// if target library not loaded and reference is weak or library is weak return 0
 				symbolAddress = 0;

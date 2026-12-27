@@ -73,6 +73,9 @@ public:
 	virtual	void						updateUsesCoalIterator(CoalIterator&, uintptr_t newAddr, ImageLoader* target, unsigned targetIndex, const LinkContext& context);
 	virtual void						registerInterposing(const LinkContext& context);
 	virtual bool						usesChainedFixups() const;
+#ifdef DARLING
+	virtual const char*					collectMissingReferrer() const;
+#endif
 	virtual void						setReadOnlyDataWritable(bool writable) const;
 
 protected:
