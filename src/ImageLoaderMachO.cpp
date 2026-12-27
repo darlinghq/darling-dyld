@@ -1724,7 +1724,7 @@ void ImageLoaderMachO::makeTextSegmentWritable(const LinkContext& context, bool 
 			else {
 			#if !__i386__ && !__x86_64__
 				// some processors require range to be invalidated before it is made executable
-				sys_icache_invalidate((void*)segActualLoadAddress(i), segSize(textSegmentIndex));
+				sys_icache_invalidate((void*)segActualLoadAddress(i), segSize(i));
 			#endif
 				segProtect(i, context);
 			}

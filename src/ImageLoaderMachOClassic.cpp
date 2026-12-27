@@ -56,6 +56,9 @@
 #endif
 
 #include "ImageLoaderMachOClassic.h"
+#if __ppc__
+#include "PowerPCRelocation.h"
+#endif
 
 // in dyldStartup.s
 extern "C" void stub_binding_helper_i386_old();
@@ -782,6 +785,22 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 							if ( context.verboseRebase )
 								dyld::log("dyld: rebase: %s:*0x%08lX += 0x%08lX\n", this->getShortName(), rebaseAddr, slide);
 							break;
+			#if __ppc__
+						case PPC_RELOC_HI16:
+						case PPC_RELOC_LO16:
+						case PPC_RELOC_HA16:
+						case PPC_RELOC_LO14:
+							rebaseAddr = reloc->r_address + relocBase;
+							if ( ! this->containsAddress((void*)rebaseAddr) )
+								dyld::throwf("local reloc %p not in mapped image\n", (void*)rebaseAddr);
+							if ( (reloc+1 == relocsEnd) || ((reloc[1].r_address & R_SCATTERED) != 0) || (reloc[1].r_type != PPC_RELOC_PAIR) )
+								dyld::throwMessage("local relocation without its pair");
+							*((uint32_t*)rebaseAddr) = dyldSlidePowerPCHalf(*((uint32_t*)rebaseAddr), reloc->r_type, reloc[1].r_address, slide);
+							if ( context.verboseRebase )
+								dyld::log("dyld: rebase: %s:half in 0x%08lX += 0x%08lX\n", this->getShortName(), rebaseAddr, slide);
+							++reloc;
+							break;
+			#endif
 						default:
 							dyld::throwMessage("unknown local relocation type");
 					}
@@ -808,15 +827,28 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 							break;
 			#elif __ppc__
 						case PPC_RELOC_PB_LA_PTR:
-							// do nothing
+							// do nothing: resetPreboundLazyPointers() sets the lazy pointer
 							break;
+						case PPC_RELOC_HI16:
+						case PPC_RELOC_LO16:
+						case PPC_RELOC_HA16:
+						case PPC_RELOC_LO14:
+						{
+							// the scattered form is for an address outside of its section; its PAIR is scattered as well
+							const struct scattered_relocation_info* pair = sreloc + 1;
+							if ( ! this->containsAddress((void*)locationToFix) )
+								dyld::throwf("local scattered reloc %p not in mapped image\n", locationToFix);
+							if ( (reloc+1 == relocsEnd) || !pair->r_scattered || (pair->r_type != PPC_RELOC_PAIR) )
+								dyld::throwMessage("local scattered relocation without its pair");
+							*((uint32_t*)locationToFix) = dyldSlidePowerPCHalf(*((uint32_t*)locationToFix), sreloc->r_type, pair->r_address, slide);
+							if ( context.verboseRebase )
+								dyld::log("dyld: rebase: %s:half in 0x%08lX += 0x%08lX\n", this->getShortName(), (uintptr_t)locationToFix, slide);
+							++reloc;
+							break;
+						}
 			#elif __arm__
 						case ARM_RELOC_PB_LA_PTR:
 							// do nothing
-							break;
-			#elif __ppc__
-						case PPC_RELOC_PB_LA_PTR:
-							// do nothing: resetPreboundLazyPointers() sets the lazy pointer
 							break;
 			#endif
 						default:
