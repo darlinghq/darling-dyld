@@ -17,7 +17,10 @@ SOURCE = 'dyld3/DarlingCollectMissing.cpp'.freeze
 # What each probe changes and why the checks have to notice.
 PROBES = [
   ['a weak import gets a thunk like a strong one', "\tif ( !import.weak ) {\n\t\tconst bool data", "\tif ( true ) {\n\t\tconst bool data"],
-  ['no deduplication of lines', "\tmapInsert(sLines, key, 0, found);\n\tfree(key);\n\tif ( found )", "\tmapInsert(sLines, key, 0, found);\n\tfree(key);\n\tif ( false )"],
+  ['no deduplication of lines', "\tfree(key);\n\treturn found;", "\tfree(key);\n\treturn false;"],
+  ['an unusable library is called absent', 'notFound ?', 'true ?'],
+  ['a weak library is called strong', 'weak ? "\tweak', 'false ? "\tweak'],
+  ['every library has ordinal 0', 'appendDec(line, n, (uint64_t)ordinal)', 'appendDec(line, n, 0)'],
   ['every thunk loads slot 0', '0xD2800000u | (slot << 5)', '0xD2800000u'],
   ['the thunk region stays writable and executable', 'PROT_READ | PROT_EXEC', 'PROT_READ | PROT_WRITE | PROT_EXEC'],
   ['the guard region is readable', 'mmap(nullptr, kGuardRegionBytes, PROT_NONE,', 'mmap(nullptr, kGuardRegionBytes, PROT_READ | PROT_WRITE,'],

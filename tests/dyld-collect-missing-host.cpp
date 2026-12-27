@@ -264,6 +264,18 @@ int main(int argc, char** argv)
 	CHECK(hasLine("/app/Test\t_flatImport\tflat\t-2\tstrong\tchained\ttrap\tT5"), "ordinal -2 (flat lookup) keeps its sign");
 	CHECK(hasLine("/app/Test\t_selfImport\t/app/Test\t0\tstrong\tchained\ttrap\tT6"), "ordinal 0 (self) is 0");
 
+	// 7b. whole libraries
+	const size_t before = readLines(out).size();
+	collectMissingLibrary(app, "/usr/lib/libabsent.dylib", 12, false, true);
+	collectMissingLibrary(app, "/usr/lib/libabsent.dylib", 12, false, true);
+	collectMissingLibrary("/usr/lib/libother.dylib", "/usr/lib/libabsent.dylib", 1, true, true);
+	collectMissingLibrary(app, "/usr/lib/libbroken.dylib", 13, false, false);
+	lines = readLines(out);
+	CHECK(lines.size() == before + 3, "one line per referrer and library");
+	CHECK(hasLine("/app/Test\t(library)\t/usr/lib/libabsent.dylib\t12\tstrong\t-\tabsent\t-"), "an absent library");
+	CHECK(hasLine("/usr/lib/libother.dylib\t(library)\t/usr/lib/libabsent.dylib\t1\tweak\t-\tabsent\t-"), "the same library, weak for another referrer");
+	CHECK(hasLine("/app/Test\t(library)\t/usr/lib/libbroken.dylib\t13\tstrong\t-\tunusable\t-"), "a library that is there but unusable");
+
 	// 8. guards: one slot per symbol, each its own, the same symbol from another referrer shares it
 	uintptr_t g1 = collectMissingBind({ app, "_kMissingData2", lib, 2, false, BindKind::NonLazy });
 	uintptr_t g2 = collectMissingBind({ app, "_kMissingData3", lib, 2, false, BindKind::NonLazy });

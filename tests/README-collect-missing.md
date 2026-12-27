@@ -6,6 +6,13 @@ instead of aborting at the first one. Functions bind to a per-symbol thunk that 
 called: <name>"; names that look like data (by the Swift endings we know, else by a guess) bind to a slot of a region with no access, so a read faults. It also binds all lazy
 pointers at link, else a missing lazy import would only show when called. Unset, nothing differs.
 
+A library that cannot be loaded is recorded too, and the launch goes on even when it is a required one: referrer, `(library)`,
+library path, ordinal, `strong` (required) or `weak`, `-`, `absent` (`unusable` if a file was found but not accepted), `-`,
+pid. Its symbols then get lines of their own. What only that library would have loaded is not seen. A class whose superclass is in a
+missing library still faults when libobjc reads it. A required library that is there in a too old version still ends the launch, and
+`dlopen_preflight` still answers no. An image in the old format without compressed link information (built for 10.5 or
+earlier) is not covered by this mode: a missing library or symbol of its own ends the launch.
+
 The `#` line of each process gives the bases of the two regions: `# process pid=N regions thunk=0x.. guard=0x.. stride=16
 guard-stride=256`. `stride` is the size of a thunk. A guard slot is `guard-stride` bytes with the symbol bound at its middle,
 so the slot of a fault is `(address - guard) / guard-stride`, and the `G<n>` line with that number and pid names the symbol.
@@ -33,8 +40,13 @@ none of the four), `collect-missing-plugin.c` (a bundle). Build with the Darling
 - `collect-missing-flat`: the same object linked `-flat_namespace`
 - `collect-missing-host`: guest.c built with `-DHOST_FULL` and `-Wl,-export_dynamic` (only to link the bundle)
 - `collect-missing-plugin.bundle`: `-bundle -bundle_loader collect-missing-host`
+- `libcollectabsent.dylib` from `collect-missing-absent.c` and, with `-DWEAK`, `libcollectabsentweak.dylib`, install names
+  `@executable_path/<name>`: only to link the next two
+- `collect-missing-nolib` from `collect-missing-nolib.c`, with the second library as `-weak_library`;
+  `collect-missing-nolib-chained` the same with `-fixup_chains`
+- `collect-missing-nolib.bundle`: the same source with `-DBUNDLE -bundle` and the first library only
 
-Put the program, the flat program, the bundle and the stub library in one directory D, then inside the guest:
+Put the programs, the bundles and the stub library, but neither `libcollectabsent*.dylib`, in one directory D, then inside the guest:
 
     tests/collect-missing-check.sh D tests/collect-missing-guest.expected
 

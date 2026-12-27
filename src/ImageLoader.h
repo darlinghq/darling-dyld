@@ -421,6 +421,10 @@ public:
 
 										// get path this image is intended to be placed on disk or NULL if no preferred install location
 	virtual const char*					getInstallPath() const = 0;
+#ifdef DARLING
+	// the referrer name in the records of DARLING_DYLD_COLLECT_MISSING; NULL for an image that cannot go on past a missing symbol
+	virtual const char*					collectMissingReferrer() const { return NULL; }
+#endif
 
 										// image was loaded with NSADDIMAGE_OPTION_MATCH_FILENAME_BY_INSTALLNAME and all clients are looking for install path
 	bool								matchInstallPath() const;
