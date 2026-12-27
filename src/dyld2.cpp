@@ -278,6 +278,16 @@ static bool darlingHasTrueEntitlement(const char* key)
 	return result;
 }
 
+// Whether Darling's configuration enforces code signing or seals images. For
+// the simulator loader, which is loaded before configureProcessRestrictions()
+// fills in sDarlingCodeSigning.
+static bool darlingEnforcesCodeSigning()
+{
+	dserver_system_config_t config;
+	return (__darling_get_system_config(&config) == 0)
+		&& ((config.code_signing_policy == dserver_code_signing_policy_enforce) || config.seal_images);
+}
+
 // Darling's stand-in for AMFI's dyld policy.
 //
 // By default (CodeSigningPolicy "off" or "warn", SealImages off) every DYLD_*
@@ -3707,9 +3717,9 @@ static bool isSimulatorBinary(const uint8_t* firstPages, const char* path)
 #endif
 
 #ifdef DARLING
-// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), optional for
-// regular images and required for the simulator loader. Reading, verifying
-// and mapping the copy ensures that the mapped bytes are the verified bytes.
+// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), made when code
+// signing is enforced. Reading, verifying and mapping the copy ensures that
+// the mapped bytes are the verified bytes.
 // Only the copy's descriptor is owned here.
 class DarlingImageSnapshot {
 public:
@@ -6117,10 +6127,17 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 		return "stat(dyld_sim) failed";
 
 #ifdef DARLING
+	// As for other images, only a configuration that enforces code signing
+	// needs the mapped bytes to be the verified ones. Otherwise the file
+	// itself is mapped: its pages are shared by all processes, and what is
+	// kept about it by its identity (the verification of its signature,
+	// translations of its code) serves them all.
 	const int originalFD = fd;
 	DarlingImageSnapshot snapshot;
-	if ( const char* error = snapshot.capture(fd, sb) )
-		return error;
+	if ( darlingEnforcesCodeSigning() ) {
+		if ( const char* error = snapshot.capture(fd, sb) )
+			return error;
+	}
 	fd = snapshot.descriptor(fd);
 #endif
 
