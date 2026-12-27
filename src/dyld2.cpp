@@ -173,7 +173,7 @@ extern "C" ssize_t __sendto(int, const void *, size_t, int, const struct sockadd
 
 
 // ARM and x86_64 are the only architecture that use cpu-sub-types
-#define CPU_SUBTYPES_SUPPORTED  ((__arm__ || __arm64__ || __x86_64__) && !TARGET_OS_SIMULATOR)
+#define CPU_SUBTYPES_SUPPORTED  ((__arm__ || __arm64__ || __x86_64__ || __ppc__) && !TARGET_OS_SIMULATOR)
 
 #if __LP64__
 	#define LC_SEGMENT_COMMAND		LC_SEGMENT_64
@@ -3176,6 +3176,23 @@ static const cpu_subtype_t kX86_64[kX86_64_RowCount][5] = {
 #endif
 
 
+#if __ppc__
+//
+//     32-bit PowerPC sub-type lists
+//
+//  Darling runs programs on a G3 (750) or a G4 (7400). The generic slice comes before those of processors that are neither, and
+//  a G3 takes a G4 slice only if the file has nothing else. A 970 (G5) slice of a universal file is never used: it may hold
+//  64-bit instructions.
+//
+static const cpu_subtype_t kPPC7400[] = { CPU_SUBTYPE_POWERPC_7400, CPU_SUBTYPE_POWERPC_7450, CPU_SUBTYPE_POWERPC_750, CPU_SUBTYPE_POWERPC_ALL,
+	CPU_SUBTYPE_POWERPC_604e, CPU_SUBTYPE_POWERPC_604, CPU_SUBTYPE_POWERPC_603ev, CPU_SUBTYPE_POWERPC_603e, CPU_SUBTYPE_POWERPC_603,
+	CPU_SUBTYPE_POWERPC_602, CPU_SUBTYPE_POWERPC_601, CPU_SUBTYPE_END_OF_LIST };
+static const cpu_subtype_t kPPC750[] = { CPU_SUBTYPE_POWERPC_750, CPU_SUBTYPE_POWERPC_ALL,
+	CPU_SUBTYPE_POWERPC_604e, CPU_SUBTYPE_POWERPC_604, CPU_SUBTYPE_POWERPC_603ev, CPU_SUBTYPE_POWERPC_603e, CPU_SUBTYPE_POWERPC_603,
+	CPU_SUBTYPE_POWERPC_602, CPU_SUBTYPE_POWERPC_601, CPU_SUBTYPE_POWERPC_7400, CPU_SUBTYPE_POWERPC_7450, CPU_SUBTYPE_END_OF_LIST };
+#endif
+
+
 // scan the tables above to find the cpu-sub-type-list for this machine
 static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t subtype)
 {
@@ -3220,6 +3237,10 @@ static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t sub
 					return kX86_64[i];
 			}
 			break;
+#endif
+#if __ppc__
+		case CPU_TYPE_POWERPC:
+			return (subtype == CPU_SUBTYPE_POWERPC_7400) ? kPPC7400 : kPPC750;
 #endif
 	}
 	return NULL;
@@ -3438,7 +3459,7 @@ bool isTranslated()
 // on the current processor. //
 bool isCompatibleMachO(const uint8_t* firstPage, const char* path, int fd=-1, uint64_t sliceOffset=0, uint64_t sliceLen=-1)
 {
-#if CPU_SUBTYPES_SUPPORTED
+#if CPU_SUBTYPES_SUPPORTED && !__ppc__ // a ppc image that is not in a universal file is used whatever its subtype is
 	// It is deemed compatible if any of the following are true:
 	//  1) mach_header subtype is in list of compatible subtypes for running processor
 	//  2) mach_header subtype is same as running processor subtype
