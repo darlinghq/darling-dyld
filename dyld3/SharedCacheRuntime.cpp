@@ -1019,7 +1019,10 @@ static bool translateDarlingCacheTSD(const CacheInfo& info, const char** errorMe
         uint32_t* instruction = (uint32_t*)start;
         uint32_t* end = instruction + size / sizeof(uint32_t);
         bool changed = false;
-        for (; instruction != end; ++instruction) {
+        for (; instruction < end; ++instruction) {
+            instruction += dyld_tsd_find_masked(instruction, end, DYLD_A64_MRS_TPIDR_ANY_MASK, DYLD_A64_MRS_TPIDR_EL0) - instruction;
+            if (instruction >= end)
+                break;
             uint32_t reg;
             if (dyld_tsd_is_tpidrro_read(*instruction, &reg))
                 *instruction = veneers.translate(reg, (uintptr_t)instruction);

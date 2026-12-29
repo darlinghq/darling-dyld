@@ -3134,6 +3134,9 @@ void ImageLoaderMachO::darlingRewriteTSDReads(uintptr_t pageSize)
 			uint32_t* insn = (uint32_t*)(sect->addr + fSlide);
 			uint32_t* const end = insn + size / sizeof(uint32_t);
 			for (; insn + 1 < end; ++insn) {
+				insn += dyld_tsd_find_masked(insn, end - 1, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0) - insn;
+				if ( insn + 1 >= end )
+					break;
 				uint32_t dest;
 				if ( !dyld_tsd_read_pair(insn[0], insn[1], &dest) )
 					continue;

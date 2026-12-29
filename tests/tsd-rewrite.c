@@ -16,6 +16,13 @@
  */
 #include <stdio.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#endif
 #include "dyld_tsd_rewrite.h"
 
 static int failures;
@@ -247,9 +254,88 @@ static void test_pair(void)
     CHECK(!dyld_tsd_read_pair(pair[0], pair[1], &d));
 }
 
+static void test_find_masked(void)
+{
+    uint32_t buf[70];
+    for (size_t i = 0; i < 70; i++) buf[i] = DYLD_A64_NOP;
+
+    /* empty and inverted ranges */
+    CHECK(dyld_tsd_find_masked(buf, buf, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0) == buf);
+    CHECK(dyld_tsd_find_masked(buf + 5, buf, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0) == buf);
+
+    /* every length 0..64 and every match position across alignment and 16-word boundaries;
+       plant a sentinel at base[len + 1] so over-reading by >= 2 words returns != end */
+    int ok = 1;
+    for (size_t off = 0; off < 4; off++) {
+        for (size_t len = 0; len <= 64; len++) {
+            uint32_t* base = buf + off;
+            base[len] = DYLD_A64_NOP;
+            base[len + 1] = DYLD_A64_MRS_TPIDRRO_EL0 | 7u;
+            ok &= dyld_tsd_find_masked(base, base + len, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0) == base + len;
+            for (size_t pos = 0; pos < len; pos++) {
+                base[pos] = DYLD_A64_MRS_TPIDRRO_EL0 | (uint32_t)(pos & 31);
+                const uint32_t* got = dyld_tsd_find_masked(base, base + len, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0);
+                const uint32_t* exp = dyld_tsd_find_masked_scalar(base, base + len, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0);
+                ok &= (got == base + pos && got == exp);
+                base[pos] = DYLD_A64_NOP;
+            }
+            base[len + 1] = DYLD_A64_NOP;
+        }
+    }
+    CHECK(ok);
+
+    /* multiple matches in one 16-word block, plus boundary pair (15, 16) */
+    buf[2] = DYLD_A64_MRS_TPIDRRO_EL0 | 1u;
+    buf[15] = DYLD_A64_MRS_TPIDRRO_EL0 | 8u;
+    buf[16] = DYLD_A64_MRS_TPIDRRO_EL0 | 9u;
+    const uint32_t* p = dyld_tsd_find_masked(buf, buf + 40, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0);
+    CHECK(p == buf + 2);
+    p = dyld_tsd_find_masked(p + 1, buf + 40, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0);
+    CHECK(p == buf + 15);
+    p = dyld_tsd_find_masked(p + 1, buf + 40, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0);
+    CHECK(p == buf + 16);
+    p = dyld_tsd_find_masked(p + 1, buf + 40, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0);
+    CHECK(p == buf + 40);
+    buf[2] = buf[15] = buf[16] = DYLD_A64_NOP;
+
+    /* combined TPIDR_EL0 / TPIDRRO_EL0 mask: all 64 low values match, every single-bit flip in bits 6..31 rejected */
+    ok = 1;
+    for (uint32_t low = 0; low < 64; low++) {
+        buf[17] = DYLD_A64_MRS_TPIDR_EL0 | low;
+        ok &= dyld_tsd_find_masked(buf, buf + 40, DYLD_A64_MRS_TPIDR_ANY_MASK, DYLD_A64_MRS_TPIDR_EL0) == buf + 17;
+    }
+    for (unsigned b = 6; b < 32; b++) {
+        buf[17] = DYLD_A64_MRS_TPIDR_EL0 ^ (1u << b);
+        ok &= dyld_tsd_find_masked(buf, buf + 40, DYLD_A64_MRS_TPIDR_ANY_MASK, DYLD_A64_MRS_TPIDR_EL0) == buf + 40;
+    }
+    buf[17] = DYLD_A64_NOP;
+    CHECK(ok);
+
+#if defined(__unix__) || defined(__APPLE__)
+    /* guard-page check: end sits directly against PROT_NONE so even a 1-word over-read traps */
+    long ps = sysconf(_SC_PAGESIZE);
+    CHECK(ps > 0 && (size_t)ps >= 64 * sizeof(uint32_t));
+    if (ps > 0 && (size_t)ps >= 64 * sizeof(uint32_t)) {
+        char* mem = mmap(NULL, (size_t)ps * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(mem != MAP_FAILED);
+        if (mem != MAP_FAILED) {
+            CHECK(mprotect(mem + ps, (size_t)ps, PROT_NONE) == 0);
+            uint32_t* page_end = (uint32_t*)(mem + ps);
+            for (size_t i = 0; i < 64; i++) page_end[-1 - (ptrdiff_t)i] = DYLD_A64_NOP;
+            for (size_t len = 0; len <= 33; len++) {
+                uint32_t* start = page_end - len;
+                CHECK(dyld_tsd_find_masked(start, page_end, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0) == page_end);
+            }
+            munmap(mem, (size_t)ps * 2);
+        }
+    }
+#endif
+}
+
 int main(void)
 {
     test_pair();
+    test_find_masked();
     test_encodings();
     test_branch();
     test_veneer();
