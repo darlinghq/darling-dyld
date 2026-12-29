@@ -435,6 +435,18 @@ public:
 	
 										// check if this image's exported symbols should be ignored when linking other images 
 	bool								hasHiddenExports() const;
+
+										// generation counter bumped whenever any image changes export visibility
+	static uint32_t						hideExportsGeneration() {
+											return __atomic_load_n(&fgHideExportsGeneration, __ATOMIC_ACQUIRE);
+										}
+
+										// expose compressed export trie range [start, end) if this image uses one
+	virtual bool						getExportTrie(const uint8_t*& start, const uint8_t*& end) const {
+											start = nullptr;
+											end = nullptr;
+											return false;
+										}
 	
 										// checks if this image is already linked into the process
 	bool								isLinked() const;
@@ -877,6 +889,7 @@ protected:
 	static uint32_t				fgTotalPossibleLazyBindFixups;
 	static uint32_t				fgTotalSegmentsMapped;
 	static uint32_t				fgSymbolTrieSearchs;
+	static uint32_t				fgHideExportsGeneration;
 	static uint64_t				fgTotalBytesMapped;
 	static uint64_t				fgTotalLoadLibrariesTime;
 public:

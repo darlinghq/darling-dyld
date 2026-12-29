@@ -1215,32 +1215,54 @@ struct SplitPointerSigner {
     bool    verified = false;
 };
 
-static const char* splitSignPointer(void* context, uint64_t target, void* location, bool addrDiv, uint16_t diversity,
-                                    uint8_t key, uint64_t* result)
+// Cold helper so the 2 KiB auxv buffer and stack-canary setup stay out of the signing hot path.
+static __attribute__((noinline, cold)) const char* splitVerifyPointerAuth(SplitPointerSigner* signer)
 {
-    SplitPointerSigner* signer = (SplitPointerSigner*)context;
     // HWCAP_PACA only says the CPU can execute the PAC instructions, to avoid SIGILL. A process whose keys are disabled
     // gets the plain target back from them, which is what such a process needs, so that is not an error.
-    if ( !signer->verified ) {
 #if defined(__aarch64__) || defined(__arm64__)
-        uint64_t auxv[256];
-        const int fd = dyld3::open("/proc/self/auxv", O_RDONLY, 0);
-        if ( fd == -1 )
-            return "split cache has authenticated pointers but the host auxiliary vector cannot be opened to check pointer authentication";
-        size_t length = 0;
-        ssize_t n;
-        while ( (length < sizeof(auxv)) && ((n = ::pread(fd, (uint8_t*)auxv + length, sizeof(auxv) - length, (off_t)length)) > 0) )
+    uint64_t auxv[256];
+    const int fd = dyld3::open("/proc/self/auxv", O_RDONLY, 0);
+    if ( fd == -1 )
+        return "split cache has authenticated pointers but the host auxiliary vector cannot be opened to check pointer authentication";
+    size_t length = 0;
+    while ( length < sizeof(auxv) ) {
+        const ssize_t n = ::pread(fd, (uint8_t*)auxv + length, sizeof(auxv) - length, (off_t)length);
+        if ( n > 0 ) {
             length += (size_t)n;
-        ::close(fd);
-        if ( const char* error = dyld_split_auxv_pointer_auth_error(auxv, length / (2 * sizeof(uint64_t))) )
-            return error;
-        signer->verified = true;
+            continue;
+        }
+        if ( (n < 0) && (errno == EINTR) )
+            continue;
+        break;
+    }
+    ::close(fd);
+    if ( const char* error = dyld_split_auxv_pointer_auth_error(auxv, length / (2 * sizeof(uint64_t))) )
+        return error;
+    signer->verified = true;
+    return nullptr;
 #else
-        return "split cache has authenticated pointers but pointer authentication needs an arm64 host";
+    (void)signer;
+    return "split cache has authenticated pointers but pointer authentication needs an arm64 host";
 #endif
+}
+
+static inline const char* splitSignPointerInline(SplitPointerSigner* signer, uint64_t target, void* location, bool addrDiv,
+                                                 uint16_t diversity, uint8_t key, uint64_t* result)
+{
+    if ( __builtin_expect(!signer->verified, 0) ) {
+        if ( const char* error = splitVerifyPointerAuth(signer) )
+            return error;
     }
     *result = MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, location, addrDiv, diversity, key);
     return nullptr;
+}
+
+__attribute__((unused))
+static const char* splitSignPointer(void* context, uint64_t target, void* location, bool addrDiv, uint16_t diversity,
+                                    uint8_t key, uint64_t* result)
+{
+    return splitSignPointerInline((SplitPointerSigner*)context, target, location, addrDiv, diversity, key, result);
 }
 
 // Opens one file of the cache and reads its header; a sub-cache must match the main file's architecture and platform.
@@ -1306,8 +1328,6 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
     results->errorMessage = nullptr;
 
     SplitPointerSigner pointerSigner;
-    const dyld_split_signer signer = { splitSignPointer, &pointerSigner };
-    const dyld_split_signer* const authSigner = (authMode == kSplitCacheAuthSign) ? &signer : nullptr;
     SplitCacheFiles files;
     dyld_split_mapping mappings[kDyldSplitMaxMappings];
     uint32_t mappingCount = 0;
@@ -1427,8 +1447,23 @@ bool mapSplitCachePrivate(const char* mainCachePath, bool verbose, SharedCacheLo
         void* content = (void*)(uintptr_t)info.address;
         if ( ::mprotect(content, (size_t)info.size, PROT_READ | PROT_WRITE) != 0 )
             error = "could not make split cache data writable for rebasing";
-        else
-            error = dyld_split_rebase_v5((uint8_t*)content, info.size, regionStart, regionSize, slideInfo, info.slideInfoFileSize, authSigner, &stats->rebase);
+        else if ( authMode == kSplitCacheAuthSign ) {
+            // Keep verified in a non-escaped local so slot writes inside the loop cannot alias it.
+            bool verified = pointerSigner.verified;
+            auto signAuth = [&pointerSigner, &verified](uint64_t target, void* location, bool addrDiv, uint16_t diversity, uint8_t key, uint64_t* result) -> const char* {
+                if ( __builtin_expect(!verified, 0) ) {
+                    if ( const char* err = splitVerifyPointerAuth(&pointerSigner) )
+                        return err;
+                    verified = true;
+                }
+                *result = MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(target, location, addrDiv, diversity, key);
+                return nullptr;
+            };
+            error = dyld_split_rebase_v5_with_signer<true>((uint8_t*)content, info.size, regionStart, regionSize, slideInfo, info.slideInfoFileSize, signAuth, &stats->rebase);
+        }
+        else {
+            error = dyld_split_rebase_v5((uint8_t*)content, info.size, regionStart, regionSize, slideInfo, info.slideInfoFileSize, nullptr, &stats->rebase);
+        }
         ::free(slideInfo);
         if ( error != nullptr ) {
             results->errorMessage = error;

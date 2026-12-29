@@ -91,6 +91,7 @@ protected:
 	virtual	void						rebase(const LinkContext& context, uintptr_t slide);
 	virtual const ImageLoader::Symbol*	findShallowExportedSymbol(const char* name, const ImageLoader** foundIn, const ExportLookup* parent = nullptr) const;
 	virtual bool						containsSymbol(const void* addr) const;
+	virtual bool						getExportTrie(const uint8_t*& start, const uint8_t*& end) const;
 	virtual uintptr_t					exportedSymbolAddress(const LinkContext& context, const Symbol* symbol, const ImageLoader* requestor, bool runResolver) const;
 	virtual bool						exportedSymbolIsWeakDefintion(const Symbol* symbol) const;
 	virtual const char*					exportedSymbolName(const Symbol* symbol) const;
