@@ -595,6 +595,20 @@ bool ImageLoaderMachOCompressed::containsSymbol(const void* addr) const
 	return ( (start <= addr) && (addr < end) );
 }
 
+bool ImageLoaderMachOCompressed::getExportTrie(const uint8_t*& start, const uint8_t*& end) const
+{
+	uint32_t trieFileOffset = fDyldInfo ? fDyldInfo->export_off  : (fExportsTrie ? fExportsTrie->dataoff  : 0);
+	uint32_t trieFileSize   = fDyldInfo ? fDyldInfo->export_size : (fExportsTrie ? fExportsTrie->datasize : 0);
+	if ( trieFileSize == 0 ) {
+		start = nullptr;
+		end = nullptr;
+		return true;
+	}
+	start = &fLinkEditBase[trieFileOffset];
+	end = &start[trieFileSize];
+	return true;
+}
+
 
 uintptr_t ImageLoaderMachOCompressed::exportedSymbolAddress(const LinkContext& context, const Symbol* symbol, const ImageLoader* requestor, bool runResolver) const
 {
