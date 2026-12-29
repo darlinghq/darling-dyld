@@ -315,6 +315,92 @@ int main()
         CHECK_ERROR(dyld_split_auxv_pointer_auth_error(paca, 0), missing);
     }
 
+    // ---- direct inline signer, fastRange edge cases, and stats accumulation/flush across pages and errors
+    {
+        // fastRange=false (value_add < regionStart) where value_add + runtimeOffset still lands inside [regionStart, regionStart + regionSize]
+        std::vector<uint8_t> content(kPage, 0);
+        put(content, 0, plain(0x2000, 0x05, 1));
+        put(content, 8, authEntry(0x3000, 0x1234, 1, 1, 0));
+        Recorder r;
+        auto inlineSign = [&r](uint64_t target, void* location, bool addrDiv, uint16_t diversity, uint8_t key, uint64_t* result) -> const char* {
+            return record(&r, target, location, addrDiv, diversity, key, result);
+        };
+        dyld_split_rebase_stats acc = { 10, 20, 30, 40 };
+        std::vector<uint8_t> info = slideInfo({ 0 }, kRegion - 0x2000);
+        CHECK(dyld_split_rebase_v5_with_signer<true>(content.data(), content.size(), kRegion, kRegionSize,
+                                                     info.data(), info.size(), inlineSign, &acc) == nullptr);
+        CHECK(at(content, 0) == (kRegion | (0x05ULL << 56)));
+        CHECK(r.calls.size() == 1 && r.calls[0].target == kRegion + 0x1000 && r.calls[0].key == 2 && r.calls[0].addrDiv && r.calls[0].diversity == 0x1234);
+        CHECK(acc.pagesWithChains == 11 && acc.plainRebased == 21 && acc.authSigned == 31 && acc.authLeftAlone == 40);
+
+        // wrapped region (regionStart + regionSize > UINT64_MAX): fastRange must stay false and reject targets
+        std::vector<uint8_t> wrapContent(kPage, 0);
+        put(wrapContent, 0, plain(0x10, 0, 0));
+        std::vector<uint8_t> wrapInfo = slideInfo({ 0 }, UINT64_MAX - 0x1000);
+        memset(&stats, 0, sizeof stats);
+        CHECK_ERROR(dyld_split_rebase_v5_with_signer<true>(wrapContent.data(), wrapContent.size(),
+                                                           UINT64_MAX - 0x1000, 0x2000,
+                                                           wrapInfo.data(), wrapInfo.size(), inlineSign, &stats),
+                    "split cache slide info target lies outside the cache region");
+
+        // partial stats flush on mid-second-page error: page 0 completed, page 1 fails after 1 plain entry
+        std::vector<uint8_t> two(2 * kPage, 0);
+        put(two, 0, plain(0x1000, 0, 0));
+        put(two, kPage + 0, plain(0x2000, 0, 1));
+        put(two, kPage + 8, authEntry(0x3000, 7, 0, 0, 0));
+        r.calls.clear();
+        r.failAtCall = 0;
+        memset(&stats, 0, sizeof stats);
+        std::vector<uint8_t> twoInfo = slideInfo({ 0, 0 }, valueAdd);
+        CHECK_ERROR(dyld_split_rebase_v5_with_signer<true>(two.data(), two.size(), kRegion, kRegionSize,
+                                                           twoInfo.data(), twoInfo.size(), inlineSign, &stats),
+                    "recorder refused");
+        CHECK(stats.pagesWithChains == 1 && stats.plainRebased == 2 && stats.authSigned == 0 && stats.authLeftAlone == 0);
+
+        // kHasSigner=false with pre-populated stats
+        std::vector<uint8_t> noSignBuf(kPage, 0);
+        put(noSignBuf, 0, authEntry(0x3FFFFFFFFULL, 0, 0, 0, 0));
+        auto noop = [](uint64_t, void*, bool, uint16_t, uint8_t, uint64_t*) -> const char* { return nullptr; };
+        dyld_split_rebase_stats acc2 = { 1, 2, 3, 4 };
+        CHECK(dyld_split_rebase_v5_with_signer<false>(noSignBuf.data(), noSignBuf.size(), kRegion, kRegionSize,
+                                                      info.data(), info.size(), noop, &acc2) == nullptr);
+        CHECK(acc2.pagesWithChains == 2 && acc2.plainRebased == 2 && acc2.authSigned == 3 && acc2.authLeftAlone == 5);
+
+        // additional fastRange boundary cases: regionSize == 0, valueAdd == UINT64_MAX, non-overflowing valueAdd > region end
+        std::vector<uint8_t> edge(kPage, 0);
+        put(edge, 0, plain(0, 0, 0));
+        std::vector<uint8_t> edgeInfo0 = slideInfo({ 0 }, kRegion);
+        memset(&stats, 0, sizeof stats);
+        CHECK(dyld_split_rebase_v5_with_signer<true>(edge.data(), edge.size(), kRegion, 0,
+                                                     edgeInfo0.data(), edgeInfo0.size(), inlineSign, &stats) == nullptr
+              && at(edge, 0) == kRegion && stats.plainRebased == 1);
+        put(edge, 0, plain(1, 0, 0));
+        CHECK_ERROR(dyld_split_rebase_v5_with_signer<true>(edge.data(), edge.size(), kRegion, 0,
+                                                           edgeInfo0.data(), edgeInfo0.size(), inlineSign, &stats),
+                    "split cache slide info target lies outside the cache region");
+        put(edge, 0, plain(1, 0, 0));
+        std::vector<uint8_t> edgeInfoMax = slideInfo({ 0 }, UINT64_MAX);
+        CHECK_ERROR(dyld_split_rebase_v5_with_signer<true>(edge.data(), edge.size(), kRegion, kRegionSize,
+                                                           edgeInfoMax.data(), edgeInfoMax.size(), inlineSign, &stats),
+                    "split cache slide info target overflows");
+        put(edge, 0, plain(0, 0, 0));
+        std::vector<uint8_t> edgeInfoAbove = slideInfo({ 0 }, kRegion + kRegionSize + 0x10);
+        CHECK_ERROR(dyld_split_rebase_v5_with_signer<true>(edge.data(), edge.size(), kRegion, kRegionSize,
+                                                           edgeInfoAbove.data(), edgeInfoAbove.size(), inlineSign, &stats),
+                    "split cache slide info target lies outside the cache region");
+
+        // page-1 stride error flushes page-0 stats and the entry processed on page 1 before the bad stride
+        std::vector<uint8_t> strideErr(2 * kPage, 0);
+        put(strideErr, 0, plain(0x1000, 0, 0));
+        put(strideErr, kPage + 8, plain(0x2000, 0, (kPage - 8) / 8));
+        std::vector<uint8_t> strideInfo = slideInfo({ 0, 8 }, valueAdd);
+        memset(&stats, 0, sizeof stats);
+        CHECK_ERROR(dyld_split_rebase_v5_with_signer<true>(strideErr.data(), strideErr.size(), kRegion, kRegionSize,
+                                                           strideInfo.data(), strideInfo.size(), inlineSign, &stats),
+                    "split cache slide info chain leaves its page");
+        CHECK(stats.pagesWithChains == 1 && stats.plainRebased == 2 && stats.authSigned == 0 && stats.authLeftAlone == 0);
+    }
+
     if ( failures == 0 )
         printf("PASS split-cache-rebase\n");
     return failures != 0;
