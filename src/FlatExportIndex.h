@@ -29,6 +29,8 @@ public:
 	static constexpr uint16_t kMultiImage = 0xFFFFu;
 	static constexpr size_t kMaxSingleIndex = 0xFFFEu;
 	static constexpr size_t kMaxTrieDepth = 512;
+	static constexpr size_t kBatchSize = 64;
+	static constexpr size_t kMaxReserveCap = size_t(1) << 23;
 
 	constexpr FlatExportIndex() = default;
 
@@ -88,34 +90,22 @@ public:
 		return makeTag(finalizeHash(h));
 	}
 
+	// Pre-sizes the table for expectedEntries so bulk indexing avoids repeated rehashes.
+	// Reserve failure is non-fatal; inserts still grow on demand if possible.
+	void reserve(size_t expectedEntries)
+	{
+		if (_fallback || _oom || expectedEntries == 0)
+			return;
+		size_t cap = (_capacity == 0) ? 4096 : _capacity;
+		while ((cap >> 1) <= expectedEntries && cap < kMaxReserveCap)
+			cap <<= 1;
+		if (cap > _capacity)
+			(void)rehash(cap);
+	}
+
 	bool insertTag(uint64_t tag, uint16_t imgIndex)
 	{
-		if (_fallback || _oom)
-			return false;
-		if ((_count + 1) * 2 >= _capacity) {
-			size_t nextCap = (_capacity == 0) ? 4096 : (_capacity * 2);
-			if (nextCap < _capacity || !rehash(nextCap)) {
-				_oom = true;
-				releaseStorage();
-				return false;
-			}
-		}
-		const size_t mask = _capacity - 1;
-		size_t idx = bucketForTag(tag, mask);
-		for (;;) {
-			uint64_t entry = _slots[idx];
-			if (entry == 0) {
-				_slots[idx] = (tag << 16) | static_cast<uint64_t>(imgIndex);
-				++_count;
-				return true;
-			}
-			if ((entry >> 16) == tag) {
-				if (static_cast<uint16_t>(entry) != imgIndex)
-					_slots[idx] = (tag << 16) | static_cast<uint64_t>(kMultiImage);
-				return true;
-			}
-			idx = (idx + 1) & mask;
-		}
+		return insertBatch(&tag, 1, imgIndex);
 	}
 
 	// Iteratively indexes all terminal nodes in a Mach-O compressed export trie.
@@ -145,6 +135,8 @@ public:
 
 		const uint8_t* nodePtr = start;
 		uint64_t nodeHash = fnvInit();
+		uint64_t pending[kBatchSize];
+		size_t pendingCount = 0;
 
 		for (;;) {
 			if (nodeBudget == 0 || nodePtr < start || nodePtr >= end)
@@ -162,8 +154,12 @@ public:
 				return false;
 
 			if (terminalSize != 0) {
-				if (!insertTag(makeTag(finalizeHash(nodeHash)), imgIdx))
-					return false;
+				pending[pendingCount++] = makeTag(finalizeHash(nodeHash));
+				if (pendingCount == kBatchSize) {
+					if (!insertBatch(pending, pendingCount, imgIdx))
+						return false;
+					pendingCount = 0;
+				}
 			}
 
 			const uint8_t* children = p + static_cast<size_t>(terminalSize);
@@ -210,7 +206,7 @@ public:
 				break;
 		}
 
-		return true;
+		return insertBatch(pending, pendingCount, imgIdx);
 	}
 
 	LookupResult lookup(const char* name, uint16_t& outImgIndex) const
@@ -239,6 +235,61 @@ public:
 	}
 
 private:
+	bool insertBatch(const uint64_t* tags, size_t count, uint16_t imgIndex)
+	{
+		if (_fallback || _oom)
+			return false;
+		if (count == 0)
+			return true;
+		if (tags == nullptr)
+			return false;
+		if (count > (SIZE_MAX / 2) - _count) {
+			_oom = true;
+			releaseStorage();
+			return false;
+		}
+		if ((_count + count) * 2 >= _capacity) {
+			size_t nextCap = (_capacity == 0) ? 4096 : _capacity;
+			while ((_count + count) * 2 >= nextCap) {
+				if (nextCap > SIZE_MAX / 2) {
+					_oom = true;
+					releaseStorage();
+					return false;
+				}
+				nextCap *= 2;
+			}
+			if (!rehash(nextCap)) {
+				_oom = true;
+				releaseStorage();
+				return false;
+			}
+		}
+		const size_t mask = _capacity - 1;
+		if (count > 1) {
+			for (size_t i = 0; i < count; ++i)
+				__builtin_prefetch(&_slots[bucketForTag(tags[i], mask)], 1, 1);
+		}
+		for (size_t i = 0; i < count; ++i) {
+			const uint64_t tag = tags[i];
+			size_t idx = bucketForTag(tag, mask);
+			for (;;) {
+				uint64_t entry = _slots[idx];
+				if (entry == 0) {
+					_slots[idx] = (tag << 16) | static_cast<uint64_t>(imgIndex);
+					++_count;
+					break;
+				}
+				if ((entry >> 16) == tag) {
+					if (static_cast<uint16_t>(entry) != imgIndex)
+						_slots[idx] = (tag << 16) | static_cast<uint64_t>(kMultiImage);
+					break;
+				}
+				idx = (idx + 1) & mask;
+			}
+		}
+		return true;
+	}
+
 	static inline size_t bucketForTag(uint64_t tag, size_t mask)
 	{
 		return static_cast<size_t>(tag ^ (tag >> 24)) & mask;

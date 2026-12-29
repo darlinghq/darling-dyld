@@ -350,6 +350,70 @@ static void testRootTerminalAndMalformedTries()
 	}
 }
 
+static void testReserveAndBatchInsert()
+{
+	// reserve() boundary powers of two: 2047 fits in 4096 (load < 0.5), 2048 grows to 8192.
+	{
+		FlatExportIndex b;
+		b.reserve(0);
+		assert(b.capacity() == 0);
+		b.reserve(2047);
+		assert(b.capacity() == 4096);
+		b.reserve(2048);
+		assert(b.capacity() == 8192);
+		b.markFallback();
+		b.reserve(5000);
+		assert(b.isFallback() && b.capacity() == 0);
+	}
+
+	// reserve() pre-sizes once so subsequent bulk indexTrie does not trigger growth.
+	FlatExportIndex idx;
+	idx.reserve(5000);
+	assert(idx.capacity() == 16384);
+	const size_t capBefore = idx.capacity();
+	std::vector<std::string> names;
+	names.reserve(5000);
+	for (size_t i = 0; i < 5000; ++i)
+		names.push_back("_res_sym_" + std::to_string(i));
+	auto trie = buildTrie(names);
+	assert(idx.indexTrie(trie.data(), trie.data() + trie.size(), 3));
+	assert(idx.size() == 5000);
+	assert(idx.capacity() == capBefore);
+
+	for (size_t i = 0; i < 5000; ++i) {
+		uint16_t img = 0;
+		assert(idx.lookup(names[i].c_str(), img) == FlatExportIndex::LookupResult::Unique);
+		assert(img == 3);
+	}
+
+	// Exact kBatchSize - 1, kBatchSize, and kBatchSize + 1 boundaries, plus multi-image promotion.
+	for (size_t n : { FlatExportIndex::kBatchSize - 1, FlatExportIndex::kBatchSize, FlatExportIndex::kBatchSize + 1 }) {
+		FlatExportIndex bi;
+		std::vector<std::string> syms;
+		for (size_t i = 0; i < n; ++i)
+			syms.push_back("_b_" + std::to_string(n) + "_" + std::to_string(i));
+		auto bt = buildTrie(syms);
+		assert(bi.indexTrie(bt.data(), bt.data() + bt.size(), 4));
+		assert(bi.size() == n);
+		for (const auto& s : syms) {
+			uint16_t img = 0;
+			assert(bi.lookup(s.c_str(), img) == FlatExportIndex::LookupResult::Unique && img == 4);
+		}
+		// Re-indexing same trie for the same image stays Unique; another image promotes to Multi.
+		assert(bi.indexTrie(bt.data(), bt.data() + bt.size(), 4));
+		uint16_t img = 0;
+		assert(bi.lookup(syms[0].c_str(), img) == FlatExportIndex::LookupResult::Unique && img == 4);
+		assert(bi.indexTrie(bt.data(), bt.data() + bt.size(), 5));
+		assert(bi.lookup(syms[0].c_str(), img) == FlatExportIndex::LookupResult::Multi);
+	}
+
+	// reserve() caps at kMaxReserveCap without entering OOM/fallback even for huge estimates.
+	FlatExportIndex capped;
+	capped.reserve(SIZE_MAX);
+	assert(!capped.isFallback());
+	assert(capped.capacity() == 0 || capped.capacity() == FlatExportIndex::kMaxReserveCap);
+}
+
 } // namespace
 
 int main()
@@ -357,6 +421,7 @@ int main()
 	testEmptyAndBasic();
 	testLargeRehashAndHighImageIndex();
 	testRootTerminalAndMalformedTries();
+	testReserveAndBatchInsert();
 	printf("dyld-flat-export-index: PASS\n");
 	return 0;
 }

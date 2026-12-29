@@ -5181,6 +5181,33 @@ bool flatFindExportedSymbol(const char* name, const ImageLoader::Symbol** sym, c
 				sFlatExportIndexedCount = 0;
 				sFlatExportHideGen = hideGen;
 			}
+			if ( !sFlatExportIndex.isFallback() && sFlatExportIndexedCount < sAllImages.size() ) {
+				size_t pendingTrieBytes = 0;
+				for ( size_t i = sFlatExportIndexedCount; i < sAllImages.size(); ++i ) {
+					ImageLoader* anImage = sAllImages[i];
+					if ( !anImage->hasHiddenExports() ) {
+						const uint8_t* start = NULL;
+						const uint8_t* end = NULL;
+						if ( !anImage->getExportTrie(start, end) ) {
+							sFlatExportIndex.markFallback();
+							break;
+						}
+						if ( start != NULL && end != NULL && end > start ) {
+							const size_t sz = static_cast<size_t>(end - start);
+							if ( sz <= SIZE_MAX - pendingTrieBytes )
+								pendingTrieBytes += sz;
+							else
+								pendingTrieBytes = SIZE_MAX;
+						}
+					}
+				}
+				if ( !sFlatExportIndex.isFallback() ) {
+					const size_t estAdd = pendingTrieBytes / 24;
+					const size_t curSize = sFlatExportIndex.size();
+					const size_t estTotal = (estAdd <= SIZE_MAX - curSize) ? (curSize + estAdd) : SIZE_MAX;
+					sFlatExportIndex.reserve(estTotal);
+				}
+			}
 			while ( !sFlatExportIndex.isFallback() && sFlatExportIndexedCount < sAllImages.size() ) {
 				const size_t idx = sFlatExportIndexedCount++;
 				ImageLoader* anImage = sAllImages[idx];
