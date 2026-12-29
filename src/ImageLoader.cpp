@@ -73,6 +73,7 @@ uint64_t								ImageLoader::fgTotalDOF;
 uint64_t								ImageLoader::fgTotalInitTime;
 uint16_t								ImageLoader::fgLoadOrdinal = 0;
 uint32_t								ImageLoader::fgSymbolTrieSearchs = 0;
+uint32_t								ImageLoader::fgHideExportsGeneration = 0;
 std::vector<ImageLoader::InterposeTuple>ImageLoader::fgInterposingTuples;
 uintptr_t								ImageLoader::fgNextPIEDylibAddress = 0;
 
@@ -237,7 +238,10 @@ void ImageLoader::setLeaveMapped()
 
 void ImageLoader::setHideExports(bool hide)
 {
-	fHideSymbols = hide;
+	if ( fHideSymbols != hide ) {
+		fHideSymbols = hide;
+		__atomic_fetch_add(&fgHideExportsGeneration, 1, __ATOMIC_RELEASE);
+	}
 }
 
 bool ImageLoader::hasHiddenExports() const
