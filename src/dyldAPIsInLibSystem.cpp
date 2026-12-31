@@ -2608,6 +2608,11 @@ void _dyld_atfork_prepare()
     // Otherwise the child inherits it locked by a thread that does not exist
     // there, and its first dlopen(), dlsym() or dladdr() waits forever.
     dyldGlobalLockAcquire();
+
+    static void (* __ptrauth_dyld_function_ptr p)() = NULL;
+    if ( p == NULL )
+        dyld_func_lookup_and_resign("__dyld_darling_fork_prepare", &p);
+    p();
 #endif
 }
 

@@ -5765,6 +5765,35 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 }
 
 
+#ifdef DARLING
+// The thread that is inside fork(). Zero if the libdyld in use does not report it.
+static mach_port_t sForkingThread = MACH_PORT_NULL;
+
+void forkPrepare()
+{
+	sForkingThread = mach_thread_self();
+	mach_port_deallocate(mach_task_self(), sForkingThread);
+}
+
+// dlopen() runs initializers without the global dyld lock, under a lock per
+// image. The child of a fork() only has the forking thread, so a lock that any
+// other thread held would never be released and the next dlopen() that reaches
+// that image would spin forever. The forking thread's own locks stay: it may
+// have forked from an initializer and unlocks them on the way out.
+void forkChild()
+{
+	// dladdr(), dlopen() and lazy binding also take spin locks outside the global
+	// dyld lock. Whoever held one does not exist here.
+	sAllImagesLock = 0;
+	sDynamicReferencesLock = 0;
+
+	if ( sForkingThread == MACH_PORT_NULL )
+		return;
+	for (ImageLoader* image : sAllImages)
+		image->releaseInitializerLockUnlessOwnedBy(sForkingThread);
+}
+#endif
+
 void runInitializers(ImageLoader* image)
 {
 	// do bottom up initialization
