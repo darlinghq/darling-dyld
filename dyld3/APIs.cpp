@@ -356,6 +356,7 @@ dyld_platform_t dyld_get_base_platform(dyld_platform_t platform) {
         case PLATFORM_IOSSIMULATOR:         return PLATFORM_IOS;
         case PLATFORM_WATCHOSSIMULATOR:     return PLATFORM_WATCHOS;
         case PLATFORM_TVOSSIMULATOR:        return PLATFORM_TVOS;
+        case PLATFORM_VISIONOSSIMULATOR:    return PLATFORM_VISIONOS;
         default:                            return platform;
     }
 }
@@ -365,6 +366,7 @@ bool dyld_is_simulator_platform(dyld_platform_t platform) {
         case PLATFORM_IOSSIMULATOR:
         case PLATFORM_WATCHOSSIMULATOR:
         case PLATFORM_TVOSSIMULATOR:
+        case PLATFORM_VISIONOSSIMULATOR:
             return true;
         default:
             return false;
