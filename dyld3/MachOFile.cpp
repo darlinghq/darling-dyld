@@ -358,6 +358,8 @@ const MachOFile::PlatformInfo MachOFile::_s_platformInfos[] = {
     { "iOS-sim",     Platform::iOS_simulator,     LC_BUILD_VERSION        },
     { "tvOS-sim",    Platform::tvOS_simulator,    LC_BUILD_VERSION        },
     { "watchOS-sim", Platform::watchOS_simulator, LC_BUILD_VERSION        },
+    { "visionOS",    Platform::visionOS,          LC_BUILD_VERSION        },
+    { "visionOS-sim", Platform::visionOS_simulator, LC_BUILD_VERSION      },
 };
 
 
@@ -632,7 +634,8 @@ bool MachOFile::isSimulatorPlatform(Platform platform)
 {
     return ( (platform == Platform::iOS_simulator) ||
              (platform == Platform::watchOS_simulator) ||
-             (platform == Platform::tvOS_simulator) );
+             (platform == Platform::tvOS_simulator) ||
+             (platform == Platform::visionOS_simulator) );
 }
 
 bool MachOFile::isDylib() const
@@ -955,6 +958,8 @@ bool MachOFile::enforceCompatVersion() const
                 break;
             case Platform::driverKit:
             case Platform::iOSMac:
+            case Platform::visionOS:
+            case Platform::visionOS_simulator:
                 result = false;
                 break;
             case Platform::unknown:
@@ -1283,6 +1288,10 @@ static bool platformExcludesSharedCache(Platform platform, const char* installNa
             return false;
         case dyld3::Platform::watchOS_simulator:
             return false;
+        case dyld3::Platform::visionOS:
+            return false;
+        case dyld3::Platform::visionOS_simulator:
+            return false;
         case dyld3::Platform::driverKit:
             return false;
     }
@@ -1576,6 +1585,10 @@ static bool platformExcludesPrebuiltClosure(Platform platform, const char* path)
         case dyld3::Platform::tvOS_simulator:
             return false;
         case dyld3::Platform::watchOS_simulator:
+            return false;
+        case dyld3::Platform::visionOS:
+            return false;
+        case dyld3::Platform::visionOS_simulator:
             return false;
         case dyld3::Platform::driverKit:
             return false;
