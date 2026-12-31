@@ -392,7 +392,7 @@ bool dyld_sdk_at_least(const struct mach_header* mh, dyld_build_version_t versio
     __block bool retval = false;
     version = mapFromVersionSet(version, ::dyld_get_active_platform());
     dyld3::dyld_get_image_versions(mh, ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
-        if (dyld3::dyld_get_base_platform(platform) == version.platform && sdk_version >= version.version) {
+        if (dyld3::dyld_get_base_platform(platform) == dyld3::dyld_get_base_platform(version.platform) && sdk_version >= version.version) {
             retval = true;
         }
     });
@@ -403,7 +403,7 @@ bool dyld_minos_at_least(const struct mach_header* mh, dyld_build_version_t vers
     __block bool retval = false;
     version = mapFromVersionSet(version, ::dyld_get_active_platform());
     dyld3::dyld_get_image_versions(mh, ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
-        if (dyld3::dyld_get_base_platform(platform) == version.platform && min_version >= version.version) {
+        if (dyld3::dyld_get_base_platform(platform) == dyld3::dyld_get_base_platform(version.platform) && min_version >= version.version) {
             retval = true;
         }
     });
@@ -538,6 +538,15 @@ static void dyld_get_image_versions_internal(const struct mach_header* mh, void 
     }
 }
 
+static uint32_t iOSVersionOfMacOSVersion(uint32_t version) {
+    uint32_t result = 0;
+    for (const auto& i : sVersionMap) {
+        if (i.macos > version) { break; }
+        result = i.ios;
+    }
+    return result;
+}
+
 void dyld_get_image_versions(const struct mach_header* mh, void (^callback)(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version))
 {
     Diagnostics diag;
@@ -560,6 +569,10 @@ void dyld_get_image_versions(const struct mach_header* mh, void (^callback)(dyld
                     if (dyld_get_base_platform(dyld_platform) == PLATFORM_IOS) {
                         mainExecutableSDKVersion = dyld_sdk_version;
                         mainExecutableMinOSVersion = dyld_min_version;
+                    } else if (dyld_platform == PLATFORM_MACOS && mainExecutableSDKVersion == 0) {
+                        // Darling's libdyld is built for macOS alone: take the iOS versions of the same time
+                        mainExecutableSDKVersion = iOSVersionOfMacOSVersion(dyld_sdk_version);
+                        mainExecutableMinOSVersion = iOSVersionOfMacOSVersion(dyld_min_version);
                     }
                 });
             } else {
@@ -604,6 +617,7 @@ private:
         uint32_t version;
         uint32_t versionSetEquivalent;
         dyld_platform_t platform;
+        dyld_platform_t activePlatform;
     };
     static uint32_t findVersionSetEquuivalent(uint32_t version) {
         uint32_t candidateVersion = 0;
@@ -629,6 +643,8 @@ private:
         dyld3::dyld_get_image_versions(mh, ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
             minosFastPathData.platform = dyld_get_base_platform(::dyld_get_active_platform());
             sdkFastPathData.platform = dyld_get_base_platform(::dyld_get_active_platform());
+            minosFastPathData.activePlatform = ::dyld_get_active_platform();
+            sdkFastPathData.activePlatform = ::dyld_get_active_platform();
             minosFastPathData.version = min_version;
             minosFastPathData.versionSetEquivalent = findVersionSetEquuivalent(min_version);
             sdkFastPathData.version = sdk_version;
@@ -656,7 +672,8 @@ private:
     // This works by using the fact that are essentially 3 cases we care about:
     // 1. Comparing the exctuable against any other platform (which should always return false)
     // 2. Comparing the exctuable against a version set (platform 0xfffffff)
-    // 3. Comparing the exctuable againstt our base platform
+    // 3. Comparing the exctuable againstt our base platform, or against the platform it was built for (macOS 26.7.3
+    //    answers both for a Mac Catalyst program)
     //
     // We achieve this by setting up a single compare (currentVersion >= version.version) and a couple of
     // of simple tests that will all compile to conditional moves to setup that compare:
@@ -672,14 +689,14 @@ private:
     static bool dyld_program_minos_at_least_fast (dyld_build_version_t version) {
         uint32_t currentVersion = 0;
         if (version.platform == 0xffffffff) { currentVersion = minosFastPathData.versionSetEquivalent; }
-        if (version.platform == minosFastPathData.platform) { currentVersion = minosFastPathData.version; }
+        if (version.platform == minosFastPathData.platform || version.platform == minosFastPathData.activePlatform) { currentVersion = minosFastPathData.version; }
         return (currentVersion >= version.version);
     }
 
     static bool dyld_program_sdk_at_least_fast (dyld_build_version_t version) {
         uint32_t currentVersion = 0;
         if (version.platform == 0xffffffff) { currentVersion = sdkFastPathData.versionSetEquivalent ; }
-        if (version.platform == sdkFastPathData.platform) { currentVersion = sdkFastPathData.version; }
+        if (version.platform == sdkFastPathData.platform || version.platform == sdkFastPathData.activePlatform) { currentVersion = sdkFastPathData.version; }
         return (currentVersion >= version.version);
     }
 
