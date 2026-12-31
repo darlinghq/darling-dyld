@@ -923,6 +923,14 @@ protected:
 	};
 	void						recursiveSpinLock(recursive_lock&);
 	void						recursiveSpinUnLock();
+#ifdef DARLING
+public:
+	// in the child of a fork(): drop the initializer lock if a thread other than the forking one holds it
+	void						releaseInitializerLockUnlessOwnedBy(mach_port_t thread) {
+		if ( fInitializerRecursiveLock != NULL && fInitializerRecursiveLock->thread != thread )
+			fInitializerRecursiveLock = NULL;
+	}
+#endif
 
 private:
 	const ImageLoader::Symbol*	findExportedSymbolInDependentImagesExcept(const char* name, const ImageLoader** dsiStart, 
