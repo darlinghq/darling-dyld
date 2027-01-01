@@ -358,4 +358,146 @@ private:
 	bool _oom = false;
 };
 
+// sAllImages index at a position of the flat search order: inserted libraries come before
+// the main executable, which is image 0.
+static inline size_t flatSearchIndex(size_t position, size_t inserted)
+{
+	if ( inserted > 0 ) {
+		if ( position < inserted )
+			return position + 1;
+		if ( position == inserted )
+			return 0;
+	}
+	return position;
+}
+
+// A FlatExportIndex over a growing image list: it answers for a prefix of the list and the
+// caller walks the rest, until lookups have paid for indexing it or show a bind phase.
+class FlatLookupCache {
+public:
+	// Probing one image for a name costs about as much as indexing this many trie bytes.
+	static constexpr size_t kProbeCostBytes = 32;
+	// Until the first build, this many lookups with no new image are taken as binding.
+	static constexpr size_t kBindRun = 64;
+
+	struct Candidates {
+		size_t							indexed;
+		FlatExportIndex::LookupResult	found;
+		size_t							unique;
+		uint32_t						generation;
+
+		bool mayExport(size_t i) const
+		{
+			if ( i >= indexed )
+				return true;
+			if ( found == FlatExportIndex::LookupResult::Unique )
+				return i == unique;
+			return found != FlatExportIndex::LookupResult::NotFound;
+		}
+
+		// Narrows the search positions [first, end) when the index covers all count images.
+		void narrow(size_t count, size_t inserted, size_t& first, size_t& end) const
+		{
+			if ( count > indexed )
+				return;
+			if ( found == FlatExportIndex::LookupResult::NotFound ) {
+				end = first;
+			}
+			else if ( found == FlatExportIndex::LookupResult::Unique ) {
+				first = (inserted == 0 || unique > inserted) ? unique : (unique == 0) ? inserted : unique - 1;
+				end = (unique < count) ? first + 1 : first;
+			}
+		}
+	};
+
+	constexpr FlatLookupCache() = default;
+
+	void reset()
+	{
+		_index.reset();
+		_indexed = 0;
+		_probes = 0;
+		_run = 0;
+		++_generation;
+	}
+
+	// Changes whenever images may have moved under an earlier Candidates.
+	uint32_t generation() const { return _generation; }
+
+	// Images has size(), hidden(i) and exportTrie(i, start, end).
+	template <typename Images>
+	Candidates candidates(const char* name, const Images& images, uint32_t hideGen)
+	{
+		const size_t count = images.size();
+		if ( _hideGen != hideGen || _indexed > count ) {
+			reset();
+			_hideGen = hideGen;
+		}
+		if ( count != _seenCount ) {
+			_seenCount = count;
+			_run = 0;
+		}
+		++_run;
+		if ( !_index.isFallback() && _indexed < count )
+			extendIfPaidFor(images, count);
+
+		Candidates result = { _indexed, FlatExportIndex::LookupResult::Fallback, 0, _generation };
+		uint16_t imgIdx = 0;
+		result.found = _index.lookup(name, imgIdx);
+		if ( result.found == FlatExportIndex::LookupResult::Unique ) {
+			if ( imgIdx < count && !images.hidden(imgIdx) )
+				result.unique = imgIdx;
+			else
+				result.found = FlatExportIndex::LookupResult::Fallback;
+		}
+		return result;
+	}
+
+private:
+	template <typename Images>
+	void extendIfPaidFor(const Images& images, size_t count)
+	{
+		size_t pendingTrieBytes = 0;
+		for ( size_t i = _indexed; i < count; ++i ) {
+			if ( !images.hidden(i) ) {
+				const uint8_t* start = nullptr;
+				const uint8_t* end = nullptr;
+				if ( !images.exportTrie(i, start, end) ) {
+					_index.markFallback();
+					return;
+				}
+				if ( start != nullptr && end != nullptr && end > start )
+					pendingTrieBytes += static_cast<size_t>(end - start);
+				++_probes; // an upper bound: a hit in the prefix ends the walk before the tail
+			}
+		}
+		if ( (_built || _run < kBindRun) && _probes * kProbeCostBytes < pendingTrieBytes )
+			return;
+		_built = true;
+		_probes = 0;
+		_index.reserve(_index.size() + pendingTrieBytes / 24);
+		while ( _indexed < count ) {
+			const size_t idx = _indexed++;
+			if ( !images.hidden(idx) ) {
+				const uint8_t* start = nullptr;
+				const uint8_t* end = nullptr;
+				if ( !images.exportTrie(idx, start, end) || !_index.indexTrie(start, end, idx) ) {
+					_index.markFallback();
+					return;
+				}
+			}
+		}
+	}
+
+	FlatExportIndex	_index;
+	size_t			_indexed = 0;
+	size_t			_probes = 0;
+	size_t			_run = 0;
+	// Survives reset(): after an unload, a run of lookups must not pay for a whole rebuild.
+	bool			_built = false;
+	size_t			_seenCount = 0;
+	uint32_t		_generation = 0;
+	uint32_t		_hideGen = 0;
+};
+
 #endif /* __DYLD_FLAT_EXPORT_INDEX_H__ */
