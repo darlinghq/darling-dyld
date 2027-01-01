@@ -30,10 +30,10 @@ generator = open(f"{root}/tests/gen-split-cache-fixture.py").read()
 reservation = re.search(r"^class DarlingCacheReservation \{.*?^\};", src, re.S | re.M)
 mapper = re.search(r"^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif // DARLING$)", src, re.S | re.M)
 stats = re.search(r"^enum SplitCacheAuthMode \{.*?^struct SplitCacheMapStats \{.*?^\};", open(f"{root}/dyld3/SharedCacheRuntime.h").read(), re.S | re.M)
-sign_pointer = re.search(r"^#if !__has_feature\(ptrauth_calls\).*?^uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}", open(f"{root}/dyld3/MachOLoaded.cpp").read(), re.S | re.M)
+sign_pointer = re.search(r"^inline uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}", open(f"{root}/dyld3/MachOLoaded.h").read(), re.S | re.M)
 variants = re.search(r"^VARIANTS = \[(.*?)\]", generator, re.S | re.M)
 if not (reservation and mapper and stats and variants and sign_pointer):
-    sys.exit("FAIL: the code to test was not found in dyld3/SharedCacheRuntime.cpp, dyld3/MachOLoaded.cpp or tests/gen-split-cache-fixture.py")
+    sys.exit("FAIL: the code to test was not found in dyld3/SharedCacheRuntime.cpp, dyld3/MachOLoaded.h or tests/gen-split-cache-fixture.py")
 
 # What a variant of the generator must do: None = map, else a part of the error message. The variants that only break what
 # the legacy preflight checks (the code signature) are not looked at by this function and map.
@@ -103,6 +103,7 @@ harness = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -127,7 +128,7 @@ struct SharedCacheLoadInfo { const DyldSharedCache* loadAddress; long slide; con
 // SPLIT_TEST_AUXV stands in for the host's auxiliary vector, so that hosts with and without pointer authentication can be simulated.
 static inline int open(const char* p, int f, int m) { const char* fake = getenv("SPLIT_TEST_AUXV"); return ::open((fake != nullptr && strcmp(p, "/proc/self/auxv") == 0) ? fake : p, f, m); }
 static inline bool cacheRangeContains(uint64_t s, uint64_t l, uint64_t a, uint64_t z) { return dyld_cache_range_contains(s, l, a, z); }
-struct MachOLoaded { struct ChainedFixupPointerOnDisk { struct Arm64e { static uint64_t signPointer(uint64_t, void*, bool, uint16_t, uint8_t); }; }; };
+struct MachOLoaded { struct ChainedFixupPointerOnDisk { struct Arm64e { static inline uint64_t signPointer(uint64_t, void*, bool, uint16_t, uint8_t); }; }; };
 ''' + sign_pointer.group(0) + r'''
 ''' + stats.group(0) + "\n" + reservation.group(0) + "\n" + mapper.group(0) + r'''
 bool mapSplitCachePrivate(const char*, bool, SharedCacheLoadInfo*, SplitCacheMapStats*, SplitCacheAuthMode);

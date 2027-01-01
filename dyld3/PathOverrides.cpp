@@ -255,6 +255,8 @@ void PathOverrides::forEachDylibFallback(Platform platform, void (^handler)(cons
             case Platform::iOS_simulator:
             case Platform::watchOS_simulator:
             case Platform::tvOS_simulator:
+            case Platform::visionOS:
+            case Platform::visionOS_simulator:
                 if ( _fallbackPathMode != FallbackPathMode::none )
                     handler("/usr/lib", stop);
                 break;
@@ -299,6 +301,8 @@ void PathOverrides::forEachFrameworkFallback(Platform platform, void (^handler)(
             case Platform::iOS_simulator:
             case Platform::watchOS_simulator:
             case Platform::tvOS_simulator:
+            case Platform::visionOS:
+            case Platform::visionOS_simulator:
             case Platform::driverKit:
             case Platform::unknown:
                 if ( _fallbackPathMode != FallbackPathMode::none )

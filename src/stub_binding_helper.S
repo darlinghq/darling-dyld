@@ -138,7 +138,8 @@ _stub_binding_helper:
 	mr	r3,r12
 	mr	r4,r11
 	bl	__ZN4dyld14bindLazySymbolEPK11mach_headerPm
-	mtctr	r3
+	mr	r12,r3		; the ABI wants the target of an indirect branch in r12
+	mtctr	r12
 	lwz	r3,GPR_SAVE+0(r1)
 	lwz	r4,GPR_SAVE+4(r1)
 	lwz	r5,GPR_SAVE+8(r1)

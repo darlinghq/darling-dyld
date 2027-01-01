@@ -120,6 +120,7 @@ extern "C" int __fork();
 #include "dyld2.h"
 #include "ImageLoader.h"
 #include "ImagePathIndex.h"
+#include "FlatExportIndex.h"
 #include "SearchDirCache.h"
 #include "ImageLoaderMachO.h"
 #include "dyldLibSystemInterface.h"
@@ -174,7 +175,7 @@ extern "C" ssize_t __sendto(int, const void *, size_t, int, const struct sockadd
 
 
 // ARM and x86_64 are the only architecture that use cpu-sub-types
-#define CPU_SUBTYPES_SUPPORTED  ((__arm__ || __arm64__ || __x86_64__) && !TARGET_OS_SIMULATOR)
+#define CPU_SUBTYPES_SUPPORTED  ((__arm__ || __arm64__ || __x86_64__ || __ppc__) && !TARGET_OS_SIMULATOR)
 
 #if __LP64__
 	#define LC_SEGMENT_COMMAND		LC_SEGMENT_64
@@ -277,6 +278,16 @@ static bool darlingHasTrueEntitlement(const char* key)
 
 	free(blob);
 	return result;
+}
+
+// Whether Darling's configuration enforces code signing or seals images. For
+// the simulator loader, which is loaded before configureProcessRestrictions()
+// fills in sDarlingCodeSigning.
+static bool darlingEnforcesCodeSigning()
+{
+	dserver_system_config_t config;
+	return (__darling_get_system_config(&config) == 0)
+		&& ((config.code_signing_policy == dserver_code_signing_policy_enforce) || config.seal_images);
 }
 
 // Darling's stand-in for AMFI's dyld policy.
@@ -409,6 +420,7 @@ struct EnvironmentVariables {
 							//	DYLD_PRINT_REBASINGS			==> gLinkContext.verboseRebase
 							//	DYLD_PRINT_DOFS					==> gLinkContext.verboseDOF
 							//	DYLD_PRINT_APIS					==> gLogAPIs
+							//	DYLD_PRINT_ERRORS				==> gLogThrownErrors
 							//	DYLD_IGNORE_PREBINDING			==> gLinkContext.prebindUsage
 							//	DYLD_PREBIND_DEBUG				==> gLinkContext.verbosePrebinding
 							//	DYLD_NEW_LOCAL_SHARED_REGIONS	==> gLinkContext.sharedRegionMode
@@ -442,6 +454,11 @@ static std::vector<ImageLoader*>	sAllImages;
 static std::vector<uint64_t>		sAllImageOrders;
 static ImagePathIndex<ImageLoader>	sImagesByPath;
 static ImagePathIndex<ImageLoader>	sImagesByInstallPath;
+static FlatExportIndex				sFlatExportIndex;
+static size_t						sFlatExportIndexedCount = 0;
+static uint32_t						sFlatExportLookupCalls = 0;
+static uint32_t						sFlatExportHideGen = 0;
+static constexpr uint32_t			kFlatExportIndexThreshold = 16;
 static uint64_t						sNextImageOrder = 0;
 struct DyldSearchDirOps : SearchDirPosixOps {
 	static int statDir(const char* path, struct stat* st)
@@ -488,6 +505,8 @@ static const char*					sSharedCacheSplitPolicy;	// DYLD_SHARED_CACHE_SPLIT_POLIC
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
+// log each message passed to throwf() or throwMessage() before it is thrown, for targets where the exception is never delivered
+static bool						gLogThrownErrors = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
 #endif
@@ -700,18 +719,33 @@ const char* mkstringf(const char* format, ...)
 
 void throwf(const char* format, ...) 
 {
+	bool logged = false;
 	_SIMPLE_STRING buf = _simple_salloc();
 	if ( buf != NULL ) {
 		va_list	list;
 		va_start(list, format);
 		_simple_vsprintf(buf, format, list);
 		va_end(list);
+		if ( gLogThrownErrors ) {
+			dyld::log("dyld: throw: %s\n", _simple_string(buf));
+			logged = true;
+		}
 		const char*	t = strdup(_simple_string(buf));
 		_simple_sfree(buf);
 		if ( t != NULL )
 			throw t;
 	}
+	if ( gLogThrownErrors && !logged )
+		dyld::log("dyld: throw: throwf, out of memory error\n");
 	throw "throwf, out of memory error";
+}
+
+// thrown string messages are as invisible as throwf ones when the exception is never delivered
+void throwMessage(const char* message)
+{
+	if ( gLogThrownErrors )
+		dyld::log("dyld: throw: %s\n", (message != NULL) ? message : "(null)");
+	throw message;
 }
 
 
@@ -1032,7 +1066,7 @@ static void notifySingleFromCache(dyld_image_states state, const mach_header* mh
 				//fprintf(stderr, "  image rejected by handler=%p\n", *it);
 				// make copy of thrown string so that later catch clauses can free it
 				const char* str = strdup(result);
-				throw str;
+				dyld::throwMessage(str);
 			}
 		}
 	}
@@ -1269,7 +1303,7 @@ static void notifySingle(dyld_image_states state, const ImageLoader* image, Imag
 				//fprintf(stderr, "  image rejected by handler=%p\n", *it);
 				// make copy of thrown string so that later catch clauses can free it
 				const char* str = strdup(result);
-				throw str;
+				dyld::throwMessage(str);
 			}
 		}
 	}
@@ -1524,7 +1558,7 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 		}
         allImagesUnlock();
         if ( dontLoadReason != NULL )
-            throw dontLoadReason;
+            dyld::throwMessage(dontLoadReason);
 		if ( !preflightOnly && (state == dyld_image_state_dependents_mapped) ) {
 			const struct mach_header* loadAddresses[imageCount];
 			const char* loadPaths[imageCount];
@@ -1837,6 +1871,8 @@ void removeImage(ImageLoader* image)
                 sImagesByPath.remove(image->getPathHash(), image);
             if ( const char* installPath = image->getInstallPath() )
                 sImagesByInstallPath.remove(ImageLoader::hash(installPath), image);
+            sFlatExportIndex.reset();
+            sFlatExportIndexedCount = 0;
         }
     allImagesUnlock();
 	
@@ -2410,6 +2446,11 @@ static void printEnvironmentVariables(const char* envp[])
 	}
 }
 
+#ifdef DARLING
+// Set when DYLD_ROOT_PATH does not apply to the main executable (see _main)
+static bool sRootPathIgnored = false;
+#endif
+
 void processDyldEnvironmentVariable(const char* key, const char* value, const char* mainExecutableDir)
 {
 	if ( strcmp(key, "DYLD_FRAMEWORK_PATH") == 0 ) {
@@ -2430,6 +2471,10 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	}
 #if SUPPORT_ROOT_PATH
 	else if ( (strcmp(key, "DYLD_ROOT_PATH") == 0) || (strcmp(key, "DYLD_PATHS_ROOT") == 0) ) {
+#ifdef DARLING
+		if ( sRootPathIgnored )
+			return;
+#endif
 		if ( strcmp(value, "/") != 0 ) {
 			gLinkContext.rootPaths = parseColonList(value, mainExecutableDir);
 			for (int i=0; gLinkContext.rootPaths[i] != NULL; ++i) {
@@ -2504,6 +2549,9 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	}
 	else if ( strcmp(key, "DYLD_PRINT_STATISTICS_DETAILS") == 0 ) {
 		sEnv.DYLD_PRINT_STATISTICS_DETAILS = true;
+	}
+	else if ( strcmp(key, "DYLD_PRINT_ERRORS") == 0 ) {
+		gLogThrownErrors = true;
 	}
 	else if ( strcmp(key, "DYLD_PRINT_SEGMENTS") == 0 ) {
 		gLinkContext.verboseMapping = true;
@@ -2933,7 +2981,7 @@ static void getHostInfo(const macho_header* mainExecutableMH, uintptr_t mainExec
 	mach_port_t hostPort = mach_host_self();
 	kern_return_t result = host_info(hostPort, HOST_BASIC_INFO, (host_info_t)&info, &count);
 	if ( result != KERN_SUCCESS )
-		throw "host_info() failed";
+		throwMessage("host_info() failed");
 	sHostCPU		= info.cpu_type;
 	sHostCPUsubtype = info.cpu_subtype;
 	mach_port_deallocate(mach_task_self(), hostPort);
@@ -3242,6 +3290,23 @@ static const cpu_subtype_t kX86_64[kX86_64_RowCount][5] = {
 #endif
 
 
+#if __ppc__
+//
+//     32-bit PowerPC sub-type lists
+//
+//  Darling runs programs on a G3 (750) or a G4 (7400). The generic slice comes before those of processors that are neither, and
+//  a G3 takes a G4 slice only if the file has nothing else. A 970 (G5) slice of a universal file is never used: it may hold
+//  64-bit instructions.
+//
+static const cpu_subtype_t kPPC7400[] = { CPU_SUBTYPE_POWERPC_7400, CPU_SUBTYPE_POWERPC_7450, CPU_SUBTYPE_POWERPC_750, CPU_SUBTYPE_POWERPC_ALL,
+	CPU_SUBTYPE_POWERPC_604e, CPU_SUBTYPE_POWERPC_604, CPU_SUBTYPE_POWERPC_603ev, CPU_SUBTYPE_POWERPC_603e, CPU_SUBTYPE_POWERPC_603,
+	CPU_SUBTYPE_POWERPC_602, CPU_SUBTYPE_POWERPC_601, CPU_SUBTYPE_END_OF_LIST };
+static const cpu_subtype_t kPPC750[] = { CPU_SUBTYPE_POWERPC_750, CPU_SUBTYPE_POWERPC_ALL,
+	CPU_SUBTYPE_POWERPC_604e, CPU_SUBTYPE_POWERPC_604, CPU_SUBTYPE_POWERPC_603ev, CPU_SUBTYPE_POWERPC_603e, CPU_SUBTYPE_POWERPC_603,
+	CPU_SUBTYPE_POWERPC_602, CPU_SUBTYPE_POWERPC_601, CPU_SUBTYPE_POWERPC_7400, CPU_SUBTYPE_POWERPC_7450, CPU_SUBTYPE_END_OF_LIST };
+#endif
+
+
 // scan the tables above to find the cpu-sub-type-list for this machine
 static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t subtype)
 {
@@ -3286,6 +3351,10 @@ static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t sub
 					return kX86_64[i];
 			}
 			break;
+#endif
+#if __ppc__
+		case CPU_TYPE_POWERPC:
+			return (subtype == CPU_SUBTYPE_POWERPC_7400) ? kPPC7400 : kPPC750;
 #endif
 	}
 	return NULL;
@@ -3504,7 +3573,7 @@ bool isTranslated()
 // on the current processor. //
 bool isCompatibleMachO(const uint8_t* firstPage, const char* path, int fd=-1, uint64_t sliceOffset=0, uint64_t sliceLen=-1)
 {
-#if CPU_SUBTYPES_SUPPORTED
+#if CPU_SUBTYPES_SUPPORTED && !__ppc__ // a ppc image that is not in a universal file is used whatever its subtype is
 	// It is deemed compatible if any of the following are true:
 	//  1) mach_header subtype is in list of compatible subtypes for running processor
 	//  2) mach_header subtype is same as running processor subtype
@@ -3671,14 +3740,14 @@ static ImageLoader* checkandAddImage(ImageLoader* image, const LoadContext& cont
 
 	// some API's restrict what they can load
 	if ( context.mustBeBundle && !image->isBundle() )
-		throw "not a bundle";
+		throwMessage("not a bundle");
 	if ( context.mustBeDylib && !image->isDylib() )
-		throw "not a dylib";
+		throwMessage("not a dylib");
 
 	// regular main executables cannot be loaded 
 	if ( image->isExecutable() ) {
 		if ( !context.canBePIE || !image->isPositionIndependentExecutable() )
-			throw "can't load a main executable";
+			throwMessage("can't load a main executable");
 	}
 	
 	// don't add bundles to global list, they can be loaded but not linked.  When linked it will be added to list
@@ -3752,9 +3821,9 @@ static bool isSimulatorBinary(const uint8_t* firstPages, const char* path)
 #endif
 
 #ifdef DARLING
-// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), optional for
-// regular images and required for the simulator loader. Reading, verifying
-// and mapping the copy ensures that the mapped bytes are the verified bytes.
+// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), made when code
+// signing is enforced. Reading, verifying and mapping the copy ensures that
+// the mapped bytes are the verified bytes.
 // Only the copy's descriptor is owned here.
 class DarlingImageSnapshot {
 public:
@@ -3764,7 +3833,7 @@ public:
 	{
 		if ( sDarlingCodeSigning.snapshotImages ) {
 			if ( const char* error = capture(source, stat_buf) )
-				throw error;
+				dyld::throwMessage(error);
 		}
 	}
 
@@ -3821,7 +3890,7 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 
 	// validate it is a file (not directory)
 	if ( (stat_buf.st_mode & S_IFMT) != S_IFREG )
-		throw "not a file";
+		throwMessage("not a file");
 
 #ifdef DARLING
 	DarlingImageSnapshot snapshot(fd, stat_buf);
@@ -3855,13 +3924,13 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 				throwf("pread of fat file failed: %d", errno);
 		}
 		else {
-			throw "no matching architecture in universal wrapper";
+			throwMessage("no matching architecture in universal wrapper");
 		}
 	}
 	
 	// try mach-o loader
 	if ( shortPage ) 
-		throw "file too short";
+		throwMessage("file too short");
 
 	if ( isCompatibleMachO(firstPages, path, fd, fileOffset, fileLength) ) {
 
@@ -3873,7 +3942,7 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 			case MH_BUNDLE:
 				break;
 			default:
-				throw "mach-o, but wrong filetype";
+				throwMessage("mach-o, but wrong filetype");
 		}
 
 		uint32_t headerAndLoadCommandsSize = sizeof(macho_header) + mh->sizeofcmds;
@@ -3906,7 +3975,7 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 
 #if __has_feature(ptrauth_calls)
 		if ( !sKeysDisabled && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) && ((mh->cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) )
-			throw "arm64 dylibs cannot be loaded into arm64e processes";
+			throwMessage("arm64 dylibs cannot be loaded into arm64e processes");
 #endif
 		ImageLoader* image = nullptr;
 		{
@@ -3931,7 +4000,7 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 		case MH_CIGAM:
 		case MH_MAGIC_64:
 		case MH_CIGAM_64:
-			throw "mach-o, but wrong architecture";
+			throwMessage("mach-o, but wrong architecture");
 		default:
 		throwf("unknown file type, first eight bytes: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X", 
 			firstPages[0], firstPages[1], firstPages[2], firstPages[3], firstPages[4], firstPages[5], firstPages[6],firstPages[7]);
@@ -4826,7 +4895,7 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 			return NULL;
 		}
 		else
-			throw "image not found";
+			throwMessage("image not found");
 	}
 	else {
 		const char* msgStart = "no suitable image found.  Did find:";
@@ -4841,7 +4910,7 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 			strcat(fullMsg, exceptions[i]);
 			free((void*)exceptions[i]);
 		}
-		throw (const char*)fullMsg;
+		dyld::throwMessage((const char*)fullMsg);
 	}
 }
 
@@ -4903,7 +4972,7 @@ ImageLoader* cloneImage(ImageLoader* image)
 	
 	struct stat stat_buf;
 	if ( fstat(file.getFileDescriptor(), &stat_buf) == -1)
-		throw "stat error";
+		throwMessage("stat error");
 	
 	dyld::LoadContext context;
 	context.useSearchPaths		= false;
@@ -4933,7 +5002,7 @@ ImageLoader* loadFromMemory(const uint8_t* mem, uint64_t len, const char* module
 			len = fileLength;
 		}
 		else {
-			throw "no matching architecture in universal wrapper";
+			throwMessage("no matching architecture in universal wrapper");
 		}
 	}
 
@@ -4954,7 +5023,7 @@ ImageLoader* loadFromMemory(const uint8_t* mem, uint64_t len, const char* module
 		case MH_CIGAM:
 		case MH_MAGIC_64:
 		case MH_CIGAM_64:
-			throw "mach-o, but wrong architecture";
+			throwMessage("mach-o, but wrong architecture");
 		default:
 		throwf("unknown file type, first eight bytes: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X", 
 			mem[0], mem[1], mem[2], mem[3], mem[4], mem[5], mem[6],mem[7]);
@@ -5305,6 +5374,97 @@ static bool findExportedSymbol(const char* name, bool onlyInCoalesced, const Ima
 
 bool flatFindExportedSymbol(const char* name, const ImageLoader::Symbol** sym, const ImageLoader** image)
 {
+	if ( name == NULL )
+		return false;
+
+	FlatExportIndex::LookupResult lr = FlatExportIndex::LookupResult::Fallback;
+	ImageLoader* candidate = NULL;
+
+	allImagesLock();
+		if ( sFlatExportLookupCalls < kFlatExportIndexThreshold ) {
+			++sFlatExportLookupCalls;
+		}
+		else {
+			const uint32_t hideGen = ImageLoader::hideExportsGeneration();
+			if ( sFlatExportHideGen != hideGen || sFlatExportIndexedCount > sAllImages.size() ) {
+				sFlatExportIndex.reset();
+				sFlatExportIndexedCount = 0;
+				sFlatExportHideGen = hideGen;
+			}
+			if ( !sFlatExportIndex.isFallback() && sFlatExportIndexedCount < sAllImages.size() ) {
+				size_t pendingTrieBytes = 0;
+				for ( size_t i = sFlatExportIndexedCount; i < sAllImages.size(); ++i ) {
+					ImageLoader* anImage = sAllImages[i];
+					if ( !anImage->hasHiddenExports() ) {
+						const uint8_t* start = NULL;
+						const uint8_t* end = NULL;
+						if ( !anImage->getExportTrie(start, end) ) {
+							sFlatExportIndex.markFallback();
+							break;
+						}
+						if ( start != NULL && end != NULL && end > start ) {
+							const size_t sz = static_cast<size_t>(end - start);
+							if ( sz <= SIZE_MAX - pendingTrieBytes )
+								pendingTrieBytes += sz;
+							else
+								pendingTrieBytes = SIZE_MAX;
+						}
+					}
+				}
+				if ( !sFlatExportIndex.isFallback() ) {
+					const size_t estAdd = pendingTrieBytes / 24;
+					const size_t curSize = sFlatExportIndex.size();
+					const size_t estTotal = (estAdd <= SIZE_MAX - curSize) ? (curSize + estAdd) : SIZE_MAX;
+					sFlatExportIndex.reserve(estTotal);
+				}
+			}
+			while ( !sFlatExportIndex.isFallback() && sFlatExportIndexedCount < sAllImages.size() ) {
+				const size_t idx = sFlatExportIndexedCount++;
+				ImageLoader* anImage = sAllImages[idx];
+				if ( !anImage->hasHiddenExports() ) {
+					const uint8_t* start = NULL;
+					const uint8_t* end = NULL;
+					if ( !anImage->getExportTrie(start, end) || !sFlatExportIndex.indexTrie(start, end, idx) ) {
+						sFlatExportIndex.markFallback();
+						break;
+					}
+				}
+			}
+			uint16_t imgIdx = 0;
+			lr = sFlatExportIndex.lookup(name, imgIdx);
+			if ( lr == FlatExportIndex::LookupResult::Unique ) {
+				if ( imgIdx < sAllImages.size() && !sAllImages[imgIdx]->hasHiddenExports() )
+					candidate = sAllImages[imgIdx];
+				else
+					lr = FlatExportIndex::LookupResult::Fallback;
+			}
+		}
+	allImagesUnlock();
+
+	if ( lr == FlatExportIndex::LookupResult::Unique ) {
+		const ImageLoader* foundInImage = NULL;
+		*sym = candidate->findExportedSymbol(name, false, &foundInImage);
+		if ( *sym != NULL ) {
+			*image = foundInImage;
+			return true;
+		}
+#if SUPPORT_ACCELERATE_TABLES
+		if ( sAllCacheImagesProxy != NULL ) {
+			if ( sAllCacheImagesProxy->flatFindSymbol(name, false, sym, image, NULL) )
+				return true;
+		}
+#endif
+		return false;
+	}
+	if ( lr == FlatExportIndex::LookupResult::NotFound ) {
+#if SUPPORT_ACCELERATE_TABLES
+		if ( sAllCacheImagesProxy != NULL ) {
+			if ( sAllCacheImagesProxy->flatFindSymbol(name, false, sym, image, NULL) )
+				return true;
+		}
+#endif
+		return false;
+	}
 	return findExportedSymbol(name, false, sym, image);
 }
 
@@ -5870,6 +6030,35 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 }
 
 
+#ifdef DARLING
+// The thread that is inside fork(). Zero if the libdyld in use does not report it.
+static mach_port_t sForkingThread = MACH_PORT_NULL;
+
+void forkPrepare()
+{
+	sForkingThread = mach_thread_self();
+	mach_port_deallocate(mach_task_self(), sForkingThread);
+}
+
+// dlopen() runs initializers without the global dyld lock, under a lock per
+// image. The child of a fork() only has the forking thread, so a lock that any
+// other thread held would never be released and the next dlopen() that reaches
+// that image would spin forever. The forking thread's own locks stay: it may
+// have forked from an initializer and unlocks them on the way out.
+void forkChild()
+{
+	// dladdr(), dlopen() and lazy binding also take spin locks outside the global
+	// dyld lock. Whoever held one does not exist here.
+	sAllImagesLock = 0;
+	sDynamicReferencesLock = 0;
+
+	if ( sForkingThread == MACH_PORT_NULL )
+		return;
+	for (ImageLoader* image : sAllImages)
+		image->releaseInitializerLockUnlessOwnedBy(sForkingThread);
+}
+#endif
+
 void runInitializers(ImageLoader* image)
 {
 	// do bottom up initialization
@@ -6210,8 +6399,15 @@ static uint64_t        kdebug_trace_string(uint32_t debugid, uint64_t str_id, co
 //int             (*amfi_check_dyld_policy_self)(uint64_t input_flags, uint64_t* output_flags);
 #endif
 
+// dyld_sim calls this before it runs the initializers of the images it loaded. The host dyld sends no
+// "before initializers" event to its own monitors either (its notifier protocol has load, unload and main only),
+// so there is nothing to forward.
+static void notifyMonitoringDyldBeforeInitializers()
+{
+}
+
 static const SyscallHelpers sSysCalls = {
-		14,
+		18,
 		// added in version 1
 		&open,
 		&close, 
@@ -6286,7 +6482,17 @@ static const SyscallHelpers sSysCalls = {
 		&fstat,
 		&vm_copy,
 		// Added in version 14
-		&task_dyld_process_info_notify_get
+		&task_dyld_process_info_notify_get,
+		// Added in version 15
+		&fsgetpath,
+		// Added in version 16
+		&getattrlistbulk,
+		// Added in version 17
+		&getattrlist,
+		&getfsstat,
+		&notifyMonitoringDyldBeforeInitializers,
+		// Added in version 18
+		&sysctlbyname,
 };
 
 __attribute__((noinline))
@@ -6314,10 +6520,17 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 		return "stat(dyld_sim) failed";
 
 #ifdef DARLING
+	// As for other images, only a configuration that enforces code signing
+	// needs the mapped bytes to be the verified ones. Otherwise the file
+	// itself is mapped: its pages are shared by all processes, and what is
+	// kept about it by its identity (the verification of its signature,
+	// translations of its code) serves them all.
 	const int originalFD = fd;
 	DarlingImageSnapshot snapshot;
-	if ( const char* error = snapshot.capture(fd, sb) )
-		return error;
+	if ( darlingEnforcesCodeSigning() ) {
+		if ( const char* error = snapshot.capture(fd, sb) )
+			return error;
+	}
 	fd = snapshot.descriptor(fd);
 #endif
 
@@ -7369,7 +7582,31 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 
 	// if this is host dyld, check to see if iOS simulator is being run
 	const char* rootPath = _simple_getenv(envp, "DYLD_ROOT_PATH");
+#ifdef DARLING
+	// QUIRK: DYLD_ROOT_PATH applies only to a simulator program (it starts the
+	// simulator's dyld and roots its libraries); any other program that
+	// inherits it, such as a macOS tool started from a simulator's
+	// environment, ignores it: it neither hands over to <root>/usr/lib/dyld_sim
+	// nor loads libraries from the root, and the variable stays in its
+	// environment. Evidence: black-box observation on macOS 26.7.3 x86_64
+	// (tier 2; a macOS program with usr/lib/dyld_sim and a junk system
+	// library in the named root runs and loads the real library).
+	// Test: tests/src/dyld_root_path_simulator_only.c
+	if ( rootPath != NULL ) {
+		__block bool simulatorProgram = false;
+		((dyld3::MachOFile*)mainExecutableMH)->forEachSupportedPlatform(^(dyld3::Platform platform, uint32_t minOS, uint32_t sdk) {
+			if ( dyld3::MachOFile::isSimulatorPlatform(platform) )
+				simulatorProgram = true;
+		});
+		if ( !simulatorProgram ) {
+			sRootPathIgnored = true;
+			rootPath = NULL;
+		}
+	}
 	if ( (rootPath != NULL) ) {
+#else
+	if ( (rootPath != NULL) ) {
+#endif
 		// look to see if simulator has its own dyld
 		char simDyldPath[PATH_MAX]; 
 		strlcpy(simDyldPath, rootPath, PATH_MAX);
@@ -7505,6 +7742,20 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		checkEnvironmentVariables(envp);
 		defaultUninitializedFallbackPaths(envp);
 	}
+#ifdef DARLING
+	// Darling's own system root, for a program started before the prefix is
+	// the root of the file system (mldr sets this private variable instead of
+	// DYLD_ROOT_PATH, so that it applies to every program). It is not passed
+	// on: the program it is meant for removes it before running another.
+	if ( gLinkContext.rootPaths == NULL ) {
+		const char* systemRoot = _simple_getenv(envp, "__DARLING_SYSTEM_ROOT");
+		if ( (systemRoot != NULL) && (systemRoot[0] == '/') && (strcmp(systemRoot, "/") != 0) ) {
+			gLinkContext.rootPaths = parseColonList(systemRoot, NULL);
+			// as with DYLD_ROOT_PATH, only dyld2 mode applies a root
+			sEnv.hasOverride = true;
+		}
+	}
+#endif
 #if TARGET_OS_OSX
 	switch (gProcessInfo->platform) {
 #if (TARGET_OS_OSX && TARGET_CPU_ARM64)
@@ -8105,6 +8356,9 @@ reloadAllImages:
 			sAllImageOrders.clear();
 			sImagesByPath.clear();
 			sImagesByInstallPath.clear();
+			sFlatExportIndex.reset();
+			sFlatExportIndexedCount = 0;
+			sFlatExportLookupCalls = 0;
 			sNextImageOrder = 0;
 			sImageRoots.clear();
 			sImageFilesNeedingTermination.clear();

@@ -71,7 +71,7 @@ def build_and_run_ptrauth(root, dir, name, extracted)
   out, st = Open3.capture2e('clang', '-std=gnu11', '-Wall', '-Wno-unused-function', '-march=armv8.3-a', '-O1', '-D__arm64__=1',
                             '-fuse-ld=lld', '-DTLV_PTRAUTH_UNIT', "#{root}/tests/tlv-thunk-signing-host.c", unit, '-o', exe, '-lpthread')
   return [:build_failed, out] unless st.success?
-  out, st = Open3.capture2e('timeout', '60', exe)
+  out, st = Open3.capture2e('timeout', '60', exe, rlimit_core: 0)
   return [:skipped, out] if st.exitstatus == 77
   [st.success? && out.include?('RESULT ok') ? :pass : :fail, out]
 end
@@ -84,7 +84,7 @@ def build_and_run(root, dir, name, extracted, defines)
   out, st = Open3.capture2e('clang', '-std=gnu11', '-Wall', '-Wno-unused-function', '-march=armv8.3-a', *defines, '-I', work,
                             "#{root}/tests/tlv-thunk-signing-host.c", '-o', exe, '-lpthread')
   return [:build_failed, out] unless st.success?
-  out, st = Open3.capture2e('timeout', '60', exe)
+  out, st = Open3.capture2e('timeout', '60', exe, rlimit_core: 0)
   return [:skipped, out] if st.exitstatus == 77
   [st.success? && out.include?('RESULT ok') ? :pass : :fail, out]
 end
