@@ -1811,7 +1811,14 @@ struct GotOverrideVerdicts {
 	std::unordered_map<const char*, uint64_t> hits;		// keys point into the cache's string table, which stays mapped
 	std::unordered_set<const char*> misses;
 };
-static std::unordered_map<const ImageLoader*, GotOverrideVerdicts> sGotOverrideVerdicts;
+// A pointer for the same reason as sSplitCacheClassVerdicts: no static constructor runs in dyld.
+static std::unordered_map<const ImageLoader*, GotOverrideVerdicts>* sGotOverrideVerdicts = nullptr;
+static std::unordered_map<const ImageLoader*, GotOverrideVerdicts>& gotOverrideVerdicts()
+{
+	if ( sGotOverrideVerdicts == nullptr )
+		sGotOverrideVerdicts = new std::unordered_map<const ImageLoader*, GotOverrideVerdicts>();
+	return *sGotOverrideVerdicts;
+}
 
 //
 // Helper for std::remove_if
@@ -1901,7 +1908,8 @@ void removeImage(ImageLoader* image)
 		}
 	}
 
-	sGotOverrideVerdicts.clear();	// a verdict may name an address inside this image
+	if ( sGotOverrideVerdicts != nullptr )
+		sGotOverrideVerdicts->clear();	// a verdict may name an address inside this image
 
 	// a record of a cache image that this image stood in for must not outlive it
 	sDiskOverridesOfCacheImages.erase(std::remove_if(sDiskOverridesOfCacheImages.begin(), sDiskOverridesOfCacheImages.end(),
@@ -2159,7 +2167,7 @@ static void overrideSplitCacheGotSlots()
 		// Before libSystem is initialized dyld allocates from a bump allocator that never frees and halts on a block over 200 KB: the launch pass keeps
 		// no verdicts (the saving is in the later dlopen passes)
 		const bool memo = gProcessInfo->libSystemInitialized;
-		GotOverrideVerdicts* verdicts = memo ? &sGotOverrideVerdicts[image] : nullptr;
+		GotOverrideVerdicts* verdicts = memo ? &gotOverrideVerdicts()[image] : nullptr;
 		void (^ensureSiblings)() = ^{
 			if ( !siblingsBuilt ) {
 				siblings = collectReExportSiblings(image);
