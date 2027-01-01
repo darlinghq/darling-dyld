@@ -13,6 +13,12 @@
 #include <random>
 #include <string>
 #include <vector>
+#ifdef DYLD_FLAT_LOOKUP_WIRING
+#include <functional>
+#include <memory>
+#include <utility>
+#endif
+
 namespace {
 
 static void appendUleb(std::vector<uint8_t>& out, uint64_t val)
@@ -518,6 +524,190 @@ static void testIndexingIsPaidForByLinearWork()
 	assert(c.mayExport(0) && c.mayExport(images.size() - 1));
 }
 
+#ifdef DYLD_FLAT_LOOKUP_WIRING
+// Just enough of dyld2.cpp's surroundings to run its flat lookup and removeImage() code.
+struct mach_header;
+
+struct ImageLoader {
+	struct Symbol { bool weak; };
+	typedef void (*CoalesceNotifier)(const Symbol*, const ImageLoader*, const mach_header*);
+	static constexpr unsigned kWeakDefinition = 1;
+	static uint32_t hideGen;
+
+	std::map<std::string, Symbol> exports;
+	std::vector<uint8_t> trie;
+	bool isHidden = false;
+	bool hasTrie = true;
+
+	static uint32_t hideExportsGeneration() { return hideGen; }
+	static uint32_t hash(const char*) { return 0; }
+	bool hasHiddenExports() const { return isHidden; }
+	bool hasCoalescedExports() const { return true; }
+	bool getExportTrie(const uint8_t*& start, const uint8_t*& end) const
+	{
+		start = trie.data();
+		end = start + trie.size();
+		return hasTrie;
+	}
+	const Symbol* findExportedSymbol(const char* name, bool, const ImageLoader** foundIn) const
+	{
+		auto it = exports.find(name);
+		if (it == exports.end())
+			return nullptr;
+		*foundIn = this;
+		return &it->second;
+	}
+	unsigned getExportedSymbolInfo(const Symbol* sym) const { return sym->weak ? kWeakDefinition : 0; }
+	const mach_header* machHeader() const { return nullptr; }
+	const char* getPath() const { return nullptr; }
+	const char* getInstallPath() const { return nullptr; }
+	uint32_t getPathHash() const { return 0; }
+};
+uint32_t ImageLoader::hideGen = 0;
+
+struct NoPathIndex { void remove(uint32_t, ImageLoader*) {} };
+
+static std::vector<std::unique_ptr<ImageLoader>> sOwned;
+static std::vector<ImageLoader*> sAllImages;
+static std::vector<uint64_t> sAllImageOrders;
+static NoPathIndex sImagesByPath, sImagesByInstallPath;
+static size_t sInsertedDylibCount = 0;
+static FlatLookupCache sFlatLookupCache;
+static std::function<void()> sAfterUnlock;
+
+static void allImagesLock() {}
+static void allImagesUnlock()
+{
+	if (sAfterUnlock)
+		std::exchange(sAfterUnlock, nullptr)();
+}
+
+#include "extracted_prod.inc"
+
+static ImageLoader* addImage(const std::map<std::string, bool>& exports)
+{
+	sOwned.push_back(std::make_unique<ImageLoader>());
+	ImageLoader* image = sOwned.back().get();
+	std::vector<std::string> names;
+	for (const auto& e : exports) {
+		image->exports[e.first] = { e.second };
+		names.push_back(e.first);
+	}
+	image->trie = buildTrie(names);
+	sAllImages.push_back(image);
+	sAllImageOrders.push_back(sOwned.size());
+	return image;
+}
+
+static void resetImages()
+{
+	sAllImages.clear();
+	sAllImageOrders.clear();
+	sOwned.clear();
+	sInsertedDylibCount = 0;
+	sFlatLookupCache.reset();
+}
+
+static const ImageLoader* flatFind(const std::string& name)
+{
+	const ImageLoader::Symbol* sym = nullptr;
+	const ImageLoader* image = nullptr;
+	return flatFindExportedSymbol(name.c_str(), &sym, &image) ? image : nullptr;
+}
+
+// Plain linear search, written independently of dyld2.cpp.
+static const ImageLoader* linearFind(const std::string& name)
+{
+	std::vector<ImageLoader*> order(sAllImages);
+	if (sInsertedDylibCount > 0) {
+		order.erase(order.begin());
+		order.insert(order.begin() + static_cast<long>(sInsertedDylibCount), sAllImages[0]);
+	}
+	const ImageLoader* firstWeak = nullptr;
+	for (const ImageLoader* image : order) {
+		auto it = image->exports.find(name);
+		if (image->isHidden || it == image->exports.end())
+			continue;
+		if (!it->second.weak)
+			return image;
+		if (firstWeak == nullptr)
+			firstWeak = image;
+	}
+	return firstWeak;
+}
+
+static void testRandomisedAgainstLinearSearch()
+{
+	std::mt19937 rng(1);
+	auto below = [&rng](size_t n) { return static_cast<size_t>(rng() % n); };
+
+	for (int trial = 0; trial < 300; ++trial) {
+		resetImages();
+		int nextId = 0;
+		auto append = [&]() {
+			std::map<std::string, bool> exports;
+			for (size_t n = below(6); n > 0; --n)
+				exports["_shared" + std::to_string(below(12))] = below(3) == 0;
+			exports["_own" + std::to_string(nextId++)] = below(3) == 0;
+			// A big trie now and then keeps a tail unindexed for a while.
+			for (int n = below(8) == 0 ? 300 : 0; n > 0; --n)
+				exports["_filler" + std::to_string(n)] = false;
+			ImageLoader* image = addImage(exports);
+			image->hasTrie = !(trial % 10 == 0 && below(40) == 0);
+		};
+		const size_t inserted = below(4);
+		for (size_t n = inserted + 1 + below(8); n > 0; --n)
+			append();
+		sInsertedDylibCount = inserted;
+
+		for (int step = 0; step < 200; ++step) {
+			const size_t op = below(20);
+			if (op == 0) {
+				for (size_t n = 1 + below(6); n > 0; --n)
+					append();
+			} else if (op == 1 && sAllImages.size() > inserted + 1) {
+				removeImage(sAllImages[inserted + 1 + below(sAllImages.size() - inserted - 1)]);
+			} else if (op == 2) {
+				ImageLoader* image = sAllImages[below(sAllImages.size())];
+				image->isHidden = !image->isHidden;
+				++ImageLoader::hideGen;
+			}
+			const std::string name = below(2) ? "_shared" + std::to_string(below(14))
+											  : "_own" + std::to_string(below(static_cast<size_t>(nextId) + 1));
+			assert(flatFind(name) == linearFind(name));
+		}
+	}
+}
+
+// Another thread's dlclose between the index answer and the walk.
+static void testRemovalDuringLookup()
+{
+	resetImages();
+	addImage({});
+	ImageLoader* first = addImage({});
+	ImageLoader* second = addImage({});
+	ImageLoader* wanted = addImage({ { "_wanted", false } });
+	addImage({});
+	for (size_t i = 0; i < FlatLookupCache::kBindRun; ++i)
+		assert(flatFind("_wanted") == wanted);
+
+	// The whole list is indexed: the index names a position that the image then leaves.
+	sAfterUnlock = [first] { removeImage(first); };
+	assert(flatFind("_wanted") == wanted);
+
+	for (size_t i = 0; i < FlatLookupCache::kBindRun; ++i)
+		assert(flatFind("_wanted") == wanted);
+	// With an unindexed tail that has the same name, a later image must not answer instead.
+	std::map<std::string, bool> big = { { "_wanted", false } };
+	for (const std::string& name : manyNames())
+		big[name] = false;
+	addImage({}); // keeps the big image past the index after the removal
+	addImage(big);
+	sAfterUnlock = [second] { removeImage(second); };
+	assert(flatFind("_wanted") == wanted);
+}
+#endif
+
 } // namespace
 
 int main()
@@ -527,6 +717,11 @@ int main()
 	testRootTerminalAndMalformedTries();
 	testReserveAndBatchInsert();
 	testLookupRunIndexesOnlyBeforeTheFirstBuild();
-	testIndexingIsPaidForByLinearWork();	printf("dyld-flat-export-index: PASS\n");
+	testIndexingIsPaidForByLinearWork();
+#ifdef DYLD_FLAT_LOOKUP_WIRING
+	testRandomisedAgainstLinearSearch();
+	testRemovalDuringLookup();
+#endif
+	printf("dyld-flat-export-index: PASS\n");
 	return 0;
 }
