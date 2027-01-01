@@ -119,6 +119,8 @@ public:
 	virtual uintptr_t					segPreferredLoadAddress(unsigned int) const;
 	virtual uintptr_t					segActualEndAddress(unsigned int) const;
 	virtual void						registerInterposing(const LinkContext& context);
+	// the address of the function to be replaced, from its place in the __interpose section
+	virtual uintptr_t					interposeReplacee(const LinkContext& context, const uintptr_t* location);
 	virtual uint32_t					sdkVersion() const;
 	virtual uint32_t					minOSVersion() const;
 	virtual const char*					libPath(unsigned int) const;

@@ -1279,6 +1279,11 @@ const char* ImageLoaderMachO::getInstallPath() const
 	return NULL;
 }
 
+uintptr_t ImageLoaderMachO::interposeReplacee(const LinkContext& context, const uintptr_t* location)
+{
+	return *location;
+}
+
 void ImageLoaderMachO::registerInterposing(const LinkContext& context)
 {
 	// mach-o files advertise interposing by having a __DATA __interpose section
@@ -1305,7 +1310,7 @@ void ImageLoaderMachO::registerInterposing(const LinkContext& context)
 								tuple.replacement		= interposeArray[j].replacement;
 								tuple.neverImage		= this;
 								tuple.onlyImage		    = NULL;
-								tuple.replacee			= interposeArray[j].replacee;
+								tuple.replacee			= this->interposeReplacee(context, &interposeArray[j].replacee);
 								// <rdar://problem/25686570> ignore interposing on a weak function that does not exist
 								if ( tuple.replacee == 0 )
 									continue;
