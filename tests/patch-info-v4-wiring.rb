@@ -39,6 +39,11 @@ run_init = dyld2[/^void runInitializers\(ImageLoader\* image\)\n\{.*?^\}/m] or a
 [['initializeMainExecutable', init_main], ['runInitializers', run_init]].each do |name, body|
   abort "#{name} calls overrideSplitCacheGotSlots without dyld's lock (dlopen releases it before the initializers)" if body.include?('overrideSplitCacheGotSlots')
 end
+# dyld runs no static constructors (DYLD_INITIALIZER_SUPPORT=0), so a file-scope map or set must be a pointer allocated at its first write.
+static_maps = dyld2.scan(/^(?:static\s+)?std::(?:unordered_)?(?:map|set)<[^;]*;/m).reject { |d| d.match?(/\)\s*(?:const\s*)?\{/) }
+by_value = static_maps.reject { |d| d.match?(/\*\s*s\w+\s*=\s*nullptr\s*;/) }
+abort "file-scope std map or set by value in dyld2.cpp: #{by_value.inspect}" unless by_value.empty?
+abort 'expected the sSplitCacheClassVerdicts pointer declaration' unless static_maps.any? { |d| d.include?('sSplitCacheClassVerdicts') }
 puts 'ok   the override runs in the bound notification, before the callbacks, at launch from the links of the main program, and in neither initializer pass'
 
 Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
@@ -157,7 +162,7 @@ Dir.mktmpdir('patch-info-v4-wiring-') do |dir|
     }
     // a disk image standing in for cache image `index`, as loadPhase5 records it
     static void shadow(const char *install, uint32_t index) { ImageLoader *i = image(install); sAllImages.push_back(i); sDiskOverridesOfCacheImages.push_back({i, index}); }
-    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); sSplitCacheClassVerdicts.clear(); gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
+    static void reset(DyldSharedCache &cache) { sAllImages.clear(); sDiskOverridesOfCacheImages.clear(); cache.calls.clear(); cache.applied.clear(); cache.lastAddress.clear(); cache.failed.clear(); cache.extraNames.clear(); delete sSplitCacheClassVerdicts; sSplitCacheClassVerdicts = nullptr; gLinkContext.linkingMainExecutable = false; sNotifyObjCMapped = nullptr; cache.logOn.clear(); cache.actionNull.clear(); cache.patchedClients.clear(); cache.actionsOf.clear(); cache.coverageChecks = 0; sReplacedKeepsExports.clear(); sCacheImagesSeen.clear(); sCacheExportersDone.clear(); cache.error = nullptr; cache.patchInfo = true; logged.clear(); }
     static unsigned summaries() { unsigned n = 0; for (const std::string &l : logged) n += l.find("split cache GOT override: patched=") != std::string::npos; return n; }
 
     int main() {
