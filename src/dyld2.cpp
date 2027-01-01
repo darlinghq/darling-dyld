@@ -870,6 +870,7 @@ void logToConsole(const char* format, ...) {
 // because global dyld lock is not held during initialization phase of dlopen()
 // <rdar://problem/16145518> Use OSSpinLockLock to allow yielding
 static OSSpinLock sAllImagesLock = 0;
+static mach_port_t sNotifyingThread = MACH_PORT_NULL;
 
 static void allImagesLock()
 {
@@ -1385,6 +1386,9 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 	if ( (handlers != NULL) || ((state == dyld_image_state_bound) && (sNotifyObjCMapped != NULL)) ) {
 		// don't use a vector because it will use malloc/free and we want notifcation to be low cost
         allImagesLock();
+        // A callback may call dlsym or bind a lazy symbol while holding the image lock.
+        mach_port_t notifier = mach_thread_self();
+        __atomic_store_n(&sNotifyingThread, notifier, __ATOMIC_RELEASE);
 		dyld_image_info	infos[allImagesCount()+1];
         ImageLoader* images[allImagesCount()+1];
         ImageLoader** end = images;
@@ -1549,6 +1553,9 @@ static void notifyBatchPartial(dyld_image_states state, bool orLater, dyld_image
 					unprotected[i]->setReadOnlyDataWritable(false);
 			}
 		}
+        // forkChild clears the parent's port name in the child.
+        if ( __atomic_exchange_n(&sNotifyingThread, MACH_PORT_NULL, __ATOMIC_RELEASE) != MACH_PORT_NULL )
+            mach_port_deallocate(mach_task_self(), notifier);
         allImagesUnlock();
         if ( dontLoadReason != NULL )
             dyld::throwMessage(dontLoadReason);
@@ -5170,7 +5177,17 @@ bool flatFindExportedSymbol(const char* name, const ImageLoader::Symbol** sym, c
 	FlatExportIndex::LookupResult lr = FlatExportIndex::LookupResult::Fallback;
 	ImageLoader* candidate = NULL;
 
-	allImagesLock();
+	// Only the thread delivering notifications already holds sAllImagesLock.
+	// Keep the ordinary lookup path free of Mach calls.
+	bool alreadyLocked = false;
+	if ( __atomic_load_n(&sNotifyingThread, __ATOMIC_ACQUIRE) != MACH_PORT_NULL ) {
+		mach_port_t self = mach_thread_self();
+		alreadyLocked = MACH_PORT_VALID(self) && (self == __atomic_load_n(&sNotifyingThread, __ATOMIC_ACQUIRE));
+		mach_port_deallocate(mach_task_self(), self);
+	}
+	if ( !alreadyLocked )
+		allImagesLock();
+	{
 		if ( sFlatExportLookupCalls < kFlatExportIndexThreshold ) {
 			++sFlatExportLookupCalls;
 		}
@@ -5229,7 +5246,9 @@ bool flatFindExportedSymbol(const char* name, const ImageLoader::Symbol** sym, c
 					lr = FlatExportIndex::LookupResult::Fallback;
 			}
 		}
-	allImagesUnlock();
+	}
+	if ( !alreadyLocked )
+		allImagesUnlock();
 
 	if ( lr == FlatExportIndex::LookupResult::Unique ) {
 		const ImageLoader* foundInImage = NULL;
@@ -5785,6 +5804,7 @@ void forkChild()
 	// dladdr(), dlopen() and lazy binding also take spin locks outside the global
 	// dyld lock. Whoever held one does not exist here.
 	sAllImagesLock = 0;
+	__atomic_store_n(&sNotifyingThread, MACH_PORT_NULL, __ATOMIC_RELEASE);
 	sDynamicReferencesLock = 0;
 
 	if ( sForkingThread == MACH_PORT_NULL )
