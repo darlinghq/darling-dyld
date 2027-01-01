@@ -67,6 +67,7 @@ public:
 
 protected:
 	virtual void						doInterpose(const LinkContext& context);
+	virtual uintptr_t					interposeReplacee(const LinkContext& context, const uintptr_t* location);
 	virtual void						dynamicInterpose(const LinkContext& context);
 	virtual void						setDyldInfo(const dyld_info_command*) {}
 	virtual void						setChainedFixups(const linkedit_data_command*) {}
