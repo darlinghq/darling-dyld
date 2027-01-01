@@ -2810,6 +2810,20 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
 	p(mapped, init, unmapped);
 }
 
+void _dyld_objc_register_callbacks(const _dyld_objc_callbacks* callbacks)
+{
+	if ( gUseDyld3 )
+		dyld3::halt("_dyld_objc_register_callbacks is not supported in dyld3 mode");
+
+	DYLD_LOCK_THIS_BLOCK;
+    typedef void (*funcType)(const _dyld_objc_callbacks*);
+    static funcType __ptrauth_dyld_function_ptr p = NULL;
+
+	if(p == NULL)
+	    dyld_func_lookup_and_resign("__dyld_objc_register_callbacks", &p);
+	p(callbacks);
+}
+
 void _dyld_missing_symbol_abort()
 {
     return dyld3::_dyld_missing_symbol_abort();
