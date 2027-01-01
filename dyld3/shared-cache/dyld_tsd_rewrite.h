@@ -38,12 +38,17 @@
 #ifndef __DYLD_TSD_REWRITE__
 #define __DYLD_TSD_REWRITE__
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #define DYLD_A64_MRS_TPIDRRO_EL0   0xD53BD060u
 #define DYLD_A64_MRS_TPIDR_EL0     0xD53BD040u
 #define DYLD_A64_MRS_MASK          0xFFFFFFE0u
+#define DYLD_A64_MRS_TPIDR_ANY_MASK 0xFFFFFFC0u
 #define DYLD_A64_LDR_X_UOFFSET     0xF9400000u
 #define DYLD_A64_CBNZ_X_PLUS8      0xB5000040u   // cbnz Xt, .+8
 #define DYLD_A64_B                 0x14000000u
@@ -94,6 +99,77 @@ static inline bool dyld_tsd_build_veneer(uint32_t* code, uintptr_t veneer, uintp
     code[3] = DYLD_A64_UDF_TSD_TRAP | reg;
     code[4] = back;
     return true;
+}
+
+// ---- TSD base read pairs in images loaded from disk ------------------------
+//
+// libsyscall's os/tsd.h reads the base as `mrs Xt, TPIDRRO_EL0` then
+// `and Xd, Xt, #~7` (Xd may equal Xt). The pair is rewritten in place to
+// `mrs Xt, TPIDR_EL0` then `ldr Xd, [Xt, #slot]`, not with veneers: code may
+// be copied elsewhere at run time (CoreCLR's write barrier), and only the
+// in-place form is position independent. Mirrors mldr_tsd_read_pair() and
+// mldr_tsd_patch_pair() in darling's src/startup/mldr/tsd_rewrite.h.
+
+#define DYLD_A64_AND_X_CLEAR_LOW3  0x927DF000u   // and Xd, Xn, #~7
+#define DYLD_A64_AND_X_MASK        0xFFFFFC00u   // all but Rn and Rd
+
+// True for such a pair with neither register 31; stores d.
+static inline bool dyld_tsd_read_pair(uint32_t first, uint32_t second, uint32_t* dest)
+{
+    uint32_t base;
+    if ( !dyld_tsd_is_tpidrro_read(first, &base) || base == 31 )
+        return false;
+    if ( (second & DYLD_A64_AND_X_MASK) != DYLD_A64_AND_X_CLEAR_LOW3 )
+        return false;
+    if ( ((second >> 5) & 0x1F) != base || (second & 0x1F) == 31 )
+        return false;
+    *dest = second & 0x1F;
+    return true;
+}
+
+// Rewrites a pair accepted by dyld_tsd_read_pair(). `slot` must be valid.
+static inline void dyld_tsd_patch_pair(uint32_t* pair, uint32_t dest, unsigned long slot)
+{
+    uint32_t base = pair[0] & 0x1F;
+    pair[0] = DYLD_A64_MRS_TPIDR_EL0 | base;
+    pair[1] = DYLD_A64_LDR_X_UOFFSET | ((uint32_t)(slot / 8) << 10) | (base << 5) | dest;
+}
+
+static inline const uint32_t* dyld_tsd_find_masked_scalar(const uint32_t* cur,
+                                                          const uint32_t* end,
+                                                          uint32_t mask,
+                                                          uint32_t pattern)
+{
+    for (; cur < end; ++cur) {
+        if ( (*cur & mask) == pattern )
+            return cur;
+    }
+    return end;
+}
+
+// Returns the first pointer in [cur, end) where (*p & mask) == pattern, or `end`.
+static inline const uint32_t* dyld_tsd_find_masked(const uint32_t* cur,
+                                                   const uint32_t* end,
+                                                   uint32_t mask,
+                                                   uint32_t pattern)
+{
+    if ( cur >= end )
+        return end;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t vmask = vdupq_n_u32(mask);
+    const uint32x4_t vpat = vdupq_n_u32(pattern);
+    while ( (size_t)(end - cur) >= 16 ) {
+        uint32x4_t a = vceqq_u32(vandq_u32(vld1q_u32(cur), vmask), vpat);
+        uint32x4_t b = vceqq_u32(vandq_u32(vld1q_u32(cur + 4), vmask), vpat);
+        uint32x4_t c = vceqq_u32(vandq_u32(vld1q_u32(cur + 8), vmask), vpat);
+        uint32x4_t d = vceqq_u32(vandq_u32(vld1q_u32(cur + 12), vmask), vpat);
+        uint32x4_t any = vorrq_u32(vorrq_u32(a, b), vorrq_u32(c, d));
+        if ( __builtin_expect(vmaxvq_u32(any) != 0, 0) )
+            return dyld_tsd_find_masked_scalar(cur, cur + 16, mask, pattern);
+        cur += 16;
+    }
+#endif
+    return dyld_tsd_find_masked_scalar(cur, end, mask, pattern);
 }
 
 // ---- CPU number reads -------------------------------------------------------

@@ -67,7 +67,7 @@ class SearchDirCache {
 public:
 	static constexpr size_t kMaxCachedDirs = 128;
 	static constexpr size_t kMaxEntriesPerDir = 4096;
-	static constexpr size_t kMaxArenaBytes = 1024 * 1024;
+	static constexpr size_t kMaxArenaBytes = 128 * 1024;
 
 	constexpr SearchDirCache() = default;
 	~SearchDirCache() { clear(); }
@@ -262,9 +262,12 @@ private:
 				nextCap *= 2;
 			if (nextCap > kMaxArenaBytes)
 				nextCap = kMaxArenaBytes;
-			char* nextArena = (char*)realloc(rec.arena, nextCap);
+			char* nextArena = (char*)malloc(nextCap);
 			if (nextArena == nullptr)
 				return false;
+			if (rec.arena != nullptr && rec.arenaUsed != 0)
+				memcpy(nextArena, rec.arena, rec.arenaUsed);
+			free(rec.arena);
 			rec.arena = nextArena;
 			rec.arenaCap = nextCap;
 		}

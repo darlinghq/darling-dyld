@@ -60,6 +60,9 @@ public:
 	virtual bool						getCachedReExports(const ReExportInfo*& entries, unsigned int& count) const;
 	virtual void						doBind(const LinkContext& context, bool forceLazysBound, const ImageLoader* reExportParent);
 	virtual void						doBindJustLazies(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher);
+#if defined(DARLING) && defined(__arm64__)
+	void								bindLazyPointersAtLaunch(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher);
+#endif
 	virtual uintptr_t					doBindLazySymbol(uintptr_t* lazyPointer, const LinkContext& context,
 														 DyldSharedCache::DataConstLazyScopedWriter& patcher);
 	virtual uintptr_t					doBindFastLazySymbol(uint32_t lazyBindingInfoOffset, const LinkContext& context, void (*lock)(), void (*unlock)());
@@ -70,6 +73,9 @@ public:
 	virtual	void						updateUsesCoalIterator(CoalIterator&, uintptr_t newAddr, ImageLoader* target, unsigned targetIndex, const LinkContext& context);
 	virtual void						registerInterposing(const LinkContext& context);
 	virtual bool						usesChainedFixups() const;
+#ifdef DARLING
+	virtual const char*					collectMissingReferrer() const;
+#endif
 	virtual void						setReadOnlyDataWritable(bool writable) const;
 
 protected:
@@ -85,6 +91,7 @@ protected:
 	virtual	void						rebase(const LinkContext& context, uintptr_t slide);
 	virtual const ImageLoader::Symbol*	findShallowExportedSymbol(const char* name, const ImageLoader** foundIn, const ExportLookup* parent = nullptr) const;
 	virtual bool						containsSymbol(const void* addr) const;
+	virtual bool						getExportTrie(const uint8_t*& start, const uint8_t*& end) const;
 	virtual uintptr_t					exportedSymbolAddress(const LinkContext& context, const Symbol* symbol, const ImageLoader* requestor, bool runResolver) const;
 	virtual bool						exportedSymbolIsWeakDefintion(const Symbol* symbol) const;
 	virtual const char*					exportedSymbolName(const Symbol* symbol) const;

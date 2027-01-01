@@ -83,6 +83,10 @@ namespace dyld {
 	extern void					preflight(ImageLoader* image, const ImageLoader::RPathChain& loaderRPaths, unsigned cacheIndex);
 	extern void					link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const ImageLoader::RPathChain& loaderRPaths, unsigned cacheIndex);
 	extern void					runInitializers(ImageLoader* image);
+#ifdef DARLING
+	extern void					forkPrepare();
+	extern void					forkChild();
+#endif
 	extern void					runImageStaticTerminators(ImageLoader* image);	
 	extern const char*			getExecutablePath();
 	extern bool					validImage(const ImageLoader*);

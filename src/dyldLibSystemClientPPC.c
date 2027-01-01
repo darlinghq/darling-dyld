@@ -358,6 +358,35 @@ uint32_t dyld_get_program_min_os_version(void)
 	return min_os_version(_dyld_get_image_header(0));
 }
 
+static uint64_t version_token(uint32_t version)
+{
+	union { dyld_build_version_t build; uint64_t token; } u = { .build = { PLATFORM_MACOS, version } };
+	return u.token;
+}
+
+uint64_t dyld_get_program_sdk_version_token(void)
+{
+	return version_token(dyld_get_program_sdk_version());
+}
+
+uint64_t dyld_get_program_minos_version_token(void)
+{
+	return version_token(dyld_get_program_min_os_version());
+}
+
+dyld_platform_t dyld_version_token_get_platform(uint64_t token)
+{
+	union { uint64_t token; dyld_build_version_t build; } u = { .token = token };
+	return u.build.platform;
+}
+
+bool dyld_version_token_at_least(uint64_t token, dyld_build_version_t version)
+{
+	union { uint64_t token; dyld_build_version_t build; } u = { .token = token };
+	// an empty token is at least nothing, not even {0, 0}
+	return u.build.platform != 0 && u.build.platform == version.platform && u.build.version >= version.version;
+}
+
 /* dyld2 runs on the stack of the process and does not allocate a protected stack of its own: the range is empty */
 void _dyld_stack_range(const void **stackBottom, const void **stackTop)
 {
