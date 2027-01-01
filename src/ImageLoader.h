@@ -102,9 +102,9 @@ public:
 	#define SUPPORT_ROOT_PATH				TARGET_OS_SIMULATOR
 #else
 	#define SPLIT_SEG_SHARED_REGION_SUPPORT 0
-	#define SPLIT_SEG_DYLIB_SUPPORT			__i386__
+	#define SPLIT_SEG_DYLIB_SUPPORT			(__i386__ || __ppc__)
 	#define PREBOUND_IMAGE_SUPPORT			(__i386__ || __ppc__)
-	#define TEXT_RELOC_SUPPORT				__i386__
+	#define TEXT_RELOC_SUPPORT				(__i386__ || __ppc__)
 	#define SUPPORT_OLD_CRT_INITIALIZATION	__i386__
 	#define SUPPORT_LC_DYLD_ENVIRONMENT		1
 	#define SUPPORT_VERSIONED_PATHS			1
@@ -135,6 +135,7 @@ public:
 // utilities
 namespace dyld {
 	extern __attribute__((noreturn)) void throwf(const char* format, ...)  __attribute__((format(printf, 1, 2)));
+	extern __attribute__((noreturn)) void throwMessage(const char* message);
 	extern void log(const char* format, ...)  __attribute__((format(printf, 1, 2)));
 	extern void warn(const char* format, ...)  __attribute__((format(printf, 1, 2)));
 	extern const char* mkstringf(const char* format, ...)  __attribute__((format(printf, 1, 2)));
@@ -420,6 +421,10 @@ public:
 
 										// get path this image is intended to be placed on disk or NULL if no preferred install location
 	virtual const char*					getInstallPath() const = 0;
+#ifdef DARLING
+	// the referrer name in the records of DARLING_DYLD_COLLECT_MISSING; NULL for an image that cannot go on past a missing symbol
+	virtual const char*					collectMissingReferrer() const { return NULL; }
+#endif
 
 										// image was loaded with NSADDIMAGE_OPTION_MATCH_FILENAME_BY_INSTALLNAME and all clients are looking for install path
 	bool								matchInstallPath() const;
@@ -430,6 +435,18 @@ public:
 	
 										// check if this image's exported symbols should be ignored when linking other images 
 	bool								hasHiddenExports() const;
+
+										// generation counter bumped whenever any image changes export visibility
+	static uint32_t						hideExportsGeneration() {
+											return __atomic_load_n(&fgHideExportsGeneration, __ATOMIC_ACQUIRE);
+										}
+
+										// expose compressed export trie range [start, end) if this image uses one
+	virtual bool						getExportTrie(const uint8_t*& start, const uint8_t*& end) const {
+											start = nullptr;
+											end = nullptr;
+											return false;
+										}
 	
 										// checks if this image is already linked into the process
 	bool								isLinked() const;
@@ -872,6 +889,7 @@ protected:
 	static uint32_t				fgTotalPossibleLazyBindFixups;
 	static uint32_t				fgTotalSegmentsMapped;
 	static uint32_t				fgSymbolTrieSearchs;
+	static uint32_t				fgHideExportsGeneration;
 	static uint64_t				fgTotalBytesMapped;
 	static uint64_t				fgTotalLoadLibrariesTime;
 public:
@@ -905,6 +923,14 @@ protected:
 	};
 	void						recursiveSpinLock(recursive_lock&);
 	void						recursiveSpinUnLock();
+#ifdef DARLING
+public:
+	// in the child of a fork(): drop the initializer lock if a thread other than the forking one holds it
+	void						releaseInitializerLockUnlessOwnedBy(mach_port_t thread) {
+		if ( fInitializerRecursiveLock != NULL && fInitializerRecursiveLock->thread != thread )
+			fInitializerRecursiveLock = NULL;
+	}
+#endif
 
 private:
 	const ImageLoader::Symbol*	findExportedSymbolInDependentImagesExcept(const char* name, const ImageLoader** dsiStart, 

@@ -54,3 +54,59 @@ on-flat rc=0
   collect-missing-flat	_collectMissingFunctionB	flat	-2	strong	lazy	trap
   collect-missing-flat	_collectMissingFunctionC	flat	-2	strong	lazy	trap
   collect-missing-flat	_kCollectMissingData	flat	-2	strong	nonlazy	guard
+off-nolib rc=134
+  Library not loaded: @executable_path/libcollectabsent.dylib
+on-nolib-present rc=0
+  REACHED main present
+  collect-missing-nolib	(library)	@executable_path/libcollectabsent.dylib	1	strong	-	absent
+  collect-missing-nolib	(library)	@executable_path/libcollectabsentweak.dylib	2	weak	-	absent
+  collect-missing-nolib	_collectAbsentFunction	@executable_path/libcollectabsent.dylib	1	strong	lazy	trap
+  collect-missing-nolib	_collectAbsentWeakFunction	@executable_path/libcollectabsentweak.dylib	2	weak	nonlazy	zero
+  collect-missing-nolib	_kCollectAbsentData	@executable_path/libcollectabsent.dylib	1	strong	nonlazy	guard
+on-nolib-call rc=134
+  REACHED main call
+  collected missing symbol was called: _collectAbsentFunction
+  collect-missing-nolib	(library)	@executable_path/libcollectabsent.dylib	1	strong	-	absent
+  collect-missing-nolib	(library)	@executable_path/libcollectabsentweak.dylib	2	weak	-	absent
+  collect-missing-nolib	_collectAbsentFunction	@executable_path/libcollectabsent.dylib	1	strong	lazy	trap
+  collect-missing-nolib	_collectAbsentWeakFunction	@executable_path/libcollectabsentweak.dylib	2	weak	nonlazy	zero
+  collect-missing-nolib	_kCollectAbsentData	@executable_path/libcollectabsent.dylib	1	strong	nonlazy	guard
+on-nolib-data rc=139 (SIGSEGV or SIGBUS)
+  REACHED main data
+  collect-missing-nolib	(library)	@executable_path/libcollectabsent.dylib	1	strong	-	absent
+  collect-missing-nolib	(library)	@executable_path/libcollectabsentweak.dylib	2	weak	-	absent
+  collect-missing-nolib	_collectAbsentFunction	@executable_path/libcollectabsent.dylib	1	strong	lazy	trap
+  collect-missing-nolib	_collectAbsentWeakFunction	@executable_path/libcollectabsentweak.dylib	2	weak	nonlazy	zero
+  collect-missing-nolib	_kCollectAbsentData	@executable_path/libcollectabsent.dylib	1	strong	nonlazy	guard
+on-nolib-preflight rc=0
+  REACHED main preflight
+  collect-missing-nolib	(library)	@executable_path/libcollectabsent.dylib	1	strong	-	absent
+  collect-missing-nolib	(library)	@executable_path/libcollectabsentweak.dylib	2	weak	-	absent
+  collect-missing-nolib	_collectAbsentFunction	@executable_path/libcollectabsent.dylib	1	strong	lazy	trap
+  collect-missing-nolib	_collectAbsentWeakFunction	@executable_path/libcollectabsentweak.dylib	2	weak	nonlazy	zero
+  collect-missing-nolib	_kCollectAbsentData	@executable_path/libcollectabsent.dylib	1	strong	nonlazy	guard
+on-nolib-dlopen rc=0
+  REACHED main dlopen
+  collect-missing-nolib	(library)	@executable_path/libcollectabsent.dylib	1	strong	-	absent
+  collect-missing-nolib	(library)	@executable_path/libcollectabsentweak.dylib	2	weak	-	absent
+  collect-missing-nolib	_collectAbsentFunction	@executable_path/libcollectabsent.dylib	1	strong	lazy	trap
+  collect-missing-nolib	_collectAbsentWeakFunction	@executable_path/libcollectabsentweak.dylib	2	weak	nonlazy	zero
+  collect-missing-nolib	_kCollectAbsentData	@executable_path/libcollectabsent.dylib	1	strong	nonlazy	guard
+  collect-missing-nolib.bundle	(library)	@executable_path/libcollectabsent.dylib	1	strong	-	absent
+  collect-missing-nolib.bundle	_collectAbsentFunction	@executable_path/libcollectabsent.dylib	1	strong	lazy	trap
+  collect-missing-nolib.bundle	_kCollectAbsentData	@executable_path/libcollectabsent.dylib	1	strong	nonlazy	guard
+on-chained-present rc=0
+  REACHED main present
+  collect-missing-nolib-chained	(library)	@executable_path/libcollectabsent.dylib	1	strong	-	absent
+  collect-missing-nolib-chained	(library)	@executable_path/libcollectabsentweak.dylib	2	weak	-	absent
+  collect-missing-nolib-chained	_collectAbsentFunction	@executable_path/libcollectabsent.dylib	1	strong	chained	trap
+  collect-missing-nolib-chained	_collectAbsentWeakFunction	@executable_path/libcollectabsentweak.dylib	2	weak	chained	zero
+  collect-missing-nolib-chained	_kCollectAbsentData	@executable_path/libcollectabsent.dylib	1	strong	chained	guard
+on-chained-call rc=134
+  REACHED main call
+  collected missing symbol was called: _collectAbsentFunction
+  collect-missing-nolib-chained	(library)	@executable_path/libcollectabsent.dylib	1	strong	-	absent
+  collect-missing-nolib-chained	(library)	@executable_path/libcollectabsentweak.dylib	2	weak	-	absent
+  collect-missing-nolib-chained	_collectAbsentFunction	@executable_path/libcollectabsent.dylib	1	strong	chained	trap
+  collect-missing-nolib-chained	_collectAbsentWeakFunction	@executable_path/libcollectabsentweak.dylib	2	weak	chained	zero
+  collect-missing-nolib-chained	_kCollectAbsentData	@executable_path/libcollectabsent.dylib	1	strong	chained	guard

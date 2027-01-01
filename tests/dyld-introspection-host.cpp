@@ -73,6 +73,39 @@ extern "C" {
   }
 }
 
+// the shared cache libdyld reports as mapped: NULL means none
+static const void* gRange = NULL;
+static size_t gRangeLength = 0;
+static unsigned char gCacheUUID[16];
+extern "C" {
+  const void* _dyld_get_shared_cache_range(size_t* length) { *length = gRange != NULL ? gRangeLength : 0; return gRange; }
+  int _simple_dprintf(int, const char*, ...) { return 0; }
+  bool _dyld_get_shared_cache_uuid(uuid_t uuid) { if ( gRange == NULL ) return false; memcpy(uuid, gCacheUUID, 16); return true; }
+}
+
+// Stands in for dyld3/shared-cache/DyldSharedCache.cpp (forEachImage at :298, unslidLoadAddress at :504 of this repo): the legacy image
+// table, the mappings[0].fileOffset guard and the alias rule. The tests below check how the definitions wire it up, not the walk itself.
+uint64_t DyldSharedCache::unslidLoadAddress() const
+{
+  return ((const dyld_cache_mapping_info*)((const char*)this + header.mappingOffset))[0].address;
+}
+void DyldSharedCache::forEachImage(std::function<void(const mach_header* mh, const char* installName)> handler) const
+{
+  const dyld_cache_image_info* dylibs = (const dyld_cache_image_info*)((const char*)this + header.imagesOffset);
+  const dyld_cache_mapping_info* mappings = (const dyld_cache_mapping_info*)((const char*)this + header.mappingOffset);
+  if ( mappings[0].fileOffset != 0 )
+    return;
+  uint64_t firstImageOffset = 0;
+  for (uint32_t i = 0; i < header.imagesCount; ++i) {
+    uint64_t offset = dylibs[i].address - mappings[0].address;
+    if ( firstImageOffset == 0 )
+      firstImageOffset = offset;
+    if ( dylibs[i].pathFileOffset < firstImageOffset )
+      continue;
+    handler((const mach_header*)((const char*)this + offset), (const char*)this + dylibs[i].pathFileOffset);
+  }
+}
+
 struct Seg { char name[64]; uint64_t addr, size; int perm; };
 static unsigned char kUUID[16], kUUID2[16];
 
@@ -92,6 +125,127 @@ static int contentReads(dyld_image_t im, const char* name, const void** content,
   *found = dyld_image_content_for_segment(im, name, [&](const void* c, uint64_t a, uint64_t s) { ++reads; *content = c; *addr = a; *size = s; });
   return reads;
 }
+
+// ---- a synthetic shared cache in memory: header, one mapping, an image table, three images and an alias path ----
+// The layouts are those of dyld3/shared-cache/dyld_cache_format.h of this repo (included by the script).
+alignas(4096) static unsigned char gCacheBuf[0x4000];
+static const uint64_t kCacheUnslid = 0x180000000ull;   // the address the cache was built for; gCacheBuf is where it is mapped
+static const size_t kRangeLength = 0x3800;                 // not the size of the buffer
+static const uint32_t kImageOffset[3] = { 0x1000, 0x2000, 0x3000 };
+static const uint32_t kPathInImage[3] = { 512, 640, 768 };   // the path of a real image lies inside the image, an alias path before the first one
+
+static void placeImage(uint32_t slot, uint32_t magic, const char* installName, const char* path, unsigned char uuidFirst)
+{
+  ImageBuf im;
+  begin(im, magic);
+  addUUID(im, uuidFirst);
+  addInstallName(im, installName, 24);
+  addSegment(im, "__TEXT", kCacheUnslid + kImageOffset[slot], 0x1000, 0x1000, 5, 5);
+  memcpy(im.bytes + kPathInImage[slot], path, strlen(path) + 1);
+  memcpy(gCacheBuf + kImageOffset[slot], im.bytes, sizeof(im.bytes));
+}
+
+static void buildCache()
+{
+  memset(gCacheBuf, 0, sizeof(gCacheBuf));
+  dyld_cache_header* h = (dyld_cache_header*)gCacheBuf;
+  memcpy(h->magic, "dyld_v1  arm64e", 16);
+  for (int i = 0; i != 16; ++i) { h->uuid[i] = 0x40 + i; gCacheUUID[i] = 0x40 + i; }
+  h->mappingOffset = 0x400; h->mappingCount = 1;
+  dyld_cache_mapping_info* m = (dyld_cache_mapping_info*)(gCacheBuf + 0x400);
+  m->address = kCacheUnslid; m->size = sizeof(gCacheBuf); m->fileOffset = 0; m->maxProt = 5; m->initProt = 5;
+  h->imagesOffset = 0x500; h->imagesCount = 4;
+  strcpy((char*)gCacheBuf + 0x700, "/usr/lib/aliasX.dylib");
+  placeImage(0, MH_MAGIC_64, "@rpath/cacheX.dylib", "/usr/lib/cacheX.dylib", 0x50);
+  placeImage(1, MH_MAGIC_64, "@rpath/cacheY.dylib", "/usr/lib/cacheY.dylib", 0x60);   // the last entry of the table
+  placeImage(2, MH_MAGIC, "@rpath/cacheZ.dylib", "/usr/lib/cacheZ32.dylib", 0x70);     // 32-bit: skipped
+  dyld_cache_image_info* infos = (dyld_cache_image_info*)(gCacheBuf + 0x500);
+  infos[0] = { kCacheUnslid + kImageOffset[0], 0, 0, kImageOffset[0] + kPathInImage[0], 0 };
+  infos[1] = { kCacheUnslid + kImageOffset[0], 0, 0, 0x700, 0 };                       // an alias of the first image
+  infos[2] = { kCacheUnslid + kImageOffset[2], 0, 0, kImageOffset[2] + kPathInImage[2], 0 };
+  infos[3] = { kCacheUnslid + kImageOffset[1], 0, 0, kImageOffset[1] + kPathInImage[1], 0 };
+  gRange = gCacheBuf; gRangeLength = kRangeLength;
+}
+
+static void checkCache(dyld_process_t cur)
+{
+  buildCache();
+  dyld_process_snapshot_t snap = dyld_process_snapshot_create_for_process(cur, NULL);
+  dyld_shared_cache_t cache = dyld_process_snapshot_get_shared_cache(snap);
+  EXPECT(cache != NULL);
+  EXPECT(dyld_process_snapshot_get_shared_cache(snap) == cache);   // stable
+  uuid_t u; memset(u, 0xee, sizeof(u));
+  dyld_shared_cache_copy_uuid(cache, &u);
+  EXPECT(memcmp(u, gCacheUUID, 16) == 0);
+  EXPECT(dyld_shared_cache_get_base_address(cache) == (uint64_t)(uintptr_t)gCacheBuf);
+  EXPECT(dyld_shared_cache_get_mapped_size(cache) == kRangeLength);
+  EXPECT(dyld_shared_cache_is_mapped_private(cache));
+  int installed = 0; bool same = true;
+  dyld_for_each_installed_shared_cache([&](dyld_shared_cache_t c) { ++installed; same = same && c == cache; });
+  EXPECT(installed == 1 && same);
+  // a handle that is not the mapped cache answers like NULL
+  dyld_shared_cache_t bogus = (dyld_shared_cache_t)0x1234;
+  EXPECT(dyld_shared_cache_get_base_address(bogus) == 0 && dyld_shared_cache_get_mapped_size(bogus) == 0 && !dyld_shared_cache_is_mapped_private(bogus));
+  memset(u, 0xee, sizeof(u));
+  dyld_shared_cache_copy_uuid(bogus, &u);
+  unsigned char zero[16] = {};
+  EXPECT(memcmp(u, zero, 16) == 0);
+  int visits = 0;
+  dyld_shared_cache_for_each_image(bogus, [&](dyld_image_t) { ++visits; });
+  EXPECT(visits == 0);
+
+  // the images: X and Y in table order, no alias, no 32-bit image; the segments are slid, the paths come from the cache
+  const uint64_t slide = (uint64_t)(uintptr_t)gCacheBuf - kCacheUnslid;
+  dyld_image_t kept[2] = { NULL, NULL };
+  const char* wantPath[2] = { "/usr/lib/cacheX.dylib", "/usr/lib/cacheY.dylib" };
+  const char* wantName[2] = { "@rpath/cacheX.dylib", "@rpath/cacheY.dylib" };
+  visits = 0;
+  dyld_shared_cache_for_each_image(cache, [&](dyld_image_t im) {
+    if ( visits < 2 ) {
+      const int k = visits;
+      EXPECT(dyld_image_get_file_path(im) != NULL && strcmp(dyld_image_get_file_path(im), wantPath[k]) == 0);
+      EXPECT(dyld_image_get_installname(im) != NULL && strcmp(dyld_image_get_installname(im), wantName[k]) == 0);
+      uuid_t iu; memset(iu, 0xee, sizeof(iu));
+      EXPECT(dyld_image_copy_uuid(im, &iu) && iu[0] == 0x50 + 0x10 * k);
+      Seg segs[2]; bool any = false;
+      EXPECT(segmentsOf(im, segs, 2, &any) == 1 && any && strcmp(segs[0].name, "__TEXT") == 0 && segs[0].size == 0x1000 && segs[0].perm == 5);
+      EXPECT(segs[0].addr == (uint64_t)(uintptr_t)(gCacheBuf + kImageOffset[k]) && segs[0].addr == kCacheUnslid + kImageOffset[k] + slide);
+      const void* content = NULL; uint64_t raddr = 0, rsize = 0; bool found = false;
+      EXPECT(contentReads(im, "__TEXT", &content, &raddr, &rsize, &found) == 1 && found && content == gCacheBuf + kImageOffset[k]);
+    }
+    if ( visits < 2 )
+      kept[visits] = im;
+    ++visits;
+  });
+  EXPECT(visits == 2);
+  // the handles stay valid after the block returned (the mapped cache is never unmapped)
+  for (int k = 0; k != 2; ++k) {
+    uuid_t iu; memset(iu, 0xee, sizeof(iu));
+    EXPECT(kept[k] != NULL && strcmp(dyld_image_get_file_path(kept[k]), wantPath[k]) == 0 && dyld_image_copy_uuid(kept[k], &iu) && iu[0] == 0x50 + 0x10 * k);
+  }
+  // a second walk hands out the same objects
+  int again = 0; bool sameObjects = true;
+  dyld_shared_cache_for_each_image(cache, [&](dyld_image_t im) { sameObjects = sameObjects && again < 2 && im == kept[again]; ++again; });
+  EXPECT(again == 2 && sameObjects);
+  dyld_process_snapshot_dispose(snap);
+
+  // the cache goes away: no handle, nothing visited, the NULL answers
+  gRange = NULL;
+  snap = dyld_process_snapshot_create_for_process(cur, NULL);
+  EXPECT(dyld_process_snapshot_get_shared_cache(snap) == NULL);
+  dyld_process_snapshot_dispose(snap);
+  installed = 0;
+  dyld_for_each_installed_shared_cache([&](dyld_shared_cache_t) { ++installed; });
+  EXPECT(installed == 0);
+  visits = 0;
+  dyld_shared_cache_for_each_image(cache, [&](dyld_image_t) { ++visits; });
+  EXPECT(visits == 0 && dyld_shared_cache_get_base_address(cache) == 0 && !dyld_shared_cache_is_mapped_private(cache));
+  memset(u, 0xee, sizeof(u));
+  dyld_shared_cache_copy_uuid(cache, &u);
+  EXPECT(memcmp(u, zero, 16) == 0);
+}
+
+static void testSharedCache(dyld_process_t cur) { checkCache(cur); }
 
 int main()
 {
@@ -131,8 +285,10 @@ int main()
   EXPECT(readPort != NULL && kr == KERN_SUCCESS);
   kr = -1;
   EXPECT(dyld_process_create_for_task(0x777, &kr) == NULL);
-  EXPECT(kr == KERN_NOT_SUPPORTED);
+  EXPECT(kr == KERN_FAILURE);
   EXPECT(dyld_process_create_for_task(0x777, NULL) == NULL);
+  kr = -1;
+  EXPECT(dyld_process_create_for_task(0, &kr) == NULL && kr == KERN_FAILURE);   // MACH_PORT_NULL: macOS answers KERN_FAILURE
   dyld_process_t same2 = dyld_process_create_for_task(mach_task_self(), NULL);
   EXPECT(same2 != NULL);
   kr = -1;
@@ -217,7 +373,7 @@ int main()
   EXPECT(contentReads(imgs[3], "__DATA", &content, &raddr, &rsize, &found) == 0 && !found);
   EXPECT(contentReads(NULL, kSixteen, &content, &raddr, &rsize, &found) == 0 && !found);
 
-  // shared caches: none is ever reported
+  // shared caches: libdyld reports none as mapped, so none is ever reported
   EXPECT(dyld_process_snapshot_get_shared_cache(snap) == NULL);
   int cacheCalls = 0;
   dyld_for_each_installed_shared_cache([&](dyld_shared_cache_t) { ++cacheCalls; });
@@ -232,6 +388,7 @@ int main()
   unsigned char zero[16] = {};
   EXPECT(memcmp(u, zero, 16) == 0);
   dyld_process_snapshot_dispose(snap);
+  testSharedCache(cur);
 
   // a list with no skipped entry: every image, in order, each with its own path and slide
   gList[0] = { (const mach_header*)&gA, "/usr/lib/libA.dylib", 0x10000 };

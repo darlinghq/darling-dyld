@@ -172,6 +172,9 @@ extern "C" void* sys_thread_get_tsd_base(void);
 // where _dyld_func_lookup() is used directly.
 static void _dyld_make_delayed_module_initializer_calls();
 static void registerThreadHelpers(const dyld::LibSystemHelpers*);
+#ifdef DARLING
+static void _dyld_darling_fork_prepare();
+#endif
 #if DEPRECATED_APIS_SUPPORTED
 static void _dyld_install_handlers(void* undefined, void* multiple, void* linkEdit);
 #if OLD_LIBSYSTEM_SUPPORT
@@ -225,6 +228,9 @@ static const struct dyld_func dyld_funcs[] = {
 	// SPIs
   	{"__dyld_register_thread_helpers",					(void*)registerThreadHelpers },
 	{"__dyld_fork_child",								(void*)_dyld_fork_child },
+#ifdef DARLING
+	{"__dyld_darling_fork_prepare",						(void*)_dyld_darling_fork_prepare },
+#endif
     {"__dyld_make_delayed_module_initializer_calls",	(void*)_dyld_make_delayed_module_initializer_calls },
 	{"__dyld_get_all_image_infos",						(void*)_dyld_get_all_image_infos },
 #if SUPPORT_ZERO_COST_EXCEPTIONS
@@ -1331,6 +1337,14 @@ static void _dyld_register_binding_handler(void * (*bindingHandler)(const char *
 #endif //DEPRECATED_APIS_SUPPORTED
 
 
+#ifdef DARLING
+// Called by fork() in libSystem before the kernel trap
+static void _dyld_darling_fork_prepare()
+{
+	dyld::forkPrepare();
+}
+#endif
+
 // Call by fork() in libSystem after the kernel trap is done on the child side
 void _dyld_fork_child()
 {
@@ -1345,6 +1359,9 @@ void _dyld_fork_child()
 	//
 	extern mach_port_t	mach_task_self_;
 	mach_task_self_ = task_self_trap();
+#ifdef DARLING
+	dyld::forkChild();
+#endif
  	
 	// If dyld is sending load/unload notices to CoreSymbolication, the shared memory
 	// page is not copied on fork. <rdar://problem/6797342>
@@ -2353,8 +2370,8 @@ uint32_t _dyld_objc_class_count()
 	if ( cache == nullptr )
 		return 0;
 	const objc_opt::objc_opt_t* objcOpt = cache->objcOpt();
-	const objc_opt::objc_clsopt_t* classes = (objcOpt != nullptr) ? objcOpt->clsopt() : nullptr;
-	return (classes != nullptr) ? classes->occupied : 0;
+	const objc::ClassHashTable* classes = (objcOpt != nullptr) ? objcOpt->classOpt() : nullptr;
+	return (classes != nullptr) ? classes->classCount() : 0;
 #endif
 }
 
