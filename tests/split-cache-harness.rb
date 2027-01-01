@@ -4,7 +4,7 @@ require 'open3'
 
 module SplitCacheHarness
   # The stubbed export trie finds nothing; the real-cache check declares trieWalk and defines it itself.
-  SIGN_DECL = 'struct ChainedFixupPointerOnDisk { struct Arm64e { static uint64_t signPointer(uint64_t, void*, bool, uint16_t, uint8_t); }; };'
+  SIGN_DECL = 'struct ChainedFixupPointerOnDisk { struct Arm64e { static inline uint64_t signPointer(uint64_t, void*, bool, uint16_t, uint8_t); }; };'
   NO_TRIE = <<~STUB.strip
     struct MachOLoaded { #{SIGN_DECL} static const uint8_t *trieWalk(Diagnostics&, const uint8_t*, const uint8_t*, const char*) { return nullptr; } };
           struct MachOFile { static uint64_t read_uleb128(Diagnostics&, const uint8_t*&, const uint8_t*) { return 0; } };
@@ -17,13 +17,13 @@ module SplitCacheHarness
   # C++ source up to and including "using namespace dyld3;".
   def self.prefix(root, real_trie: false)
     runtime = File.read("#{root}/dyld3/SharedCacheRuntime.cpp")
-    loaded_src = File.read("#{root}/dyld3/MachOLoaded.cpp")
+    loaded_src = File.read("#{root}/dyld3/MachOLoaded.h")
     cache_src = File.read("#{root}/dyld3/shared-cache/DyldSharedCache.cpp")
     runtime_h = File.read("#{root}/dyld3/SharedCacheRuntime.h")
     reservation = runtime[/class DarlingCacheReservation \{.*?^\};/m] or abort 'reservation missing'
     range_helper = 'static inline bool cacheRangeContains(uint64_t s, uint64_t l, uint64_t a, uint64_t z) { return dyld_cache_range_contains(s, l, a, z); }'
     # The one signing routine, taken from the dyld source rather than copied.
-    sign_pointer = loaded_src[/^#if !__has_feature\(ptrauth_calls\) && \(defined\(__aarch64__\).*?^uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}/m] or abort 'signPointer missing'
+    sign_pointer = loaded_src[/^inline uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer\(uint64_t unsignedAddr.*?^\}/m] or abort 'signPointer missing'
     split_code = runtime[/^static const uint32_t kDyldSplitMaxFileMappings.*?(?=^#endif \/\/ DARLING$)/m] or abort 'split mapper missing'
     stats_struct = (runtime_h[/enum SplitCacheAuthMode \{.*?^\};/m] or abort 'auth mode enum missing') + "\n" +
                    (runtime_h[/struct SplitCacheMapStats \{.*?^\};/m] or abort 'stats struct missing') + "\n" +

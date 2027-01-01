@@ -152,7 +152,8 @@ L__dyld_start_picbase:
 	add	r6,r6,r10
 	addi	r7,r1,56	; param5 = &startGlue
 	bl	__ZN13dyldbootstrap5startEPK12macho_headeriPPKcS2_Pm
-	mtctr	r3		; the entry point
+	mr	r12,r3		; the ABI wants the target of an indirect branch in r12
+	mtctr	r12		; the entry point
 	lwz	r0,56(r1)
 	cmpwi	r0,0
 	bne	L__dyld_start_main
