@@ -26,7 +26,7 @@ def build_and_run(root, dir, name, header_text)
   out, st = Open3.capture2e(ENV.fetch('CXX', 'c++'), '-std=gnu++17', '-Wall', '-Wextra', '-O1', '-I', work,
                             "#{root}/tests/host-page-mapping-host.cpp", '-o', exe)
   return [:build_failed, out] unless st.success?
-  out, st = Open3.capture2e({ 'TMPDIR' => work }, 'timeout', '30', exe)
+  out, st = Open3.capture2e({ 'TMPDIR' => work }, 'timeout', '30', exe, rlimit_core: 0)
   return [:skip, out] if st.success? && out.include?('RESULT skip')
   [st.success? && out.include?('RESULT ok') ? :pass : :fail, out]
 end
@@ -44,7 +44,7 @@ PROBES = [
   ['the first page starts at the first segment, not at its page', 'low &= ~pageMask;', ''],
   ['the measurement starts at the largest offset, not 4096', 'for (uint64_t candidate = 4096;', 'for (uint64_t candidate = 262144;'],
   ['a failure other than EINVAL is read as a refusal', 'if ( errno != EINVAL ) {', 'if ( false ) {'],
-  ['an acceptance beyond the end of the file is believed', 'if ( candidate < fileLen )', 'if ( true )'],
+  ['an acceptance beyond the end of the file is discarded', 'return candidate;', 'return (lseek(fd, 0, SEEK_END) > (off_t)candidate) ? candidate : 0;'],
   ['a base below the reservation is mapped anyway', 'if ( low < reservedLow ) {', 'if ( false ) {'],
   ['a top beyond the reservation is mapped anyway', 'if ( high > reservedHighRounded ) {', 'if ( false ) {'],
   ['a failure after the mapping exists leaves it mapped', "\tmunmap((void*)(uintptr_t)base, (size_t)length);\n", ''],

@@ -24,6 +24,9 @@
 #ifndef MachOLoaded_h
 #define MachOLoaded_h
 
+#if __has_feature(ptrauth_calls)
+#include <assert.h>
+#endif
 #include <stdint.h>
 
 #include "Array.h"
@@ -98,7 +101,7 @@ struct VIS_HIDDEN MachOLoaded : public MachOFile
             uint64_t        unpackTarget() const;
             const char*     keyName() const;
             uint64_t        signPointer(void* loc, uint64_t target) const;
-            static uint64_t    signPointer(uint64_t unsignedPtr, void* loc, bool addrDiv, uint16_t diversity, uint8_t key);
+            static inline uint64_t signPointer(uint64_t unsignedAddr, void* loc, bool addrDiv, uint16_t diversity, uint8_t key);
             static const char* keyName(uint8_t keyBits);
         };
 
@@ -214,6 +217,56 @@ protected:
                                         void (^handler)(ChainedFixupPointerOnDisk* fixupLocation, bool& stop)) const;
 
 };
+
+inline uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(uint64_t unsignedAddr, void* loc, bool addrDiv, uint16_t diversity, uint8_t key)
+{
+    // don't sign NULL
+    if ( unsignedAddr == 0 )
+        return 0;
+
+#if __has_feature(ptrauth_calls)
+    uint64_t extendedDiscriminator = diversity;
+    if ( addrDiv )
+        extendedDiscriminator = __builtin_ptrauth_blend_discriminator(loc, extendedDiscriminator);
+    switch ( key ) {
+        case 0: // IA
+            return (uintptr_t)__builtin_ptrauth_sign_unauthenticated((void*)unsignedAddr, 0, extendedDiscriminator);
+        case 1: // IB
+            return (uintptr_t)__builtin_ptrauth_sign_unauthenticated((void*)unsignedAddr, 1, extendedDiscriminator);
+        case 2: // DA
+            return (uintptr_t)__builtin_ptrauth_sign_unauthenticated((void*)unsignedAddr, 2, extendedDiscriminator);
+        case 3: // DB
+            return (uintptr_t)__builtin_ptrauth_sign_unauthenticated((void*)unsignedAddr, 3, extendedDiscriminator);
+    }
+    assert(0 && "invalid signing key");
+    return unsignedAddr;
+#elif defined(__aarch64__) || defined(__arm64__)
+    // DARLING arm64e compat: built with plain arm64 toolchain (no ptrauth_calls), but
+    // PAC-capable Linux ARM64 hosts (paca/pacg cpuinfo) support the PAC instructions
+    // natively. Emit PACIA/PACIB/PACDA/PACDB via raw .inst inline asm so baseline arm64
+    // callers can inline signing directly without target("arch=armv8.3-a") barriers.
+    //
+    // Modifier: blend(p, d) = (p & 0x0000_FFFF_FFFF_FFFF) | (d << 48).
+    uint64_t mod = diversity;
+    if ( addrDiv )
+        mod = ((uintptr_t)loc & 0x0000FFFFFFFFFFFFULL) | (((uint64_t)diversity & 0xFFFF) << 48);
+    // ARMv8.3 PAC encoding with Xd=x0 and Xn=x1:
+    //   PACIA x0,x1 = 0xDAC10020   PACIB x0,x1 = 0xDAC10420
+    //   PACDA x0,x1 = 0xDAC10820   PACDB x0,x1 = 0xDAC10C20
+    register uint64_t r0 __asm__("x0") = unsignedAddr;
+    register uint64_t r1 __asm__("x1") = mod;
+    switch ( key ) {
+        case 0: __asm__ volatile(".inst 0xDAC10020" : "+r"(r0) : "r"(r1)); return r0;
+        case 1: __asm__ volatile(".inst 0xDAC10420" : "+r"(r0) : "r"(r1)); return r0;
+        case 2: __asm__ volatile(".inst 0xDAC10820" : "+r"(r0) : "r"(r1)); return r0;
+        case 3: __asm__ volatile(".inst 0xDAC10C20" : "+r"(r0) : "r"(r1)); return r0;
+    }
+    return unsignedAddr;
+#else
+    (void)loc; (void)addrDiv; (void)diversity; (void)key;
+    return unsignedAddr;
+#endif
+}
 
 } // namespace dyld3
 

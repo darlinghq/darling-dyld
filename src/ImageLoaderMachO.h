@@ -243,6 +243,9 @@ protected:
 			void		mapSegments(const void* memoryImage, uint64_t imageLen, const LinkContext& context);
 #ifdef DARLING
 			void		darlingSealSegments();
+#if __arm64__
+			void		darlingRewriteTSDReads(uintptr_t pageSize);
+#endif
 #endif
 			void		UnmapSegments();
 			void		__attribute__((noreturn)) throwSymbolNotFound(const LinkContext& context, const char* symbol, 
