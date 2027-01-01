@@ -1187,7 +1187,12 @@ void ImageLoaderMachO::loadCodeSignature(const struct linkedit_data_command* cod
 {
 	dyld3::ScopedTimer(DBG_DYLD_TIMING_ATTACH_CODESIGNATURE, 0, 0, 0);
 	// if dylib being loaded has no code signature load command
-	if ( codeSigCmd == NULL) {
+	if ( (codeSigCmd == NULL)
+#ifdef DARLING
+		// with the policy off nothing is refused, and each query is a blocking call to darlingserver
+		|| dyld::darlingSkipsCodeSignatures()
+#endif
+		) {
 		disableCoverageCheck();
 	}
 	else {
