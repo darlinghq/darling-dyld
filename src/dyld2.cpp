@@ -451,11 +451,7 @@ static std::vector<ImageLoader*>	sAllImages;
 static std::vector<uint64_t>		sAllImageOrders;
 static ImagePathIndex<ImageLoader>	sImagesByPath;
 static ImagePathIndex<ImageLoader>	sImagesByInstallPath;
-static FlatExportIndex				sFlatExportIndex;
-static size_t						sFlatExportIndexedCount = 0;
-static uint32_t						sFlatExportLookupCalls = 0;
-static uint32_t						sFlatExportHideGen = 0;
-static constexpr uint32_t			kFlatExportIndexThreshold = 16;
+static FlatLookupCache				sFlatLookupCache;
 static uint64_t						sNextImageOrder = 0;
 struct DyldSearchDirOps : SearchDirPosixOps {
 	static int statDir(const char* path, struct stat* st)
@@ -1857,8 +1853,7 @@ void removeImage(ImageLoader* image)
                 sImagesByPath.remove(image->getPathHash(), image);
             if ( const char* installPath = image->getInstallPath() )
                 sImagesByInstallPath.remove(ImageLoader::hash(installPath), image);
-            sFlatExportIndex.reset();
-            sFlatExportIndexedCount = 0;
+            sFlatLookupCache.reset();
         }
     allImagesUnlock();
 	
@@ -5092,7 +5087,8 @@ static void undefinedHandler(const char* symboName)
 	}
 }
 
-static bool findExportedSymbol(const char* name, bool onlyInCoalesced, const ImageLoader::Symbol** sym, const ImageLoader** image, ImageLoader::CoalesceNotifier notifier=NULL)
+static bool findExportedSymbol(const char* name, bool onlyInCoalesced, const ImageLoader::Symbol** sym, const ImageLoader** image, ImageLoader::CoalesceNotifier notifier=NULL,
+							   const FlatLookupCache::Candidates* candidates=NULL)
 {
 	// search all images in order
 	const ImageLoader* firstWeakImage = NULL;
@@ -5100,16 +5096,17 @@ static bool findExportedSymbol(const char* name, bool onlyInCoalesced, const Ima
 	const ImageLoader* firstNonWeakImage = NULL;
 	const ImageLoader::Symbol* firstNonWeakSym = NULL;
 	const size_t imageCount = sAllImages.size();
-	for(size_t i=0; i < imageCount; ++i) {
-		ImageLoader* anImage = sAllImages[i];
+	size_t first = 0;
+	size_t end = imageCount;
+	if ( candidates != NULL )
+		candidates->narrow(imageCount, sInsertedDylibCount, first, end);
+	for(size_t i=first; i < end; ++i) {
 		// the use of inserted libraries alters search order
 		// so that inserted libraries are found before the main executable
-		if ( sInsertedDylibCount > 0 ) {
-			if ( i < sInsertedDylibCount )
-				anImage = sAllImages[i+1];
-			else if ( i == sInsertedDylibCount )
-				anImage = sAllImages[0];
-		}
+		const size_t index = flatSearchIndex(i, sInsertedDylibCount);
+		if ( candidates != NULL && !candidates->mayExport(index) )
+			continue;
+		ImageLoader* anImage = sAllImages[index];
 		//dyld::log("findExportedSymbol(%s) looking at %s\n", name, anImage->getPath());
 		if ( ! anImage->hasHiddenExports() && (!onlyInCoalesced || anImage->hasCoalescedExports()) ) {
 			const ImageLoader* foundInImage;
@@ -5162,100 +5159,28 @@ static bool findExportedSymbol(const char* name, bool onlyInCoalesced, const Ima
 	return false;
 }
 
+struct FlatImages {
+	size_t size() const { return sAllImages.size(); }
+	bool hidden(size_t i) const { return sAllImages[i]->hasHiddenExports(); }
+	bool exportTrie(size_t i, const uint8_t*& start, const uint8_t*& end) const { return sAllImages[i]->getExportTrie(start, end); }
+};
+
 bool flatFindExportedSymbol(const char* name, const ImageLoader::Symbol** sym, const ImageLoader** image)
 {
 	if ( name == NULL )
 		return false;
 
-	FlatExportIndex::LookupResult lr = FlatExportIndex::LookupResult::Fallback;
-	ImageLoader* candidate = NULL;
-
 	allImagesLock();
-		if ( sFlatExportLookupCalls < kFlatExportIndexThreshold ) {
-			++sFlatExportLookupCalls;
-		}
-		else {
-			const uint32_t hideGen = ImageLoader::hideExportsGeneration();
-			if ( sFlatExportHideGen != hideGen || sFlatExportIndexedCount > sAllImages.size() ) {
-				sFlatExportIndex.reset();
-				sFlatExportIndexedCount = 0;
-				sFlatExportHideGen = hideGen;
-			}
-			if ( !sFlatExportIndex.isFallback() && sFlatExportIndexedCount < sAllImages.size() ) {
-				size_t pendingTrieBytes = 0;
-				for ( size_t i = sFlatExportIndexedCount; i < sAllImages.size(); ++i ) {
-					ImageLoader* anImage = sAllImages[i];
-					if ( !anImage->hasHiddenExports() ) {
-						const uint8_t* start = NULL;
-						const uint8_t* end = NULL;
-						if ( !anImage->getExportTrie(start, end) ) {
-							sFlatExportIndex.markFallback();
-							break;
-						}
-						if ( start != NULL && end != NULL && end > start ) {
-							const size_t sz = static_cast<size_t>(end - start);
-							if ( sz <= SIZE_MAX - pendingTrieBytes )
-								pendingTrieBytes += sz;
-							else
-								pendingTrieBytes = SIZE_MAX;
-						}
-					}
-				}
-				if ( !sFlatExportIndex.isFallback() ) {
-					const size_t estAdd = pendingTrieBytes / 24;
-					const size_t curSize = sFlatExportIndex.size();
-					const size_t estTotal = (estAdd <= SIZE_MAX - curSize) ? (curSize + estAdd) : SIZE_MAX;
-					sFlatExportIndex.reserve(estTotal);
-				}
-			}
-			while ( !sFlatExportIndex.isFallback() && sFlatExportIndexedCount < sAllImages.size() ) {
-				const size_t idx = sFlatExportIndexedCount++;
-				ImageLoader* anImage = sAllImages[idx];
-				if ( !anImage->hasHiddenExports() ) {
-					const uint8_t* start = NULL;
-					const uint8_t* end = NULL;
-					if ( !anImage->getExportTrie(start, end) || !sFlatExportIndex.indexTrie(start, end, idx) ) {
-						sFlatExportIndex.markFallback();
-						break;
-					}
-				}
-			}
-			uint16_t imgIdx = 0;
-			lr = sFlatExportIndex.lookup(name, imgIdx);
-			if ( lr == FlatExportIndex::LookupResult::Unique ) {
-				if ( imgIdx < sAllImages.size() && !sAllImages[imgIdx]->hasHiddenExports() )
-					candidate = sAllImages[imgIdx];
-				else
-					lr = FlatExportIndex::LookupResult::Fallback;
-			}
-		}
+		const FlatLookupCache::Candidates candidates = sFlatLookupCache.candidates(name, FlatImages(), ImageLoader::hideExportsGeneration());
 	allImagesUnlock();
 
-	if ( lr == FlatExportIndex::LookupResult::Unique ) {
-		const ImageLoader* foundInImage = NULL;
-		*sym = candidate->findExportedSymbol(name, false, &foundInImage);
-		if ( *sym != NULL ) {
-			*image = foundInImage;
-			return true;
-		}
-#if SUPPORT_ACCELERATE_TABLES
-		if ( sAllCacheImagesProxy != NULL ) {
-			if ( sAllCacheImagesProxy->flatFindSymbol(name, false, sym, image, NULL) )
-				return true;
-		}
-#endif
-		return false;
-	}
-	if ( lr == FlatExportIndex::LookupResult::NotFound ) {
-#if SUPPORT_ACCELERATE_TABLES
-		if ( sAllCacheImagesProxy != NULL ) {
-			if ( sAllCacheImagesProxy->flatFindSymbol(name, false, sym, image, NULL) )
-				return true;
-		}
-#endif
-		return false;
-	}
-	return findExportedSymbol(name, false, sym, image);
+	const bool found = findExportedSymbol(name, false, sym, image, NULL, &candidates);
+
+	// lazy binds may run without the global lock: a removal shifts images under the candidates
+	allImagesLock();
+		const bool moved = sFlatLookupCache.generation() != candidates.generation;
+	allImagesUnlock();
+	return moved ? findExportedSymbol(name, false, sym, image) : found;
 }
 
 bool findCoalescedExportedSymbol(const char* name, const ImageLoader::Symbol** sym, const ImageLoader** image, ImageLoader::CoalesceNotifier notifier)
@@ -8079,9 +8004,7 @@ reloadAllImages:
 			sAllImageOrders.clear();
 			sImagesByPath.clear();
 			sImagesByInstallPath.clear();
-			sFlatExportIndex.reset();
-			sFlatExportIndexedCount = 0;
-			sFlatExportLookupCalls = 0;
+			sFlatLookupCache.reset();
 			sNextImageOrder = 0;
 			sImageRoots.clear();
 			sImageFilesNeedingTermination.clear();

@@ -9,9 +9,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <map>
+#include <random>
 #include <string>
 #include <vector>
-
 namespace {
 
 static void appendUleb(std::vector<uint8_t>& out, uint64_t val)
@@ -414,6 +415,109 @@ static void testReserveAndBatchInsert()
 	assert(capped.capacity() == 0 || capped.capacity() == FlatExportIndex::kMaxReserveCap);
 }
 
+struct FakeImage {
+	int id = 0;
+	std::map<std::string, bool> exports; // name -> weak definition
+	std::vector<uint8_t> trie;
+	bool isHidden = false;
+	bool hasTrie = true;
+};
+
+struct FakeImages {
+	std::vector<FakeImage> list;
+	size_t size() const { return list.size(); }
+	bool hidden(size_t i) const { return list[i].isHidden; }
+	bool exportTrie(size_t i, const uint8_t*& start, const uint8_t*& end) const
+	{
+		start = list[i].trie.data();
+		end = start + list[i].trie.size();
+		return list[i].hasTrie;
+	}
+};
+
+static FakeImage makeImage(int id, const std::map<std::string, bool>& exports)
+{
+	FakeImage image;
+	image.id = id;
+	image.exports = exports;
+	std::vector<std::string> names;
+	for (const auto& e : exports)
+		names.push_back(e.first);
+	image.trie = buildTrie(names);
+	return image;
+}
+
+// Enough trie bytes that the probes of one bind run cannot pay for them.
+static std::vector<std::string> manyNames()
+{
+	std::vector<std::string> names;
+	for (int i = 0; i < 20000; ++i)
+		names.push_back("_big_symbol_" + std::to_string(i));
+	return names;
+}
+
+// A bind phase at launch: a run of lookups with no new image indexes what probes have not paid for.
+static void testLookupRunIndexesOnlyBeforeTheFirstBuild()
+{
+	FakeImages images;
+	images.list.push_back(makeImage(0, {}));
+	std::map<std::string, bool> big;
+	for (const std::string& name : manyNames())
+		big[name] = false;
+	images.list.push_back(makeImage(1, big));
+
+	FlatLookupCache cache;
+	for (size_t i = 1; i < FlatLookupCache::kBindRun; ++i)
+		assert(cache.candidates("_absent", images, 0).indexed == 0);
+	images.list.push_back(makeImage(2, {})); // a new image starts the run over
+	for (size_t i = 1; i < FlatLookupCache::kBindRun; ++i)
+		assert(cache.candidates("_absent", images, 0).indexed == 0);
+	assert(cache.candidates("_absent", images, 0).indexed == 3);
+
+	// After an unload, only the probes pay for the rebuild.
+	cache.reset();
+	for (size_t i = 0; i < 2 * FlatLookupCache::kBindRun; ++i)
+		assert(cache.candidates("_absent", images, 0).indexed == 0);
+	size_t lookups = 0;
+	while (cache.candidates("_absent", images, 0).indexed == 0)
+		++lookups;
+	assert(lookups < images.list[1].trie.size() / FlatLookupCache::kProbeCostBytes);
+}
+
+static void testIndexingIsPaidForByLinearWork()
+{
+	const size_t kImages = 400;
+	FakeImages images;
+	size_t trieBytes = 0;
+	auto grow = [&]() {
+		trieBytes = 0;
+		for (size_t i = 0; i < kImages; ++i) {
+			std::map<std::string, bool> exports;
+			for (int s = 0; s < 30; ++s)
+				exports["_image" + std::to_string(images.size()) + "_symbol" + std::to_string(s)] = false;
+			images.list.push_back(makeImage(static_cast<int>(images.size()), exports));
+			trieBytes += images.list.back().trie.size();
+		}
+	};
+
+	FlatLookupCache cache;
+	for (size_t built = 0; built < 2; ++built) {
+		grow();
+		const size_t perLookup = kImages * FlatLookupCache::kProbeCostBytes;
+		const size_t needed = (trieBytes + perLookup - 1) / perLookup;
+		assert(needed > 5 && needed < FlatLookupCache::kBindRun);
+		for (size_t i = 1; i < needed; ++i)
+			assert(cache.candidates("_absent", images, 0).indexed == built * kImages);
+		assert(cache.candidates("_absent", images, 0).indexed == images.size());
+	}
+
+	// A trie that cannot be read leaves every image to the linear walk.
+	images.list.push_back(makeImage(-2, {}));
+	images.list.back().hasTrie = false;
+	const FlatLookupCache::Candidates c = cache.candidates("_absent", images, 0);
+	assert(c.mayExport(0) && c.mayExport(images.size() - 1));
+}
+
 } // namespace
 
 int main()
@@ -422,6 +526,7 @@ int main()
 	testLargeRehashAndHighImageIndex();
 	testRootTerminalAndMalformedTries();
 	testReserveAndBatchInsert();
-	printf("dyld-flat-export-index: PASS\n");
+	testLookupRunIndexesOnlyBeforeTheFirstBuild();
+	testIndexingIsPaidForByLinearWork();	printf("dyld-flat-export-index: PASS\n");
 	return 0;
 }
