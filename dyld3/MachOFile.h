@@ -111,6 +111,8 @@ enum class Platform {
     tvOS_simulator      = 8,    // PLATFORM_TVOSSIMULATOR
     watchOS_simulator   = 9,    // PLATFORM_WATCHOSSIMULATOR
     driverKit           = 10,   // PLATFORM_DRIVERKIT
+    visionOS            = 11,   // PLATFORM_VISIONOS
+    visionOS_simulator  = 12,   // PLATFORM_VISIONOSSIMULATOR
 };
 
 struct MachOFile; // forward ref

@@ -81,6 +81,7 @@ Source is http://burtleburtle.net/bob/c/perfect.c
 */
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #ifdef CLOSURE_SELOPT_WRITE
 #include "Array.h"
 #include "Map.h"
@@ -107,12 +108,140 @@ Source is http://burtleburtle.net/bob/c/perfect.c
 #define S32(x) x = little_endian ? OSSwapHostToLittleInt32(x) : OSSwapHostToBigInt32(x)
 #define S64(x) x = little_endian ? OSSwapHostToLittleInt64(x) : OSSwapHostToBigInt64(x)
 
+// Perfect hash shared by the version-16 tables below and the legacy writer further down.
+namespace objc_opt {
+static uint64_t lookup8( uint8_t *k, size_t length, uint64_t level);
+}
+
+namespace objc {
+// The version-16 class/protocol tables (dyld-1376.6 common/OptimizerObjC.h). dyld reads these out of
+// the cache and never builds one, so only what classCount() needs is named here. The arrays follow
+// the fixed part; tab[] is where the variable-length layout begins.
+class StringHashTable {
+protected:
+    typedef uint8_t CheckByteType;
+    typedef int32_t StringOffset;
+
+    uint32_t version;    // never written
+    uint32_t capacity;
+    uint32_t occupied;
+    uint32_t shift;
+    uint32_t mask;
+    uint64_t salt;
+
+    uint32_t scramble[256];
+    uint8_t  tab[0];     // tab[mask+1], then checkbytes[capacity], then offsets[capacity]
+
+    const CheckByteType* checkbytes() const {
+        return (const CheckByteType*)&tab[mask + 1];
+    }
+    const StringOffset* offsets() const {
+        return (const StringOffset*)&checkbytes()[capacity];
+    }
+
+    uint32_t hash(const char* key, size_t keylen) const {
+        uint64_t val   = objc_opt::lookup8((uint8_t*)key, keylen, salt);
+        uint32_t index = (uint32_t)((shift == 64) ? 0 : (val >> shift)) ^ scramble[tab[val & mask]];
+        return index;
+    }
+
+    uint32_t hash(const char* key) const {
+        return hash(key, strlen(key));
+    }
+
+    // Reject strings that are not in the table without paging in the cstring data.
+    CheckByteType checkbyte(const char* key, size_t keylen) const {
+        return ((key[0] & 0x7) << 5) | ((uint8_t)keylen & 0x1f);
+    }
+
+    CheckByteType checkbyte(const char* key) const {
+        return checkbyte(key, strlen(key));
+    }
+
+    // C++14: libobjc includes this header from a gnu++14 translation unit.
+    bool tryGetIndex(const char* key, uint32_t& index) const {
+        size_t   keylen = strlen(key);
+        uint32_t h      = hash(key, keylen);
+
+        CheckByteType h_check   = checkbytes()[h];
+        CheckByteType key_check = checkbyte(key, keylen);
+        if ( h_check != key_check )
+            return false;
+
+        StringOffset offset = offsets()[h];
+        if ( offset == 0 )
+            return false;
+
+        const char* result = (const char*)this + offset;
+        if ( 0 != strcmp(key, result) )
+            return false;
+
+        index = h;
+        return true;
+    }
+};
+
+// Precomputed version-16 selector table. The cache's selector table starts with a version word,
+// so its fields sit one word later than the version-15 objc_stringhash_t below.
+class SelectorHashTable : public StringHashTable {
+public:
+    // Readers that walk the table directly (dyld_shared_cache_util.cpp) use these names.
+    using StringHashTable::capacity;
+    using StringHashTable::offsets;
+    using StringHashTable::tryGetIndex;
+
+    const char* get(const char* key) const {
+        uint32_t index;
+        if ( tryGetIndex(key, index) )
+            return getEntryForIndex(index);
+        return nullptr;
+    }
+
+    const char* getEntryForIndex(uint32_t index) const {
+        return (const char*)this + offsets()[index];
+    }
+};
+
+class ObjectHashTable : public StringHashTable {
+protected:
+    struct ObjectData {
+        struct Object {
+            uint64_t isDuplicate       : 1,    // == 0
+                     objectCacheOffset : 47,
+                     dylibObjCIndex    : 16;
+        };
+        struct Duplicate {
+            uint64_t isDuplicate : 1,          // == 1
+                     index       : 47,
+                     count       : 16;
+        };
+        union {
+            Object    object;
+            Duplicate duplicate;
+            uint64_t  raw;
+        };
+    };
+
+    // objectOffsets[capacity], then the uint32_t duplicate count, then duplicateOffsets[]
+    const ObjectData* objectOffsets() const { return (const ObjectData*)&offsets()[capacity]; }
+    const uint32_t& duplicateCount() const {
+        return *(const uint32_t*)&objectOffsets()[capacity];
+    }
+};
+
+class ClassHashTable : public ObjectHashTable {
+public:
+    uint32_t classCount() const { return occupied + duplicateCount(); }
+};
+
+class ProtocolHashTable;
+} // namespace objc
+
+// Top-level optimization structure.
 namespace objc_opt {
 
 typedef int32_t objc_stringhash_offset_t;
 typedef uint8_t objc_stringhash_check_t;
-
-static uint64_t lookup8( uint8_t *k, size_t length, uint64_t level);
 
 #if defined(SELOPT_WRITE) || defined(CLOSURE_SELOPT_WRITE)
 
@@ -167,8 +296,8 @@ static void make_perfect(const string_map& strings, perfect_hash& phash);
 #endif // defined(SELOPT_WRITE)
 
 
-// Precomputed perfect hash table of strings.
-// Base class for precomputed selector table and class table.
+// Version-15 perfect hash table of strings.
+// Base class for the version-15 class and protocol tables.
 // Edit objc-sel-table.s if you change this structure.
 struct __attribute__((packed)) objc_stringhash_t {
     uint32_t capacity;
@@ -344,29 +473,21 @@ struct __attribute__((packed)) objc_stringhash_t {
 #endif
 };
 
-// Precomputed selector table.
-// Edit objc-sel-table.s if you change this structure.
-struct objc_selopt_t : objc_stringhash_t {
+// Precomputed version-16 selector table: a StringHashTable whose offsets() point at the strings.
+struct objc_selopt_t : objc::SelectorHashTable {
 
-    const char* getEntryForIndex(uint32_t index) const {
-        return (const char *)this + offsets()[index];
-    }
-
+    // Names kept for the version-15 readers.
     uint32_t getIndexForKey(const char *key) const {
-        return getIndex(key);
+        uint32_t index;
+        return tryGetIndex(key, index) ? index : INDEX_NOT_FOUND;
     }
 
     uint32_t getSentinelIndex() const {
         return INDEX_NOT_FOUND;
     }
 
-    const char* get(const char *key) const
-    {
-        uint32_t h = getIndex(key);
-        if (h == INDEX_NOT_FOUND) return NULL;
-        return getEntryForIndex(h);
-    }
-
+    // The version-15 name for the table size. Its only caller bounds the 24-bit selector
+    // indices in SelectorReferenceFixup, and those indices range over capacity, not occupancy.
     size_t usedCount() const {
         return capacity;
     }
@@ -740,7 +861,7 @@ struct objc_clsopt_t;
 
 // Edit objc-sel-table.s if you change this value.
 // lldb and Symbolication read these structures. Inform them of any changes.
-enum { VERSION = 15 };
+enum { VERSION = 16 };
 
 // Values for objc_opt_t::flags
 enum : uint32_t {
@@ -760,11 +881,17 @@ struct alignas(alignof(void*)) objc_opt_t {
     int32_t headeropt_rw_offset;
     int32_t protocolopt_offset;
 
+    int32_t largeSharedCachesClassOffset;               // v16: the class table
+    int32_t largeSharedCachesProtocolOffset;            // v16: the protocol table
+    int64_t relativeMethodSelectorBaseAddressOffset;    // v16: relative method lists
+
     const objc_selopt_t* selopt() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (selopt_offset == 0) return NULL;
         return (objc_selopt_t *)((uint8_t *)this + selopt_offset);
     }
     objc_selopt_t* selopt() { 
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
         if (selopt_offset == 0) return NULL;
         return (objc_selopt_t *)((uint8_t *)this + selopt_offset);
     }
@@ -792,6 +919,24 @@ struct alignas(alignof(void*)) objc_opt_t {
     struct objc_headeropt_rw_t* headeropt_rw() const {
         if (headeropt_rw_offset == 0) return NULL;
         return (struct objc_headeropt_rw_t *)((uint8_t *)this + headeropt_rw_offset);
+    }
+
+    const objc::ClassHashTable* classOpt() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
+        if (largeSharedCachesClassOffset == 0) return NULL;
+        return (const objc::ClassHashTable *)((const uint8_t *)this + largeSharedCachesClassOffset);
+    }
+
+    const objc::ProtocolHashTable* protocolOpt() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
+        if (largeSharedCachesProtocolOffset == 0) return NULL;
+        return (const objc::ProtocolHashTable *)((const uint8_t *)this + largeSharedCachesProtocolOffset);
+    }
+
+    const void* relativeMethodListsBaseAddress() const {
+        if (version != VERSION) return NULL; // the v16 layout is read only from a v16 header
+        if (relativeMethodSelectorBaseAddressOffset == 0) return NULL;
+        return (const void *)((const uint8_t *)this + relativeMethodSelectorBaseAddressOffset);
     }
 };
 

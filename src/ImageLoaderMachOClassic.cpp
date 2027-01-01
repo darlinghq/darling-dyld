@@ -56,6 +56,9 @@
 #endif
 
 #include "ImageLoaderMachOClassic.h"
+#if __ppc__
+#include "PowerPCRelocation.h"
+#endif
 
 // in dyldStartup.s
 extern "C" void stub_binding_helper_i386_old();
@@ -225,7 +228,7 @@ ImageLoaderMachOClassic* ImageLoaderMachOClassic::instantiateFromMemory(const ch
 	try {
 		// map segments 
 		if ( mh->filetype == MH_EXECUTE ) 
-			throw "can't load another MH_EXECUTE";
+			dyld::throwMessage("can't load another MH_EXECUTE");
 		
 		// vmcopy segments
 		image->ImageLoaderMachO::mapSegments((const void*)mh, len, context);
@@ -266,7 +269,7 @@ ImageLoaderMachOClassic* ImageLoaderMachOClassic::instantiateStart(const macho_h
 	size_t size = sizeof(ImageLoaderMachOClassic) + segCount * sizeof(uint32_t) + libCount * sizeof(ImageLoader*);
 	ImageLoaderMachOClassic* allocatedSpace = static_cast<ImageLoaderMachOClassic*>(malloc(size));
 	if ( allocatedSpace == NULL )
-		throw "malloc failed";
+		dyld::throwMessage("malloc failed");
 	uint32_t* segOffsets = ((uint32_t*)(((uint8_t*)allocatedSpace) + sizeof(ImageLoaderMachOClassic)));
 	bzero(&segOffsets[segCount], libCount*sizeof(void*));	// zero out lib array
 	return new (allocatedSpace) ImageLoaderMachOClassic(mh, path, segCount, segOffsets, libCount);
@@ -335,6 +338,12 @@ void ImageLoaderMachOClassic::setSymbolTableInfo(const macho_nlist* symbols, con
 }
 
 
+
+// <mach/shared_region.h> defines no generic name for the shared region of ppc
+#if SPLIT_SEG_DYLIB_SUPPORT && __ppc__
+	#define SHARED_REGION_BASE SHARED_REGION_BASE_PPC
+	#define SHARED_REGION_SIZE SHARED_REGION_SIZE_PPC
+#endif
 
 #if SPLIT_SEG_DYLIB_SUPPORT	
 unsigned int
@@ -414,7 +423,7 @@ ImageLoaderMachOClassic::mapSplitSegDylibOutsideSharedRegion(int fd,
 				if ( (SHARED_REGION_BASE <= nextAltLoadAddress) && (nextAltLoadAddress < (SHARED_REGION_BASE + SHARED_REGION_SIZE)) )
 					nextAltLoadAddress = (SHARED_REGION_BASE + SHARED_REGION_SIZE);
 				if ( nextAltLoadAddress > 0xFF000000 )
-					throw "can't map split seg anywhere";
+					dyld::throwMessage("can't map split seg anywhere");
 				foundRoom = false;
 				break;
 			}
@@ -442,7 +451,7 @@ ImageLoaderMachOClassic::mapSplitSegDylibOutsideSharedRegion(int fd,
 			//dyld::log("mmap(%p, 0x%08lX, %s\n", mmapAddress, size, fPath);
 			mmapAddress = mmap(mmapAddress, size, protection, MAP_FIXED | MAP_PRIVATE, fd, offset);
 			if ( mmapAddress == ((void*)(-1)) )
-				throw "mmap error";
+				dyld::throwMessage("mmap error");
 		}
 	}
 	
@@ -491,7 +500,7 @@ void ImageLoaderMachOClassic::mapSegmentsClassic(int fd, uint64_t offsetInFat, u
 	// support old split-seg dylibs by mapping them where ever we find space
 	if ( mapSplitSegDylibOutsideSharedRegion(fd, offsetInFat, lenInFat, fileLen, context) != 0 ) 
 #endif
-		throw "mapping error";
+		dyld::throwMessage("mapping error");
 }
 
 
@@ -674,7 +683,7 @@ uintptr_t ImageLoaderMachOClassic::getFirstWritableSegmentAddress()
 		if ( segWriteable(i) ) 
 			return segActualLoadAddress(i);
 	}
-	throw "no writable segment";
+	dyld::throwMessage("no writable segment");
 }
 
 uintptr_t ImageLoaderMachOClassic::getRelocBase()
@@ -748,13 +757,13 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 		#if __x86_64__
 			// only one kind of local relocation supported for x86_64
 			if ( reloc->r_length != 3 ) 
-				throw "bad local relocation length";
+				dyld::throwMessage("bad local relocation length");
 			if ( reloc->r_type != X86_64_RELOC_UNSIGNED ) 
-				throw "unknown local relocation type";
+				dyld::throwMessage("unknown local relocation type");
 			if ( reloc->r_pcrel != 0 ) 
-				throw "bad local relocation pc_rel";
+				dyld::throwMessage("bad local relocation pc_rel");
 			if ( reloc->r_extern != 0 ) 
-				throw "extern relocation found with local relocations";
+				dyld::throwMessage("extern relocation found with local relocations");
 			rebaseAddr = reloc->r_address + relocBase;
 			if ( ! this->containsAddress((void*)rebaseAddr) )
 				dyld::throwf("local reloc %p not in mapped image\n", (void*)rebaseAddr);
@@ -776,12 +785,28 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 							if ( context.verboseRebase )
 								dyld::log("dyld: rebase: %s:*0x%08lX += 0x%08lX\n", this->getShortName(), rebaseAddr, slide);
 							break;
+			#if __ppc__
+						case PPC_RELOC_HI16:
+						case PPC_RELOC_LO16:
+						case PPC_RELOC_HA16:
+						case PPC_RELOC_LO14:
+							rebaseAddr = reloc->r_address + relocBase;
+							if ( ! this->containsAddress((void*)rebaseAddr) )
+								dyld::throwf("local reloc %p not in mapped image\n", (void*)rebaseAddr);
+							if ( (reloc+1 == relocsEnd) || ((reloc[1].r_address & R_SCATTERED) != 0) || (reloc[1].r_type != PPC_RELOC_PAIR) )
+								dyld::throwMessage("local relocation without its pair");
+							*((uint32_t*)rebaseAddr) = dyldSlidePowerPCHalf(*((uint32_t*)rebaseAddr), reloc->r_type, reloc[1].r_address, slide);
+							if ( context.verboseRebase )
+								dyld::log("dyld: rebase: %s:half in 0x%08lX += 0x%08lX\n", this->getShortName(), rebaseAddr, slide);
+							++reloc;
+							break;
+			#endif
 						default:
-							throw "unknown local relocation type";
+							dyld::throwMessage("unknown local relocation type");
 					}
 				}
 				else {
-					throw "bad local relocation length";
+					dyld::throwMessage("bad local relocation length");
 				}
 			}
 			else {
@@ -800,17 +825,38 @@ void ImageLoaderMachOClassic::rebase(const LinkContext& context, uintptr_t slide
 						case GENERIC_RELOC_PB_LA_PTR:
 							// do nothing
 							break;
+			#elif __ppc__
+						case PPC_RELOC_PB_LA_PTR:
+							// do nothing: resetPreboundLazyPointers() sets the lazy pointer
+							break;
+						case PPC_RELOC_HI16:
+						case PPC_RELOC_LO16:
+						case PPC_RELOC_HA16:
+						case PPC_RELOC_LO14:
+						{
+							// the scattered form is for an address outside of its section; its PAIR is scattered as well
+							const struct scattered_relocation_info* pair = sreloc + 1;
+							if ( ! this->containsAddress((void*)locationToFix) )
+								dyld::throwf("local scattered reloc %p not in mapped image\n", locationToFix);
+							if ( (reloc+1 == relocsEnd) || !pair->r_scattered || (pair->r_type != PPC_RELOC_PAIR) )
+								dyld::throwMessage("local scattered relocation without its pair");
+							*((uint32_t*)locationToFix) = dyldSlidePowerPCHalf(*((uint32_t*)locationToFix), sreloc->r_type, pair->r_address, slide);
+							if ( context.verboseRebase )
+								dyld::log("dyld: rebase: %s:half in 0x%08lX += 0x%08lX\n", this->getShortName(), (uintptr_t)locationToFix, slide);
+							++reloc;
+							break;
+						}
 			#elif __arm__
 						case ARM_RELOC_PB_LA_PTR:
 							// do nothing
 							break;
 			#endif
 						default:
-							throw "unknown local scattered relocation type";
+							dyld::throwMessage("unknown local scattered relocation type");
 					}
 				}
 				else {
-					throw "bad local scattered relocation length";
+					dyld::throwMessage("bad local scattered relocation length");
 				}
 			}
 		#endif // x86_64
@@ -1108,7 +1154,7 @@ uintptr_t ImageLoaderMachOClassic::resolveUndefined(const LinkContext& context, 
 		
 		if ( target == NULL ) {
 			//dyld::log("resolveUndefined(%s) in %s\n", symbolName, this->getPath());
-			throw "symbol not found";
+			dyld::throwMessage("symbol not found");
 		}
 
 		uintptr_t address;
@@ -1281,11 +1327,11 @@ void ImageLoaderMachOClassic::doBindExternalRelocations(const LinkContext& conte
 					}
 					break;
 				default:
-					throw "unknown external relocation type";
+					dyld::throwMessage("unknown external relocation type");
 			}
 		}
 		else {
-			throw "bad external relocation length";
+			dyld::throwMessage("bad external relocation length");
 		}
 	}
 	
@@ -1356,7 +1402,7 @@ uintptr_t ImageLoaderMachOClassic::bindIndirectSymbol(uintptr_t* ptrToBind, cons
 
 uintptr_t ImageLoaderMachOClassic::doBindFastLazySymbol(uint32_t lazyBindingInfoOffset, const LinkContext& context, void (*lock)(), void (*unlock)())
 {
-	throw "compressed LINKEDIT lazy binder called with classic LINKEDIT";
+	dyld::throwMessage("compressed LINKEDIT lazy binder called with classic LINKEDIT");
 }
 
 uintptr_t ImageLoaderMachOClassic::doBindLazySymbol(uintptr_t* lazyPointer, const LinkContext& context,

@@ -356,6 +356,7 @@ dyld_platform_t dyld_get_base_platform(dyld_platform_t platform) {
         case PLATFORM_IOSSIMULATOR:         return PLATFORM_IOS;
         case PLATFORM_WATCHOSSIMULATOR:     return PLATFORM_WATCHOS;
         case PLATFORM_TVOSSIMULATOR:        return PLATFORM_TVOS;
+        case PLATFORM_VISIONOSSIMULATOR:    return PLATFORM_VISIONOS;
         default:                            return platform;
     }
 }
@@ -365,6 +366,7 @@ bool dyld_is_simulator_platform(dyld_platform_t platform) {
         case PLATFORM_IOSSIMULATOR:
         case PLATFORM_WATCHOSSIMULATOR:
         case PLATFORM_TVOSSIMULATOR:
+        case PLATFORM_VISIONOSSIMULATOR:
             return true;
         default:
             return false;
@@ -372,25 +374,27 @@ bool dyld_is_simulator_platform(dyld_platform_t platform) {
 }
 
 static
-dyld_build_version_t mapFromVersionSet(dyld_build_version_t version) {
+dyld_build_version_t mapFromVersionSet(dyld_build_version_t version, dyld_platform_t platform) {
     if (version.platform != 0xffffffff) return version;
     auto i = std::lower_bound(sVersionMap.begin(), sVersionMap.end(), version.version);
-    assert(i != sVersionMap.end());
-    switch(dyld3::dyld_get_base_platform(::dyld_get_active_platform())) {
+    // a set newer than the table: nothing is at least it
+    if (i == sVersionMap.end()) return { .platform = 0, .version = 0xffffffff };
+    switch(dyld3::dyld_get_base_platform(platform)) {
         case PLATFORM_MACOS: return { .platform = PLATFORM_MACOS, .version = i->macos };
         case PLATFORM_IOS: return { .platform = PLATFORM_IOS, .version = i->ios };
         case PLATFORM_WATCHOS: return { .platform = PLATFORM_WATCHOS, .version = i->watchos };
         case PLATFORM_TVOS: return { .platform = PLATFORM_TVOS, .version = i->tvos };
         case PLATFORM_BRIDGEOS: return { .platform = PLATFORM_BRIDGEOS, .version = i->bridgeos };
-        default: return { .platform = 0, .version = 0 };
+        // DriverKit meets every set, as in dyld4. visionOS does too, which dyld4 maps: no Darling program has that platform.
+        default: return { .platform = dyld3::dyld_get_base_platform(platform), .version = 0 };
     }
 }
 
 bool dyld_sdk_at_least(const struct mach_header* mh, dyld_build_version_t version) {
     __block bool retval = false;
-    version = mapFromVersionSet(version);
+    version = mapFromVersionSet(version, ::dyld_get_active_platform());
     dyld3::dyld_get_image_versions(mh, ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
-        if (dyld3::dyld_get_base_platform(platform) == version.platform && sdk_version >= version.version) {
+        if (dyld3::dyld_get_base_platform(platform) == dyld3::dyld_get_base_platform(version.platform) && sdk_version >= version.version) {
             retval = true;
         }
     });
@@ -399,13 +403,53 @@ bool dyld_sdk_at_least(const struct mach_header* mh, dyld_build_version_t versio
 
 bool dyld_minos_at_least(const struct mach_header* mh, dyld_build_version_t version) {
     __block bool retval = false;
-    version = mapFromVersionSet(version);
+    version = mapFromVersionSet(version, ::dyld_get_active_platform());
     dyld3::dyld_get_image_versions(mh, ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
-        if (dyld3::dyld_get_base_platform(platform) == version.platform && min_version >= version.version) {
+        if (dyld3::dyld_get_base_platform(platform) == dyld3::dyld_get_base_platform(version.platform) && min_version >= version.version) {
             retval = true;
         }
     });
     return retval;
+}
+
+// A version token is the dyld_build_version_t of the program, with the version as its load command records it
+static uint64_t programVersionToken(bool minOS)
+{
+    __block dyld_build_version_t token = { ::dyld_get_active_platform(), 0 };
+    dyld3::dyld_get_image_versions((const struct mach_header*)_NSGetMachExecuteHeader(), ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
+        if (platform == token.platform)
+            token.version = minOS ? min_version : sdk_version;
+    });
+    uint64_t result;
+    static_assert(sizeof(result) == sizeof(token), "a version token is a dyld_build_version_t");
+    memcpy(&result, &token, sizeof(result));
+    return result;
+}
+
+uint64_t dyld_get_program_sdk_version_token()
+{
+    return programVersionToken(false);
+}
+
+uint64_t dyld_get_program_minos_version_token()
+{
+    return programVersionToken(true);
+}
+
+dyld_platform_t dyld_version_token_get_platform(uint64_t token)
+{
+    dyld_build_version_t tokenVersion;
+    memcpy(&tokenVersion, &token, sizeof(tokenVersion));
+    return tokenVersion.platform;
+}
+
+bool dyld_version_token_at_least(uint64_t token, dyld_build_version_t version)
+{
+    dyld_build_version_t tokenVersion;
+    memcpy(&tokenVersion, &token, sizeof(tokenVersion));
+    version = mapFromVersionSet(version, tokenVersion.platform);
+    return tokenVersion.platform != 0 && dyld3::dyld_get_base_platform(tokenVersion.platform) == version.platform
+        && tokenVersion.version >= version.version;
 }
 
 #if TARGET_OS_OSX
@@ -496,6 +540,15 @@ static void dyld_get_image_versions_internal(const struct mach_header* mh, void 
     }
 }
 
+static uint32_t iOSVersionOfMacOSVersion(uint32_t version) {
+    uint32_t result = 0;
+    for (const auto& i : sVersionMap) {
+        if (i.macos > version) { break; }
+        result = i.ios;
+    }
+    return result;
+}
+
 void dyld_get_image_versions(const struct mach_header* mh, void (^callback)(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version))
 {
     Diagnostics diag;
@@ -518,6 +571,10 @@ void dyld_get_image_versions(const struct mach_header* mh, void (^callback)(dyld
                     if (dyld_get_base_platform(dyld_platform) == PLATFORM_IOS) {
                         mainExecutableSDKVersion = dyld_sdk_version;
                         mainExecutableMinOSVersion = dyld_min_version;
+                    } else if (dyld_platform == PLATFORM_MACOS && mainExecutableSDKVersion == 0) {
+                        // Darling's libdyld is built for macOS alone: take the iOS versions of the same time
+                        mainExecutableSDKVersion = iOSVersionOfMacOSVersion(dyld_sdk_version);
+                        mainExecutableMinOSVersion = iOSVersionOfMacOSVersion(dyld_min_version);
                     }
                 });
             } else {
@@ -562,6 +619,7 @@ private:
         uint32_t version;
         uint32_t versionSetEquivalent;
         dyld_platform_t platform;
+        dyld_platform_t activePlatform;
     };
     static uint32_t findVersionSetEquuivalent(uint32_t version) {
         uint32_t candidateVersion = 0;
@@ -587,6 +645,8 @@ private:
         dyld3::dyld_get_image_versions(mh, ^(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version) {
             minosFastPathData.platform = dyld_get_base_platform(::dyld_get_active_platform());
             sdkFastPathData.platform = dyld_get_base_platform(::dyld_get_active_platform());
+            minosFastPathData.activePlatform = ::dyld_get_active_platform();
+            sdkFastPathData.activePlatform = ::dyld_get_active_platform();
             minosFastPathData.version = min_version;
             minosFastPathData.versionSetEquivalent = findVersionSetEquuivalent(min_version);
             sdkFastPathData.version = sdk_version;
@@ -614,7 +674,8 @@ private:
     // This works by using the fact that are essentially 3 cases we care about:
     // 1. Comparing the exctuable against any other platform (which should always return false)
     // 2. Comparing the exctuable against a version set (platform 0xfffffff)
-    // 3. Comparing the exctuable againstt our base platform
+    // 3. Comparing the exctuable againstt our base platform, or against the platform it was built for (macOS 26.7.3
+    //    answers both for a Mac Catalyst program)
     //
     // We achieve this by setting up a single compare (currentVersion >= version.version) and a couple of
     // of simple tests that will all compile to conditional moves to setup that compare:
@@ -630,14 +691,14 @@ private:
     static bool dyld_program_minos_at_least_fast (dyld_build_version_t version) {
         uint32_t currentVersion = 0;
         if (version.platform == 0xffffffff) { currentVersion = minosFastPathData.versionSetEquivalent; }
-        if (version.platform == minosFastPathData.platform) { currentVersion = minosFastPathData.version; }
+        if (version.platform == minosFastPathData.platform || version.platform == minosFastPathData.activePlatform) { currentVersion = minosFastPathData.version; }
         return (currentVersion >= version.version);
     }
 
     static bool dyld_program_sdk_at_least_fast (dyld_build_version_t version) {
         uint32_t currentVersion = 0;
         if (version.platform == 0xffffffff) { currentVersion = sdkFastPathData.versionSetEquivalent ; }
-        if (version.platform == sdkFastPathData.platform) { currentVersion = sdkFastPathData.version; }
+        if (version.platform == sdkFastPathData.platform || version.platform == sdkFastPathData.activePlatform) { currentVersion = sdkFastPathData.version; }
         return (currentVersion >= version.version);
     }
 
@@ -1274,18 +1335,6 @@ bool _dyld_is_preoptimized_objc_image_loaded(uint16_t imageIndex)
     return found;
 }
 
-uint32_t _dyld_objc_class_count()
-{
-    log_apis("_dyld_objc_class_count()\n");
-
-    const DyldSharedCache* sharedCache = (DyldSharedCache*)gAllImages.cacheLoadAddress();
-    if ( sharedCache == nullptr )
-        return 0;
-    const objc_opt::objc_opt_t* objcOpt = sharedCache->objcOpt();
-    const objc_opt::objc_clsopt_t* classes = (objcOpt != nullptr) ? objcOpt->clsopt() : nullptr;
-    return (classes != nullptr) ? classes->occupied : 0;
-}
-
 bool _dyld_shared_cache_is_locally_built()
 {
     const DyldSharedCache* sharedCache = (DyldSharedCache*)gAllImages.cacheLoadAddress();
@@ -1597,6 +1646,30 @@ const char* _dyld_get_objc_selector(const char* selName)
 {
     log_apis("dyld_get_objc_selector()\n");
     return gAllImages.getObjCSelector(selName);
+}
+
+const void* _dyld_for_objc_header_opt_ro()
+{
+    log_apis("_dyld_for_objc_header_opt_ro()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    return (opt != nullptr) ? opt->headeropt_ro() : nullptr;
+}
+
+void* _dyld_for_objc_header_opt_rw()
+{
+    log_apis("_dyld_for_objc_header_opt_rw()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    return (opt != nullptr) ? opt->headeropt_rw() : nullptr;
+}
+
+uint32_t _dyld_objc_class_count()
+{
+    log_apis("_dyld_objc_class_count()\n");
+    const objc_opt::objc_opt_t* opt = gAllImages.dyldCacheObjCOpt();
+    if ( opt == nullptr )
+        return 0;
+    const objc::ClassHashTable* classes = opt->classOpt();
+    return (classes != nullptr) ? classes->classCount() : 0;
 }
 
 void _dyld_for_each_objc_class(const char* className,

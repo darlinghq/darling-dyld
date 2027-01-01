@@ -109,6 +109,14 @@ bool dyld_is_simulator_platform(dyld_platform_t platform) TEMP_HIDDEN;
 bool dyld_sdk_at_least(const struct mach_header* mh, dyld_build_version_t version) TEMP_HIDDEN;
 bool dyld_minos_at_least(const struct mach_header* mh, dyld_build_version_t version) TEMP_HIDDEN;
 bool dyld_program_sdk_at_least(dyld_build_version_t version) TEMP_HIDDEN;
+
+uint64_t dyld_get_program_sdk_version_token() TEMP_HIDDEN;
+
+uint64_t dyld_get_program_minos_version_token() TEMP_HIDDEN;
+
+dyld_platform_t dyld_version_token_get_platform(uint64_t token) TEMP_HIDDEN;
+
+bool dyld_version_token_at_least(uint64_t token, dyld_build_version_t version) TEMP_HIDDEN;
 bool dyld_program_minos_at_least(dyld_build_version_t version) TEMP_HIDDEN;
 void dyld_get_image_versions(const struct mach_header* mh, void (^callback)(dyld_platform_t platform, uint32_t sdk_version, uint32_t min_version)) TEMP_HIDDEN;
 
@@ -196,6 +204,9 @@ void _dyld_fork_child() TEMP_HIDDEN;
 void _dyld_missing_symbol_abort() TEMP_HIDDEN;
 
 const char* _dyld_get_objc_selector(const char* selName) TEMP_HIDDEN;
+
+const void* _dyld_for_objc_header_opt_ro() TEMP_HIDDEN;
+void* _dyld_for_objc_header_opt_rw() TEMP_HIDDEN;
 
 struct _dyld_section_info_result _dyld_lookup_section_info(const struct mach_header* mh,
                                                            _dyld_section_location_info_t locationHandle,
