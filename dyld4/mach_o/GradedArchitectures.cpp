@@ -120,7 +120,11 @@ const GradedArchitectures&  GradedArchitectures::currentLoad(bool keysOff, bool 
 #elif __ARM64_ARCH_8_32__
     return load_watchSeries4;
 #elif __arm64__
+  #if defined(DARLING)
+    return keysOff ? load_arm64_then_arm64e : load_arm64;
+  #else
     return load_arm64;
+  #endif
 #elif __x86_64__
  #if TARGET_OS_SIMULATOR
     return load_mac;
@@ -145,7 +149,11 @@ const GradedArchitectures& GradedArchitectures::forName(std::string_view archNam
         return load_arm64e_kernel;
 #endif
     else if ( archName == "arm64" )
+  #if defined(DARLING)
+        return keysOff ? load_arm64_then_arm64e : load_arm64;
+  #else
         return load_arm64;
+  #endif
     else if ( archName == "armv7k" )
         return load_watchSeries3;
 #if SUPPORT_ARCH_arm64_32
@@ -159,6 +167,9 @@ const GradedArchitectures& GradedArchitectures::forName(std::string_view archNam
 static const Architecture* const archs_mac[]                  = { &Architecture::x86_64 };
 static const Architecture* const archs_macHaswell[]           = { &Architecture::x86_64h, &Architecture::x86_64 };
 static const Architecture* const archs_arm64[]                = { &Architecture::arm64, &Architecture::arm64_alt };
+#if defined(DARLING)
+static const Architecture* const archs_arm64_then_arm64e[]    = { &Architecture::arm64, &Architecture::arm64_alt, &Architecture::arm64e, &Architecture::arm64e_v1 };
+#endif
 static const Architecture* const archs_arm64e[]               = { &Architecture::arm64e };
 static const Architecture* const archs_arm64e_kernel[]        = { &Architecture::arm64e_kernel };
 static const Architecture* const archs_arm64e_keysOff[]       = { &Architecture::arm64e, &Architecture::arm64e_v1, &Architecture::arm64, &Architecture::arm64_alt };
@@ -171,6 +182,9 @@ static const Architecture* const archs_iOS[]                  = { &Architecture:
 constinit const GradedArchitectures GradedArchitectures::load_mac(                        archs_mac,            sizeof(archs_mac));
 constinit const GradedArchitectures GradedArchitectures::load_macHaswell(                 archs_macHaswell,     sizeof(archs_macHaswell));
 constinit const GradedArchitectures GradedArchitectures::load_arm64(                      archs_arm64,          sizeof(archs_arm64));
+#if defined(DARLING)
+constinit const GradedArchitectures GradedArchitectures::load_arm64_then_arm64e(          archs_arm64_then_arm64e, sizeof(archs_arm64_then_arm64e));
+#endif
 constinit const GradedArchitectures GradedArchitectures::load_arm64e(                     archs_arm64e,         sizeof(archs_arm64e));
 constinit const GradedArchitectures GradedArchitectures::load_arm64e_kernel(              archs_arm64e_kernel,  sizeof(archs_arm64e_kernel));
 constinit const GradedArchitectures GradedArchitectures::load_arm64e_keysOff(             archs_arm64e_keysOff, sizeof(archs_arm64e_keysOff));

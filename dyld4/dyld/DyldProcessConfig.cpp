@@ -821,6 +821,13 @@ const GradedArchitectures& ProcessConfig::Process::getMainArchs(SyscallDelegate&
         if ( strcmp(disableStr, "1") == 0 )
             keysOff = true;
     }
+  #elif defined(DARLING) && defined(__arm64__)
+    // Darling's dyld is plain arm64. mldr passes ptrauth_disabled=1 when it turned the
+    // PAC keys off for this process, which lets an arm64e slice run in a plain arm64 process.
+    if ( const char* disableStr = this->appleParam("ptrauth_disabled") ) {
+        if ( strcmp(disableStr, "1") == 0 )
+            keysOff = true;
+    }
   #endif
 #else
     if ( const char* disableStr = this->appleParam("ptrauth_disabled") ) {

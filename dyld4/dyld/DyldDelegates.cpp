@@ -274,7 +274,17 @@ bool SyscallDelegate::getCWD(char path[PATH_MAX]) const
 const GradedArchitectures& SyscallDelegate::getGradedArchs(const char* archName, bool keysOff, bool osBinariesOnly) const
 {
 #if BUILDING_DYLD
+  #if defined(DARLING) && defined(__arm64__) && !defined(__arm64e__)
+    // Darling's arm64 dyld runs both arm64 and arm64e programs:
+    // - arm64e main: prefer arm64e, fall back to arm64 (Darling's own libraries)
+    // - arm64 main with ptrauth_disabled=1: prefer arm64, fall back to arm64e
+    // - arm64 main with keys on: arm64 only
+    if ( strcmp(archName, "arm64e") == 0 )
+        return GradedArchitectures::load_arm64e_keysOff;
+    return keysOff ? GradedArchitectures::load_arm64_then_arm64e : GradedArchitectures::load_arm64;
+  #else
     return GradedArchitectures::currentLoad(keysOff, osBinariesOnly);
+  #endif
 #elif BUILDING_CACHE_BUILDER
     return *_gradedArchs;
 #else

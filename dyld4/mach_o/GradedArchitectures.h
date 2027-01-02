@@ -59,6 +59,9 @@ public:
     static constinit const GradedArchitectures load_mac;
     static constinit const GradedArchitectures load_macHaswell;
     static constinit const GradedArchitectures load_arm64;                          // iPhone 8 (no PAC)
+#if defined(DARLING)
+    static constinit const GradedArchitectures load_arm64_then_arm64e;              // Darling arm64 main with PAC keys off
+#endif
     static constinit const GradedArchitectures load_arm64e;                         // AppleSilicon or A12 and later
     static constinit const GradedArchitectures load_arm64e_kernel;                  // AppleSilicon Kernel
     static constinit const GradedArchitectures load_arm64e_keysOff;                 // running AppStore app with keys disabled
