@@ -4354,6 +4354,8 @@ void APIs::_dyld_lazy_load(uint32_t* loadedFlag, const mach_header* mh)
                                             assert(0 && "invalid signing key");
                                             break;
                                     }
+#elif defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+                                    value = (uintptr_t)dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(value, fixupLoc, pac.addrDiv, pac.diversity, pac.key);
 #else
                                     assert(0 && "arm64e signing on non-arm64e");
 #endif

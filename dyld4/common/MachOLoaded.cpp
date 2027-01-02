@@ -747,7 +747,7 @@ void MachOLoaded::fixupAllChainedFixups(Diagnostics& diag, const dyld_chained_st
         void* newValue;
         switch (segInfo->pointer_format) {
 #if __LP64__
-  #if  __has_feature(ptrauth_calls)
+  #if __has_feature(ptrauth_calls) || (defined(DARLING) && (defined(__aarch64__) || defined(__arm64__)))
            case DYLD_CHAINED_PTR_ARM64E:
            case DYLD_CHAINED_PTR_ARM64E_KERNEL:
            case DYLD_CHAINED_PTR_ARM64E_USERLAND:

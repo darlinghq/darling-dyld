@@ -31,6 +31,9 @@
 
 #include "Array.h"
 #include "MachOFile.h"
+#if defined(DARLING)
+#include "DarlingArm64eSign.h"
+#endif
 
 
 class SharedCacheBuilder;
@@ -241,27 +244,7 @@ inline uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(uint
     assert(0 && "invalid signing key");
     return unsignedAddr;
 #elif defined(__aarch64__) || defined(__arm64__)
-    // DARLING arm64e compat: built with plain arm64 toolchain (no ptrauth_calls), but
-    // PAC-capable Linux ARM64 hosts (paca/pacg cpuinfo) support the PAC instructions
-    // natively. Emit PACIA/PACIB/PACDA/PACDB via raw .inst inline asm so baseline arm64
-    // callers can inline signing directly without target("arch=armv8.3-a") barriers.
-    //
-    // Modifier: blend(p, d) = (p & 0x0000_FFFF_FFFF_FFFF) | (d << 48).
-    uint64_t mod = diversity;
-    if ( addrDiv )
-        mod = ((uintptr_t)loc & 0x0000FFFFFFFFFFFFULL) | (((uint64_t)diversity & 0xFFFF) << 48);
-    // ARMv8.3 PAC encoding with Xd=x0 and Xn=x1:
-    //   PACIA x0,x1 = 0xDAC10020   PACIB x0,x1 = 0xDAC10420
-    //   PACDA x0,x1 = 0xDAC10820   PACDB x0,x1 = 0xDAC10C20
-    register uint64_t r0 __asm__("x0") = unsignedAddr;
-    register uint64_t r1 __asm__("x1") = mod;
-    switch ( key ) {
-        case 0: __asm__ volatile(".inst 0xDAC10020" : "+r"(r0) : "r"(r1)); return r0;
-        case 1: __asm__ volatile(".inst 0xDAC10420" : "+r"(r0) : "r"(r1)); return r0;
-        case 2: __asm__ volatile(".inst 0xDAC10820" : "+r"(r0) : "r"(r1)); return r0;
-        case 3: __asm__ volatile(".inst 0xDAC10C20" : "+r"(r0) : "r"(r1)); return r0;
-    }
-    return unsignedAddr;
+    return darling_arm64e_sign_pointer(unsignedAddr, loc, addrDiv, diversity, key);
 #else
     (void)loc; (void)addrDiv; (void)diversity; (void)key;
     return unsignedAddr;

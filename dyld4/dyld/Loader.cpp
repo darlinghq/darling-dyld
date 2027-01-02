@@ -2402,7 +2402,7 @@ static uintptr_t targetValue(Diagnostics& diag, const UnsafeHeader* hdr, const m
         newValue = (uintptr_t)hdr + (uintptr_t)fixupInfo.rebase.targetVmOffset;
     }
     if ( fixupInfo.authenticated ) {
-#if __has_feature(ptrauth_calls)
+#if __has_feature(ptrauth_calls) || (defined(DARLING) && (defined(__aarch64__) || defined(__arm64__)))
         newValue = dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(newValue, (void*)fixupInfo.location, fixupInfo.auth.usesAddrDiversity, fixupInfo.auth.diversity, fixupInfo.auth.key);
 #else
         diag.error("architecture does not support PAC");
@@ -2763,6 +2763,9 @@ void Loader::applyFunctionVariantFixups(Diagnostics& diag, const RuntimeState& s
 #if __has_feature(ptrauth_calls)
         if ( fixupInfo.pacAuth )
             bestImplAddr = signPointer(bestImplAddr, loc, fixupInfo.pacAddress, fixupInfo.pacDiversity, (ptrauth_key)fixupInfo.pacKey);
+#elif defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+        if ( fixupInfo.pacAuth )
+            bestImplAddr = dyld3::MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(bestImplAddr, loc, fixupInfo.pacAddress, fixupInfo.pacDiversity, fixupInfo.pacKey);
 #endif
         if ( state.config.log.fixups || state.config.log.functionVariants )
             state.log("fixup: *0x%012lX = 0x%012lX <function-variant-table#%u>\n", (uintptr_t)loc, (uintptr_t)bestImplAddr, fixupInfo.variantIndex);

@@ -24,6 +24,9 @@
 #include "Array.h"
 #include "UnsafeHeader.h"
 #include "MachOLayout.h"
+#if defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+#include "src/DarlingArm64eSign.h"
+#endif
 #include "MachOFile.h"
 
 #include <TargetConditionals.h>
@@ -2015,6 +2018,8 @@ uint64_t ChainedFixupPointerOnDisk::Arm64e::signPointer(uint64_t unsignedAddr, v
             return (uintptr_t)__builtin_ptrauth_sign_unauthenticated((void*)unsignedAddr, 3, extendedDiscriminator);
     }
     assert(0 && "invalid signing key");
+#elif defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+    return darling_arm64e_sign_pointer(unsignedAddr, loc, addrDiv, diversity, key);
 #else
     assert(0 && "arm64e signing only arm64e");
 #endif
