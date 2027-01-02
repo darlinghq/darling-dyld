@@ -63,6 +63,9 @@
 #include "PrebuiltSwift.h"
 #include "objc-shared-cache.h"
 #include "DyldAPIs.h"
+#if !__has_feature(ptrauth_calls) && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+#include "src/DarlingArm64eSign.h"
+#endif
 #include "JustInTimeLoader.h"
 #include "Utilities.h"
 
@@ -1940,6 +1943,19 @@ void* APIs::dlsym(void* handle, const char* symbolName)
             return nullptr;
         }
         void* ptr = (void*)result.targetAddressForDlsym;
+#if !__has_feature(ptrauth_calls) && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+        // Darling's own libraries are plain arm64 even in an arm64e process and call dlsym results
+        // with plain BLR (which faults on a signed pointer). Sign with IA/0 only for arm64e callers.
+        if ( result.isCode && (ptr != nullptr) ) {
+            void*         callerAddress = (void*)darling_arm64e_strip_insn_pointer((uintptr_t)__builtin_return_address(0));
+            const Loader* callerImage   = findImageContaining(callerAddress);
+            if ( callerImage != nullptr ) {
+                const mach_header* callerMH = (const mach_header*)callerImage->loadAddress(*this);
+                if ( (callerMH->cputype == CPU_TYPE_ARM64) && ((callerMH->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) )
+                    ptr = (void*)darling_arm64e_sign_pointer((uintptr_t)ptr, nullptr, false, 0, 0);
+            }
+        }
+#endif
 
         // Finalize the symbol if this is a pseudodylib loader.
         if ( result.isMaterializing ) {
@@ -3839,7 +3855,7 @@ void* APIs::NSAddressOfSymbol(NSSymbol symbol)
     // in dyld 1.0, NSSymbol was a pointer to the nlist entry in the symbol table
     void* result = (void*)symbol;
 
-    #if __has_feature(ptrauth_calls)
+    #if __has_feature(ptrauth_calls) || (defined(DARLING) && (defined(__aarch64__) || defined(__arm64__)))
     const MachOLoaded* ml;
     if ( findImageMappedAt(result, &ml) ) {
         const UnsafeHeader* hdr = (const UnsafeHeader*)ml;
@@ -3854,8 +3870,20 @@ void* APIs::NSAddressOfSymbol(NSSymbol symbol)
             }
         });
 
-        if ( resultPointsToInstructions )
+        if ( resultPointsToInstructions ) {
+      #if __has_feature(ptrauth_calls)
             result = __builtin_ptrauth_sign_unauthenticated(result, ptrauth_key_asia, 0);
+      #else
+            // Sign with IA/0 only for arm64e callers (matching dlsym; libdyldGlue tail-calls here).
+            void*         callerAddress = (void*)darling_arm64e_strip_insn_pointer((uintptr_t)__builtin_return_address(0));
+            const Loader* callerImage   = findImageContaining(callerAddress);
+            if ( callerImage != nullptr ) {
+                const mach_header* callerMH = (const mach_header*)callerImage->loadAddress(*this);
+                if ( (callerMH->cputype == CPU_TYPE_ARM64) && ((callerMH->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) )
+                    result = (void*)darling_arm64e_sign_pointer((uintptr_t)result, nullptr, false, 0, 0);
+            }
+      #endif
+        }
     }
     #endif
     return result;

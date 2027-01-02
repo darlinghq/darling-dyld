@@ -28,6 +28,9 @@
 #include "Error.h"
 #include "LibSystemHelpers.h"
 #include "ThreadLocalVariables.h"
+#if !__has_feature(ptrauth_calls) && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+#include "src/DarlingArm64eSign.h"
+#endif
 #include "DyldSharedCache.h"
 
 using dyld4::LibSystemHelpers;
@@ -152,6 +155,13 @@ Error ThreadLocalVariables::initializeThunksFromDisk(const UnsafeHeader* hdr)
     findInitialContent(hdr, initialContent, allZeroFill);
 
     // set the thunk function pointer and key for every thread local variable
+    void* thunkFunc = (void*)&_tlv_get_addr;
+#if !__has_feature(ptrauth_calls) && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+    // Arm64e images invoke the TLV thunk with blraaz (key IA, discriminator 0); plain arm64 uses blr.
+    const mach_header* mh = (const mach_header*)hdr;
+    if ( (mh->cputype == CPU_TYPE_ARM64) && ((mh->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) )
+        thunkFunc = (void*)darling_arm64e_sign_pointer((uintptr_t)thunkFunc, nullptr, false, 0, 0);
+#endif
     Error err = forEachThunkSpan(hdr, ^(std::span<Thunk> thunks) {
         for ( Thunk& thunk : thunks ) {
             uintptr_t    offset  = thunk.offset;
@@ -163,7 +173,7 @@ Error ThreadLocalVariables::initializeThunksFromDisk(const UnsafeHeader* hdr)
             if ( key > 0xFFFFFFFFUL )
                 return Error("thread_key_t %lu, larger than uint32_t", key);
             TLV_Thunkv2* thunkv2 = (TLV_Thunkv2*)&thunk;
-            thunkv2->func                = (void*)&_tlv_get_addr;
+            thunkv2->func                = thunkFunc;
             thunkv2->key                 = (uint32_t)key;
             thunkv2->offset              = (uint32_t)offset;
             thunkv2->initialContentDelta = (uint32_t)(initialContent.data() - (uint8_t*)(&thunkv2->initialContentDelta));

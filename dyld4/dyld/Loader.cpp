@@ -61,6 +61,7 @@
 
 #if BUILDING_DYLD && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
   #include <libkern/OSCacheControl.h>
+  #include "src/DarlingArm64eSign.h"
   #include "src/DarlingDylibArena.h"
   #include "src/HostPageMapping.h"
   #include "dyld3/shared-cache/dyld_tsd_rewrite.h"
@@ -3528,6 +3529,9 @@ bool Loader::hasExportedSymbol(Diagnostics& diag, RuntimeState& state, const cha
 #if __has_feature(ptrauth_calls)
                     // rdar://149320216 resolver returns a PAC signed pointer, we need to strip signing before calculating offset
                     resolverResult = __builtin_ptrauth_strip(resolverResult, ptrauth_key_asia);
+#elif defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+                    // An arm64e resolver returns a PAC-signed pointer; strip it before calculating offset.
+                    resolverResult = (const void*)darling_arm64e_strip_insn_pointer((uintptr_t)resolverResult);
 #endif
                     targetRuntimeOffset = (uintptr_t)resolverResult - (uintptr_t)dylibLoadAddress;
                 }
