@@ -49,6 +49,8 @@
 #include "MachOLoaded.h"
 #include "ClosureFileSystemPhysical.h"
 #include "DyldSharedCache.h"
+#include "dyld_cache_ranges.h"
+#include "dyld_cache_split.h"
 #include "Trie.hpp"
 #include "StringUtils.h"
 
@@ -231,8 +233,74 @@ const T DyldSharedCache::getAddrField(uint64_t addr) const {
 
 uint64_t DyldSharedCache::getCodeSignAddress() const
 {
+    // A split cache's files each have their own signature; this returns the end of the whole region.
+    if ( dyld_cache_header_is_split(header) )
+        return header.sharedRegionStart + header.sharedRegionSize;
     auto mappings = (const dyld_cache_mapping_info*)((uint8_t*)this + header.mappingOffset);
     return mappings[header.mappingCount-1].address + mappings[header.mappingCount-1].size;
+}
+
+// The mapping tables of the main file and every sub-cache file of a split cache, read where the mapper put
+// the files' headers (the main header at the cache address, a sub-cache's at its cacheVMOffset). Every table
+// has to lie inside its header's first mapping, which has to start at the header: if any does not, there is
+// no usable answer and false is returned.
+static const uint64_t kMinMappingSize = 0x1000;      // a header's first table entry is read before its size is known
+
+static bool splitFileMappingTable(const dyld_cache_header* header, uint64_t firstAddress,
+                                  const dyld_cache_mapping_and_slide_info** table, uint32_t* count)
+{
+    const uint64_t offset = header->mappingWithSlideOffset;
+    *count = header->mappingWithSlideCount;
+    if ( (*count == 0) || (*count > kDyldSplitMaxFileMappings) || (offset % alignof(dyld_cache_mapping_and_slide_info) != 0)
+      || !dyld_cache_range_contains(0, kMinMappingSize, offset, sizeof(dyld_cache_mapping_and_slide_info)) )
+        return false;
+    *table = (const dyld_cache_mapping_and_slide_info*)((const char*)header + offset);
+    return ((*table)[0].address == firstAddress) && ((*table)[0].fileOffset == 0)
+        && dyld_cache_range_contains(0, (*table)[0].size, offset, uint64_t(*count) * sizeof(dyld_cache_mapping_and_slide_info));
+}
+
+static bool splitCacheTables(const DyldSharedCache* cache, const dyld_cache_mapping_and_slide_info* tables[],
+                             uint32_t counts[], uint32_t* files)
+{
+    const dyld_cache_header& main = cache->header;
+    const uint32_t subCaches = main.subCacheArrayCount;
+    if ( !splitFileMappingTable(&main, main.sharedRegionStart, &tables[0], &counts[0]) || (subCaches > kDyldSplitMaxSubCaches)
+      || (main.subCacheArrayOffset % alignof(dyld_subcache_entry) != 0)
+      || !dyld_cache_range_contains(0, tables[0][0].size, main.subCacheArrayOffset, uint64_t(subCaches) * sizeof(dyld_subcache_entry)) )
+        return false;
+    const dyld_subcache_entry* entries = (const dyld_subcache_entry*)((const char*)cache + main.subCacheArrayOffset);
+    for (uint32_t i = 0; i != subCaches; ++i) {
+        if ( !dyld_cache_range_contains(0, main.sharedRegionSize, entries[i].cacheVMOffset, kMinMappingSize) )
+            return false;
+        const dyld_cache_header* header = (const dyld_cache_header*)((const char*)cache + entries[i].cacheVMOffset);
+        if ( !splitFileMappingTable(header, main.sharedRegionStart + entries[i].cacheVMOffset, &tables[i + 1], &counts[i + 1]) )
+            return false;
+    }
+    // every mapping of every file has to lie in the region, checked before the first one is reported
+    for (uint32_t f = 0; f != subCaches + 1; ++f) {
+        for (uint32_t i = 0; i != counts[f]; ++i) {
+            if ( !dyld_cache_range_contains(main.sharedRegionStart, main.sharedRegionSize, tables[f][i].address, tables[f][i].size) )
+                return false;
+        }
+    }
+    *files = subCaches + 1;
+    return true;
+}
+
+// A split cache lists its images in the main file at imagesOffsetSplit; the legacy table is empty then.
+const dyld_cache_image_info* DyldSharedCache::imageTable(uint32_t& count) const
+{
+    if ( dyld_cache_header_is_split(header) ) {
+        count = header.imagesCountSplit;
+        return (const dyld_cache_image_info*)((const char*)this + header.imagesOffsetSplit);
+    }
+    count = header.imagesCount;
+    return (const dyld_cache_image_info*)((const char*)this + header.imagesOffset);
+}
+
+bool DyldSharedCache::isSplitCache() const
+{
+    return dyld_cache_header_is_split(header);
 }
 
 void DyldSharedCache::forEachRegion(void (^handler)(const void* content, uint64_t vmAddr, uint64_t size,
@@ -252,6 +320,21 @@ void DyldSharedCache::forEachRegion(void (^handler)(const void* content, uint64_
             handler((char*)this + m->fileOffset, m->address, m->size, m->initProt, m->maxProt, 0);
         }
     } else {
+        if ( dyld_cache_header_is_split(header) ) {
+            // Sub-cache files are mapped at their VM address, so their content is found there, not at a file offset.
+            const dyld_cache_mapping_and_slide_info* tables[kDyldSplitMaxSubCaches + 1];
+            uint32_t counts[kDyldSplitMaxSubCaches + 1];
+            uint32_t files;
+            if ( !splitCacheTables(this, tables, counts, &files) )
+                return;
+            for (uint32_t f = 0; f != files; ++f) {
+                for (uint32_t i = 0; i != counts[f]; ++i) {
+                    const dyld_cache_mapping_and_slide_info* m = &tables[f][i];
+                    handler((const char*)this + (m->address - tables[0][0].address), m->address, m->size, m->initProt, m->maxProt, m->flags);
+                }
+            }
+            return;
+        }
         const dyld_cache_mapping_and_slide_info* mappings = (const dyld_cache_mapping_and_slide_info*)((char*)this + header.mappingWithSlideOffset);
         const dyld_cache_mapping_and_slide_info* mappingsEnd = &mappings[header.mappingCount];
         for (const dyld_cache_mapping_and_slide_info* m=mappings; m < mappingsEnd; ++m) {
@@ -404,7 +487,8 @@ const mach_header* DyldSharedCache::getIndexedImageEntry(uint32_t index, uint64_
 
  const char* DyldSharedCache::getIndexedImagePath(uint32_t index) const
 {
-    auto dylibs = (const dyld_cache_image_info*)((char*)this + header.imagesOffset);
+    uint32_t imagesCount;
+    auto dylibs = imageTable(imagesCount);
     return (char*)this + dylibs[index].pathFileOffset;
 }
 
@@ -514,6 +598,9 @@ void DyldSharedCache::getUUID(uuid_t uuid) const
 
 uint64_t DyldSharedCache::mappedSize() const
 {
+    // The main file lists only its own mappings, but the sub-cache files fill the rest of the region.
+    if ( dyld_cache_header_is_split(header) )
+        return header.sharedRegionSize;
     __block uint64_t startAddr = 0;
     __block uint64_t endAddr = 0;
     forEachRegion(^(const void* content, uint64_t vmAddr, uint64_t size,
@@ -805,6 +892,9 @@ void DyldSharedCache::forEachPatchableUseOfExport(uint32_t imageIndex, uint32_t 
 #if (BUILDING_LIBDYLD || BUILDING_DYLD)
 void DyldSharedCache::changeDataConstPermissions(mach_port_t machTask, uint32_t permissions,
                                                  DataConstLogFunc logFunc) const {
+    // a split cache is mapped read-only and never patched yet, so its const data has nothing to protect
+    if ( isSplitCache() )
+        return;
 
     const dyld_cache_mapping_info* mappings = (dyld_cache_mapping_info*)((char*)this + header.mappingOffset);
     uintptr_t slide = (uintptr_t)this - (uintptr_t)(mappings[0].address);
@@ -1001,7 +1091,7 @@ const uint8_t* DyldSharedCache::objcOptROContent(size_t* sectionSize) const {
     if ( hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) ) {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
         if ( images == nullptr )
-            return nullptr;
+            return nullptr;     // a split cache has no image array: no objc tables yet
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
         if ( image == nullptr )
             return nullptr;
@@ -1048,6 +1138,8 @@ const void* DyldSharedCache::objcOptPtrs() const {
     uint32_t imageIndex;
     if ( hasImagePath("/usr/lib/libobjc.A.dylib", imageIndex) ) {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
+        if ( images == nullptr )
+            return nullptr;     // a split cache has no image array: no objc tables yet
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
         objcMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
     } else {
@@ -1083,6 +1175,8 @@ std::pair<const void*, uint64_t> DyldSharedCache::getObjCConstantRange() const {
     uint32_t imageIndex;
     if ( hasImagePath("/usr/lib/system/libdyld.dylib", imageIndex) ) {
         const dyld3::closure::ImageArray* images = cachedDylibsImageArray();
+        if ( images == nullptr )
+            return { nullptr, 0 };  // a split cache has no image array
         const dyld3::closure::Image* image = images->imageForNum(imageIndex+1);
         libDyldMA = (const dyld3::MachOAnalyzer*)((uintptr_t)this + image->cacheOffset());
 
