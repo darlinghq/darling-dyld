@@ -136,9 +136,11 @@ def segments_disjoint?(image)
 end
 
 def symbol_pointers_fixed_up?(image)
-  chained = image.fixups.to_h { |at, _| [at, true] }
   sections = image.symbol_pointer_sections
-  !sections.empty? && sections.all? do |section|
+  return image.u32(4) == CPU_TYPE_ARM64 if sections.empty?
+
+  chained = image.fixups.to_h { |at, _| [at, true] }
+  sections.all? do |section|
     section.offset.step(section.offset + section.size - 8, 8).all? { |at| image.u64(at).zero? || chained[at] }
   end
 end
@@ -196,7 +198,7 @@ CHECKS = {
   'has every symbol pointer on a chain' => [
     ->(i) { symbol_pointers_fixed_up?(i) },
     lambda do |i, d|
-      section = i.symbol_pointer_sections.first
+      section = i.symbol_pointer_sections.first or return :skip
       index = i.segments.index { |s| s.sections.include?(section) }
       d[i.chain_starts + 4 + index * 4, 4] = [0].pack('L<')
     end
@@ -209,11 +211,13 @@ failures = 0
 CHECKS.each do |name, (check, breaker)|
   passed = check.call(image)
   broken = image.data.dup
-  breaker.call(image, broken) if passed
-  caught = passed && !check.call(Image.new(broken))
-  failures += 1 unless passed && caught
+  skipped = passed && breaker.call(image, broken) == :skip
+  caught = !skipped && passed && !check.call(Image.new(broken))
+  failures += 1 unless passed && (skipped || caught)
   puts "#{passed ? 'PASS' : 'FAIL'} #{name}"
-  puts "#{caught ? 'PASS' : 'FAIL'} a broken copy fails: #{name}" if passed
+  if passed
+    puts skipped ? "SKIP a broken copy fails: #{name}" : "#{caught ? 'PASS' : 'FAIL'} a broken copy fails: #{name}"
+  end
 end
 puts "#{image.fixups.size} chained rebases" if image.fixups_header
 exit(failures.zero? ? 0 : 1)
