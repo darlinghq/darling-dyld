@@ -249,6 +249,9 @@ static const struct dyld_func dyld_funcs[] = {
     {"__dyld_get_dlopen_image_header",					(void*)_dyld_get_dlopen_image_header },
     {"__dyld_is_memory_immutable",						(void*)_dyld_is_memory_immutable },
     {"__dyld_objc_notify_register",						(void*)_dyld_objc_notify_register },
+#if __BLOCKS__
+    {"__dyld_objc_register_callbacks",					(void*)_dyld_objc_register_callbacks },
+#endif
 #if !__ppc__
     {"__dyld_lookup_section_info",						(void*)_dyld_lookup_section_info },
 #endif
@@ -2317,6 +2320,39 @@ void _dyld_objc_notify_register(_dyld_objc_notify_mapped    mapped,
 {
 	dyld::registerObjCNotifiers(mapped, init, unmapped);
 }
+
+#if __BLOCKS__
+// Version 2 callbacks take info structs. These adapt them to the notifiers above, so that both kinds of
+// runtime are called at the same times, for the same images.
+static _dyld_objc_notify_mapped2	sObjCMapped2;
+static _dyld_objc_notify_init2		sObjCInit2;
+
+// In the infos, dyld has neither located sections nor optimized anything, and TPRO (flags) is off.
+static void objcMapped2(unsigned count, const char* const paths[], const struct mach_header* const mh[])
+{
+	struct _dyld_objc_notify_mapped_info infos[count];
+	for (unsigned i=0; i < count; ++i)
+		infos[i] = { mh[i], paths[i], NULL, 0, 0 };
+	(*sObjCMapped2)(count, infos);
+}
+
+static void objcInit2(const char* path, const struct mach_header* mh)
+{
+	const struct _dyld_objc_notify_mapped_info info = { mh, path, NULL, 0, 0 };
+	(*sObjCInit2)(&info);
+}
+
+void _dyld_objc_register_callbacks(const struct _dyld_objc_callbacks* callbacks)
+{
+	if ( callbacks->version != 2 )
+		dyld::halt("_dyld_objc_register_callbacks: only version 2 is supported");
+
+	const struct _dyld_objc_callbacks_v2* v2 = (const struct _dyld_objc_callbacks_v2*)callbacks;
+	sObjCMapped2	= v2->mapped;
+	sObjCInit2		= v2->init;
+	dyld::registerObjCNotifiers(objcMapped2, objcInit2, v2->unmapped);
+}
+#endif // __BLOCKS__
 
 
 bool _dyld_get_shared_cache_uuid(uuid_t uuid)
