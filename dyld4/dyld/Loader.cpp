@@ -60,7 +60,11 @@
 #endif
 
 #if BUILDING_DYLD && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+  #include <libkern/OSCacheControl.h>
   #include "src/DarlingDylibArena.h"
+  #include "src/HostPageMapping.h"
+  #include "dyld3/shared-cache/dyld_tsd_rewrite.h"
+  extern "C" unsigned long sys_thread_get_native_tsd_slot_offset(void);
 #endif
 
 #if TARGET_OS_EXCLAVEKIT
@@ -1654,6 +1658,116 @@ static vm_address_t darlingReserveLowAddress(RuntimeState& state, int fd, uint64
         return (vm_address_t)slot;
     return 0;
 }
+
+static uint64_t darlingHostPageSize(int fd)
+{
+    static uint64_t sPageSize = 0;
+    uint64_t pageSize = __atomic_load_n(&sPageSize, __ATOMIC_RELAXED);
+    if ( pageSize != 0 )
+        return pageSize;
+    unsigned probes = 0;
+    int reason = 0;
+    pageSize = dyldMeasureHostPageSize(fd, &::mmap, &probes, &reason);
+    if ( pageSize != 0 )
+        __atomic_store_n(&sPageSize, pageSize, __ATOMIC_RELAXED);
+    return pageSize;
+}
+
+// mldr rewrites TPIDRRO_EL0 TSD reads only in the main executable and dyld; Linux keeps
+// TPIDRRO_EL0 at zero (see dyld_tsd_rewrite.h). Pages without a hit are only read.
+static bool darlingRewriteTSDReads(Diagnostics& diag, RuntimeState& state, const char* path, int fd, vm_address_t loadAddress)
+{
+    const mach_header_64* mh = (const mach_header_64*)loadAddress;
+    if ( (mh->magic != MH_MAGIC_64) || (mh->cputype != CPU_TYPE_ARM64) )
+        return true;
+    const unsigned long slot = sys_thread_get_native_tsd_slot_offset();
+    if ( !dyld_tsd_slot_offset_valid(slot) )
+        return true;
+    const uintptr_t pageSize = (uintptr_t)darlingHostPageSize(fd);
+    if ( pageSize == 0 ) {
+        diag.error("cannot measure host page size for TSD rewrite in %s", path);
+        return false;
+    }
+
+    const MachOAnalyzer* ma = (const MachOAnalyzer*)loadAddress;
+    const intptr_t slide = ma->getSlide();
+    const uint8_t* const cmdsStart = (const uint8_t*)mh + sizeof(mach_header_64);
+    const uint32_t cmdsSize = mh->sizeofcmds;
+
+    uint32_t cmdOff = 0;
+    for ( uint32_t i = 0; i < mh->ncmds; ++i ) {
+        if ( cmdOff + sizeof(load_command) > cmdsSize )
+            break;
+        const load_command* cmd = (const load_command*)(cmdsStart + cmdOff);
+        if ( (cmd->cmdsize < sizeof(load_command)) || (cmd->cmdsize > cmdsSize - cmdOff) )
+            break;
+        cmdOff += cmd->cmdsize;
+        if ( cmd->cmd != LC_SEGMENT_64 )
+            continue;
+        if ( cmd->cmdsize < sizeof(segment_command_64) )
+            continue;
+        const segment_command_64* seg = (const segment_command_64*)cmd;
+        if ( (seg->initprot & (PROT_EXEC | PROT_READ)) != (PROT_EXEC | PROT_READ) )
+            continue;
+        if ( seg->nsects > (cmd->cmdsize - sizeof(segment_command_64)) / sizeof(section_64) )
+            continue;
+
+        const section_64* sections = (const section_64*)(seg + 1);
+        for ( uint32_t s = 0; s < seg->nsects; ++s ) {
+            const section_64* sect = &sections[s];
+            if ( !(sect->flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) )
+                continue;
+            if ( (sect->addr < seg->vmaddr) || (sect->addr & 3) )
+                continue;
+            const uint64_t offset = sect->addr - seg->vmaddr;
+            if ( offset >= seg->filesize )
+                continue;
+            const uint64_t size = (sect->size < seg->filesize - offset) ? sect->size : seg->filesize - offset;
+            uint32_t* insn = (uint32_t*)(sect->addr + slide);
+            uint32_t* const end = insn + size / sizeof(uint32_t);
+            for ( ; insn + 1 < end; ++insn ) {
+                insn = (uint32_t*)dyld_tsd_find_masked(insn, end - 1, DYLD_A64_MRS_MASK, DYLD_A64_MRS_TPIDRRO_EL0);
+                if ( insn + 1 >= end )
+                    break;
+                uint32_t dest;
+                if ( !dyld_tsd_read_pair(insn[0], insn[1], &dest) )
+                    continue;
+                const uintptr_t page = (uintptr_t)insn & -pageSize;
+                const size_t length = (((uintptr_t)(insn + 2) + pageSize - 1) & -pageSize) - page;
+                // Segments can share a host page: restore the union of their protections.
+                int protection = 0;
+                uint32_t protOff = 0;
+                for ( uint32_t j = 0; j < mh->ncmds; ++j ) {
+                    if ( protOff + sizeof(load_command) > cmdsSize )
+                        break;
+                    const load_command* pcmd = (const load_command*)(cmdsStart + protOff);
+                    if ( (pcmd->cmdsize < sizeof(load_command)) || (pcmd->cmdsize > cmdsSize - protOff) )
+                        break;
+                    protOff += pcmd->cmdsize;
+                    if ( (pcmd->cmd != LC_SEGMENT_64) || (pcmd->cmdsize < sizeof(segment_command_64)) )
+                        continue;
+                    const segment_command_64* pseg = (const segment_command_64*)pcmd;
+                    if ( pseg->vmsize == 0 )
+                        continue;
+                    const uintptr_t segStart = (uintptr_t)(pseg->vmaddr + slide);
+                    if ( (segStart < page + length) && (segStart + pseg->vmsize > page) )
+                        protection |= pseg->initprot & (PROT_READ | PROT_WRITE | PROT_EXEC);
+                }
+                if ( state.config.syscall.mprotect((void*)page, length, PROT_READ | PROT_WRITE) != 0 ) {
+                    diag.error("cannot make TSD read at %p writable, errno=%d, in %s", insn, errno, path);
+                    return false;
+                }
+                dyld_tsd_patch_pair(insn, dest, slot);
+                sys_icache_invalidate(insn, 2 * sizeof(uint32_t));
+                if ( state.config.syscall.mprotect((void*)page, length, protection) != 0 ) {
+                    diag.error("cannot restore protection after TSD rewrite at %p, errno=%d, in %s", insn, errno, path);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
 #endif
 
 const MachOAnalyzer* Loader::mapSegments(Diagnostics& diag, RuntimeState& state, const char* path, int fd, uint64_t vmSpace,
@@ -1815,6 +1929,13 @@ const MachOAnalyzer* Loader::mapSegments(Diagnostics& diag, RuntimeState& state,
                 mmapFailure = true;
             }
         }
+    }
+#endif
+
+#if BUILDING_DYLD && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+    if ( !mmapFailure ) {
+        if ( !darlingRewriteTSDReads(diag, state, path, fd, loadAddress) )
+            mmapFailure = true;
     }
 #endif
 
