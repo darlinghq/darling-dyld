@@ -48,6 +48,10 @@ __END_DECLS
 #include <sys/kdebug_private.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/attr.h>
+#include <sys/fsgetpath.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <System/sys/reason.h>
 
@@ -145,6 +149,16 @@ namespace dyld {
 		DYLD_SYSCALL_VTABLE_ENTRY(vm_copy);
         // Add in version 14
         DYLD_SYSCALL_VTABLE_ENTRY(task_dyld_process_info_notify_get);
+		// Add in version 15
+		DYLD_SYSCALL_VTABLE_ENTRY(fsgetpath);
+		// Add in version 16
+		DYLD_SYSCALL_VTABLE_ENTRY(getattrlistbulk);
+		// Add in version 17
+		DYLD_SYSCALL_VTABLE_ENTRY(getattrlist);
+		DYLD_SYSCALL_VTABLE_ENTRY(getfsstat);
+		void			(*notifyMonitoringDyldBeforeInitializers)(void);
+		// Add in version 18
+		DYLD_SYSCALL_VTABLE_ENTRY(sysctlbyname);
 	};
 	extern const struct SyscallHelpers* gSyscallHelpers;
 

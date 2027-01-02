@@ -121,10 +121,11 @@ typedef void* (*DyldHostPageMmapFn)(void* addr, size_t len, int prot, int flags,
 // to 256 KiB, the first offset it accepts is the answer (offsets are multiples of the page size, so the smallest accepted
 // power of two is the page size). An advertised value (vm_page_size, host_page_size()) is not used: in a ppc guest on a 16K
 // host vm_page_size reads 4096, which made the gate see 4K-granular segments as aligned and the fix dead code.
-// Returns 0 when nothing can be concluded and then *reason says why: EINVAL when even 256 KiB is refused, 0 when the first
-// accepted offset is not below fileLen (the file is too short to tell a real acceptance from one beyond its end), else the
-// errno of a failure other than EINVAL, which makes the probe itself unreliable. *probes counts the offsets tried.
-static inline uint64_t dyldMeasureHostPageSize(int fd, uint64_t fileLen, DyldHostPageMmapFn mapFn, unsigned* probes, int* reason)
+// The file length does not matter: the kernel checks the alignment of an offset past the end of the file like any other, so a file
+// shorter than a page still tells the size. Returns 0 when nothing can be concluded and then *reason says why: EINVAL when even
+// 256 KiB is refused, else the errno of a failure other than EINVAL, which makes the probe itself unreliable. *probes counts the
+// offsets tried.
+static inline uint64_t dyldMeasureHostPageSize(int fd, DyldHostPageMmapFn mapFn, unsigned* probes, int* reason)
 {
 	*probes = 0;
 	*reason = EINVAL;
@@ -133,10 +134,7 @@ static inline uint64_t dyldMeasureHostPageSize(int fd, uint64_t fileLen, DyldHos
 		void* p = mapFn(NULL, 1, PROT_READ, MAP_PRIVATE, fd, (off_t)candidate);
 		if ( p != MAP_FAILED ) {
 			munmap(p, 1);
-			if ( candidate < fileLen )
-				return candidate;
-			*reason = 0;
-			return 0;
+			return candidate;
 		}
 		if ( errno != EINVAL ) {
 			*reason = errno;

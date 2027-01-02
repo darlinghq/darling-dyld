@@ -33,7 +33,12 @@ bool collectMissingEnabled();
 // "a collected missing symbol was called: <name> ..." or, for a name that looks like data, an address in a region with no access.
 uintptr_t collectMissingBind(const MissingImport& import);
 
-// The name test that picks the guard region (a bind records no type, so this is a guess; see DESIGN notes in the .cpp).
+// Records one library that could not be loaded; the caller then goes on without it even when it is a required one (not weak).
+// `notFound` is false when a file was there but could not be used (wrong architecture, malformed). One line per referrer and
+// library.
+void collectMissingLibrary(const char* referrer, const char* library, long ordinal, bool weak, bool notFound);
+
+// The name test that picks the guard region (a bind records no type: the Swift endings we know, else a guess; see the .cpp).
 bool collectMissingNameLooksLikeData(const char* symbol);
 
 } // namespace darling

@@ -210,7 +210,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateFromCache(con
 #if TARGET_OS_SIMULATOR
 		char realPath[MAXPATHLEN] = { 0 };
 		if ( dyld::gLinkContext.rootPaths == NULL )
-			throw "root path is not set";
+			dyld::throwMessage("root path is not set");
 		strlcpy(realPath, dyld::gLinkContext.rootPaths[0], MAXPATHLEN);
 		strlcat(realPath, path, MAXPATHLEN);
 		image->setPaths(path, realPath);
@@ -235,7 +235,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateFromMemory(co
 	try {
 		// map segments 
 		if ( mh->filetype == MH_EXECUTE ) 
-			throw "can't load another MH_EXECUTE";
+			dyld::throwMessage("can't load another MH_EXECUTE");
 		
 		// vmcopy segments
 		image->mapSegments((const void*)mh, len, context);
@@ -289,7 +289,7 @@ ImageLoaderMachOCompressed* ImageLoaderMachOCompressed::instantiateStart(const m
 	size_t size = sizeof(ImageLoaderMachOCompressed) + segCount * sizeof(uint32_t) + libCount * sizeof(ImageLoader*);
 	ImageLoaderMachOCompressed* allocatedSpace = static_cast<ImageLoaderMachOCompressed*>(malloc(size));
 	if ( allocatedSpace == NULL )
-		throw "malloc failed";
+		dyld::throwMessage("malloc failed");
 	uint32_t* segOffsets = ((uint32_t*)(((uint8_t*)allocatedSpace) + sizeof(ImageLoaderMachOCompressed)));
 	bzero(&segOffsets[segCount], libCount*sizeof(void*));	// zero out lib array
 	return new (allocatedSpace) ImageLoaderMachOCompressed(mh, path, segCount, segOffsets, libCount);
@@ -596,6 +596,20 @@ bool ImageLoaderMachOCompressed::containsSymbol(const void* addr) const
 	return ( (start <= addr) && (addr < end) );
 }
 
+bool ImageLoaderMachOCompressed::getExportTrie(const uint8_t*& start, const uint8_t*& end) const
+{
+	uint32_t trieFileOffset = fDyldInfo ? fDyldInfo->export_off  : (fExportsTrie ? fExportsTrie->dataoff  : 0);
+	uint32_t trieFileSize   = fDyldInfo ? fDyldInfo->export_size : (fExportsTrie ? fExportsTrie->datasize : 0);
+	if ( trieFileSize == 0 ) {
+		start = nullptr;
+		end = nullptr;
+		return true;
+	}
+	start = &fLinkEditBase[trieFileOffset];
+	end = &start[trieFileSize];
+	return true;
+}
+
 
 uintptr_t ImageLoaderMachOCompressed::exportedSymbolAddress(const LinkContext& context, const Symbol* symbol, const ImageLoader* requestor, bool runResolver) const
 {
@@ -605,7 +619,7 @@ uintptr_t ImageLoaderMachOCompressed::exportedSymbolAddress(const LinkContext& c
 	const uint8_t* exportTrieStart = fLinkEditBase + trieFileOffset;
 	const uint8_t* exportTrieEnd = exportTrieStart + trieFileSize;
 	if ( (exportNode < exportTrieStart) || (exportNode > exportTrieEnd) )
-		throw "symbol is not in trie";
+		dyld::throwMessage("symbol is not in trie");
 	//dyld::log("exportedSymbolAddress(): node=%p, nodeOffset=0x%04X in %s\n", symbol, (int)((uint8_t*)symbol - exportTrieStart), this->getShortName());
 	uintptr_t flags = read_uleb128(exportNode, exportTrieEnd);
 	switch ( flags & EXPORT_SYMBOL_FLAGS_KIND_MASK ) {
@@ -653,7 +667,7 @@ bool ImageLoaderMachOCompressed::exportedSymbolIsWeakDefintion(const Symbol* sym
 	const uint8_t* exportTrieStart = fLinkEditBase + trieFileOffset;
 	const uint8_t* exportTrieEnd = exportTrieStart + trieFileSize;
 	if ( (exportNode < exportTrieStart) || (exportNode > exportTrieEnd) )
-		throw "symbol is not in trie";
+		dyld::throwMessage("symbol is not in trie");
 	uintptr_t flags = read_uleb128(exportNode, exportTrieEnd);
 	return ( flags & EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION );
 }
@@ -661,32 +675,32 @@ bool ImageLoaderMachOCompressed::exportedSymbolIsWeakDefintion(const Symbol* sym
 
 const char* ImageLoaderMachOCompressed::exportedSymbolName(const Symbol* symbol) const
 {
-	throw "NSNameOfSymbol() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSNameOfSymbol() not supported with compressed LINKEDIT");
 }
 
 unsigned int ImageLoaderMachOCompressed::exportedSymbolCount() const
 {
-	throw "NSSymbolDefinitionCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolDefinitionCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const ImageLoader::Symbol* ImageLoaderMachOCompressed::exportedSymbolIndexed(unsigned int index) const
 {
-	throw "NSSymbolDefinitionNameInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolDefinitionNameInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 unsigned int ImageLoaderMachOCompressed::importedSymbolCount() const
 {
-	throw "NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const ImageLoader::Symbol* ImageLoaderMachOCompressed::importedSymbolIndexed(unsigned int index) const
 {
-	throw "NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceCountInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 const char* ImageLoaderMachOCompressed::importedSymbolName(const Symbol* symbol) const
 {
-	throw "NSSymbolReferenceNameInObjectFileImage() not supported with compressed LINKEDIT";
+	dyld::throwMessage("NSSymbolReferenceNameInObjectFileImage() not supported with compressed LINKEDIT");
 }
 
 
@@ -697,12 +711,15 @@ const char* ImageLoaderMachOCompressed::importedSymbolName(const Symbol* symbol)
 // and non-lazy opcode binds); chained fixups and the other callers of resolve() leave it unknown.
 static dyld3::darling::BindKind sBindKind = dyld3::darling::BindKind::Unknown;
 
+const char* ImageLoaderMachOCompressed::collectMissingReferrer() const
+{
+	const char* name = this->getInstallPath();
+	return ((name == NULL) || (name[0] == '\0') || (name[0] == '@')) ? this->getPath() : name;
+}
+
 static uintptr_t darlingCollectMissing(const ImageLoader* referrer, const char* symbolName, const char* expectedIn, long ordinal, bool weak)
 {
-	const char* referrerName = referrer->getInstallPath();
-	if ( (referrerName == NULL) || (referrerName[0] == '\0') || (referrerName[0] == '@') )
-		referrerName = referrer->getPath();
-	return dyld3::darling::collectMissingBind({ referrerName, symbolName, expectedIn, ordinal, weak, sBindKind });
+	return dyld3::darling::collectMissingBind({ referrer->collectMissingReferrer(), symbolName, expectedIn, ordinal, weak, sBindKind });
 }
 #endif
 
@@ -931,6 +948,13 @@ uintptr_t ImageLoaderMachOCompressed::resolve(const LinkContext& context, const 
 				libraryOrdinal, libraryCount(), symbolName, this->getPath());
 		}
 		if ( *targetImage == NULL ) {
+#ifdef DARLING
+			if ( dyld3::darling::collectMissingEnabled() ) {
+				const char* depPath = libPath((unsigned int)libraryOrdinal-1);
+				symbolAddress = darlingCollectMissing(this, symbolName, (depPath != NULL) ? depPath : "unknown", libraryOrdinal, weak_import);
+			}
+			else
+#endif
 			if ( weak_import ) {
 				// if target library not loaded and reference is weak or library is weak return 0
 				symbolAddress = 0;
@@ -999,6 +1023,61 @@ void ImageLoaderMachOCompressed::throwBadBindingAddress(uintptr_t address, uintp
 	dyld::throwf("malformed binding opcodes (%ld/%ld): address 0x%08lX is outside segment %s (0x%08lX -> 0x%08lX)",
 		(intptr_t)(pos-startOpcodes), (intptr_t)(endOpcodes-startOpcodes), address, segName(segmentIndex), 
 		segActualLoadAddress(segmentIndex), segmentEndAddress); 
+}
+
+static bool cachedImageHasDiskOverride(uint32_t cacheImageNum)
+{
+	const uint32_t imageCount = dyld::getImageCount();
+	for (uint32_t i = 0; i < imageCount; ++i) {
+		const ImageLoader* img = dyld::getIndexedImage(i);
+		uint32_t overrideNum = 0;
+		if ( (img != nullptr) && img->overridesCachedDylib(overrideNum) && (overrideNum == cacheImageNum) )
+			return true;
+	}
+	return false;
+}
+
+static void collectCachedReExportChildren(const dyld3::closure::ImageArray* cachedImages, uint32_t rootImageNum,
+										  std::vector<const dyld3::closure::Image*>& outChildren)
+{
+	if ( cachedImages == nullptr )
+		return;
+	const uint32_t startNum = (uint32_t)cachedImages->startImageNum();
+	const uint32_t imgCount = cachedImages->imageCount();
+	if ( (rootImageNum < startNum) || ((rootImageNum - startNum) >= imgCount) )
+		return;
+	const dyld3::closure::Image* rootImage = cachedImages->imageForNum(rootImageNum);
+	if ( rootImage == nullptr )
+		return;
+
+	std::vector<bool> visited(imgCount, false);
+	visited[rootImageNum - startNum] = true;
+	std::vector<const dyld3::closure::Image*> worklist;
+	worklist.push_back(rootImage);
+
+	auto* visitedPtr = &visited;
+	auto* worklistPtr = &worklist;
+	auto* outPtr = &outChildren;
+	for (size_t wi = 0; wi < worklist.size(); ++wi) {
+		worklist[wi]->forEachDependentImage(^(uint32_t, dyld3::closure::Image::LinkKind kind, dyld3::closure::ImageNum childNum, bool& stop) {
+			(void)stop;
+			if ( kind != dyld3::closure::Image::LinkKind::reExport )
+				return;
+			if ( (childNum < startNum) || ((childNum - startNum) >= imgCount) )
+				return;
+			const uint32_t childIdx = childNum - startNum;
+			if ( (*visitedPtr)[childIdx] )
+				return;
+			(*visitedPtr)[childIdx] = true;
+			if ( cachedImageHasDiskOverride(childNum) )
+				return;
+			const dyld3::closure::Image* childImg = cachedImages->imageForNum(childNum);
+			if ( childImg == nullptr )
+				return;
+			outPtr->push_back(childImg);
+			worklistPtr->push_back(childImg);
+		});
+	}
 }
 
 void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLazysBound, const ImageLoader* reExportParent)
@@ -1073,6 +1152,10 @@ void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLa
 			// there is no way to reset the lazy pointers, so force bind them now
 			if ( forceLazysBound || fInSharedCache )
 				this->doBindJustLazies(context, patcher);
+#if defined(DARLING) && defined(__arm64__)
+			else
+				this->bindLazyPointersAtLaunch(context, patcher);
+#endif
 
 			// this image is in cache, but something below it is not.  If
 			// this image has lazy pointer to a resolver function, then
@@ -1088,37 +1171,47 @@ void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLa
 	// See if this dylib overrides something in the dyld cache
 	uint32_t dyldCacheOverrideImageNum;
 	if ( context.dyldCache && context.dyldCache->header.builtFromChainedFixups && overridesCachedDylib(dyldCacheOverrideImageNum) ) {
+		const dyld3::closure::ImageArray* cachedImages = context.dyldCache->cachedDylibsImageArray();
+		const dyld3::closure::Image* overriddenImage = (cachedImages != nullptr) ? cachedImages->imageForNum(dyldCacheOverrideImageNum) : nullptr;
+		if ( overriddenImage != nullptr ) {
+			// make the cache writable for this block
+			DyldSharedCache::DataConstLazyScopedWriter patcher(context.dyldCache, mach_task_self(), context.verboseMapping ? &dyld::log : nullptr);
+			auto* patcherPtr = &patcher;
+			const uintptr_t cacheStart = (uintptr_t)context.dyldCache;
+			const uint32_t startImageNum = (uint32_t)cachedImages->startImageNum();
 
-		// make the cache writable for this block
-		DyldSharedCache::DataConstLazyScopedWriter patcher(context.dyldCache, mach_task_self(), context.verboseMapping ? &dyld::log : nullptr);
-		auto* patcherPtr = &patcher;
+			void (^patchCachedImage)(const dyld3::closure::Image*) = ^(const dyld3::closure::Image* targetImage) {
+				const uint32_t imageIndex = targetImage->imageNum() - startImageNum;
+				context.dyldCache->forEachPatchableExport(imageIndex, ^(uint32_t cacheOffsetOfImpl, const char* exportName) {
+					uintptr_t newImpl = 0;
+					const ImageLoader* foundIn = nullptr;
+					if ( this->findExportedSymbolAddress(context, exportName, NULL, 0, false, &foundIn, &newImpl) ) {
+						if ( newImpl != (cacheStart + cacheOffsetOfImpl) )
+							patchCacheUsesOf(context, targetImage, cacheOffsetOfImpl, exportName, newImpl, *patcherPtr);
+					}
+					else if ( reExportParent != nullptr ) {
+						// <rdar://problem/59196856> allow patched impls to move between re-export sibling dylibs
+						reExportParent->forEachReExportDependent(^(const ImageLoader* reExportedDep, bool& stop) {
+							uintptr_t siblingImpl = 0;
+							const ImageLoader* foundInSibling = nullptr;
+							if ( reExportedDep->findExportedSymbolAddress(context, exportName, NULL, 0, false, &foundInSibling, &siblingImpl) ) {
+								stop = true;
+								if ( siblingImpl != (cacheStart + cacheOffsetOfImpl) )
+									patchCacheUsesOf(context, targetImage, cacheOffsetOfImpl, exportName, siblingImpl, *patcherPtr);
+							}
+						});
+					}
+				});
+			};
 
-		// need to patch all other places in cache that point to the overridden dylib, to point to this dylib instead
-		const dyld3::closure::Image* overriddenImage = context.dyldCache->cachedDylibsImageArray()->imageForNum(dyldCacheOverrideImageNum);
-		uint32_t imageIndex = dyldCacheOverrideImageNum - (uint32_t)context.dyldCache->cachedDylibsImageArray()->startImageNum();
-		//dyld::log("doBind() found override of %s\n", this->getPath());
-		context.dyldCache->forEachPatchableExport(imageIndex, ^(uint32_t cacheOffsetOfImpl, const char* exportName) {
-			uintptr_t newImpl = 0;
-			const ImageLoader* foundIn = nullptr;
-			if ( this->findExportedSymbolAddress(context, exportName, NULL, 0, false, &foundIn, &newImpl) ) {
-				//dyld::log("   patchCacheUsesOf(%s) found in %s\n", exportName, foundIn->getPath());
-				patchCacheUsesOf(context, overriddenImage, cacheOffsetOfImpl, exportName, newImpl, *patcherPtr);
-			}
-			else {
-				// <rdar://problem/59196856> allow patched impls to move between re-export sibling dylibs
-				if ( reExportParent != nullptr ) {
-					reExportParent->forEachReExportDependent(^(const ImageLoader* reExportedDep, bool& stop) {
-						uintptr_t siblingImpl = 0;
-						const ImageLoader* foundInSibling = nullptr;
-						if ( reExportedDep->findExportedSymbolAddress(context, exportName, NULL, 0, false, &foundInSibling, &siblingImpl) ) {
-							stop = true;
-							//dyld::log("   patchCacheUsesOf(%s) found in sibling %s\n", exportName, foundInSibling->getPath());
-							patchCacheUsesOf(context, overriddenImage, cacheOffsetOfImpl, exportName, siblingImpl, *patcherPtr);
-						}
-					});
-				}
-			}
-		});
+			patchCachedImage(overriddenImage);
+
+			// Also patch cached LC_REEXPORT_DYLIB children without their own disk override.
+			std::vector<const dyld3::closure::Image*> reExportChildren;
+			collectCachedReExportChildren(cachedImages, dyldCacheOverrideImageNum, reExportChildren);
+			for (const dyld3::closure::Image* childImage : reExportChildren)
+				patchCachedImage(childImage);
+		}
 	}
 
 	// set up dyld entry points in image
@@ -1140,6 +1233,42 @@ void ImageLoaderMachOCompressed::doBindJustLazies(const LinkContext& context, Dy
 												  msg, patcher, last, runResolver);
 	});
 }
+
+#if defined(DARLING) && defined(__arm64__)
+// QUIRK: on arm64 the lazy pointers of an image with dyld info are bound when the image is bound, before any stub
+// runs, instead of on the first call through the stub helper. There are arm64 programs that run on macOS although
+// every one of their stub helper entries carries lazy binding offset 0 (through the helpers, every call would bind
+// the first lazy symbol), so arm64 macOS does not use the helpers; chained fixups, the format arm64 binaries
+// normally use, bind every import at launch as well.
+// Evidence: black-box (tier 2), arm64 macOS 27.3: the arm64 zig 0.13.0 release binary (all of its stub helper entries
+// hold offset 0, per llvm-objdump) runs (`zig version` prints 0.13.0), and the test below passes there: no lazy pointer
+// leads to the stub helper when main starts. Affected: arm64 macOS (11 and later; earlier versions not checked).
+// Test: darling tests/mldr/dyld-lazy-bind-at-launch.c (an arm64 guest, see tests/mldr/dynarmic.md).
+// A symbol that cannot be bound now is left to the stub helper as before: a missing function only fails when called.
+void ImageLoaderMachOCompressed::bindLazyPointersAtLaunch(const LinkContext& context, DyldSharedCache::DataConstLazyScopedWriter& patcher)
+{
+	auto* patcherPtr = &patcher;
+	try {
+		eachLazyBind(context, ^(const LinkContext& ctx, ImageLoaderMachOCompressed* image,
+								uintptr_t addr, uint8_t type, const char* symbolName,
+								uint8_t symbolFlags, intptr_t addend, long libraryOrdinal,
+								ExtraBindData *extraBindData,
+								const char* msg, LastLookup* last, bool runResolver) {
+			try {
+				return ImageLoaderMachOCompressed::bindAt(ctx, image, addr, type, symbolName, symbolFlags,
+														  addend, libraryOrdinal, extraBindData,
+														  msg, *patcherPtr, last, runResolver);
+			}
+			catch (const char*) {
+				// not every message thrown is allocated: it is not freed
+				return (uintptr_t)0;
+			}
+		});
+	}
+	catch (const char*) {
+	}
+}
+#endif
 
 void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const dyld_chained_fixups_header* fixupsHeader,
 											   DyldSharedCache::DataConstLazyScopedWriter& patcher)
@@ -1174,7 +1303,7 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 		}
 	});
 	if ( diag.hasError() )
-		throw strdup(diag.errorMessage());
+		dyld::throwMessage(strdup(diag.errorMessage()));
 
 	auto logFixups = ^(void* loc, void* newValue) {
 		dyld::log("dyld: fixup: %s:%p = %p\n", this->getShortName(), loc, newValue);
@@ -1184,7 +1313,7 @@ void ImageLoaderMachOCompressed::doApplyFixups(const LinkContext& context, const
 
 	ml->fixupAllChainedFixups(diag, starts, fSlide, targetAddrs, logFixups);
 	if ( diag.hasError() )
-		throw strdup(diag.errorMessage());
+		dyld::throwMessage(strdup(diag.errorMessage()));
 }
 
 void ImageLoaderMachOCompressed::registerInterposing(const LinkContext& context)

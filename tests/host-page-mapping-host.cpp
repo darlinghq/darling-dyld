@@ -13,6 +13,12 @@ static void* plainMmap(void* a, size_t l, int p, int f, int fd, off_t o) { retur
 static int mmapCalls = 0;
 static void* countingMmap(void* a, size_t l, int p, int f, int fd, off_t o) { ++mmapCalls; return mmap(a, l, p, f, fd, o); }
 static void* epermMmap(void*, size_t, int, int, int, off_t) { errno = EPERM; return MAP_FAILED; }
+// a 16K host on any host with pages above 4K: only the offset alignment is modelled
+static void* sixteenKMmap(void* a, size_t l, int p, int f, int, off_t o)
+{
+	if ( (o % 0x4000) != 0 ) { errno = EINVAL; return MAP_FAILED; }
+	return mmap(a, l, p, f | MAP_ANONYMOUS, -1, 0);
+}
 
 // the wrapper every case goes through: the lowest address of the image is what dyld reserved
 static bool mapImage(int fd, const DyldHostPageSegment* segs, unsigned count, uint64_t pageSize, uint64_t reservedLow, DyldHostPageFailure* fail,
@@ -278,15 +284,24 @@ int main()
 	{
 		unsigned probes = 0;
 		int reason = -1;
-		const uint64_t measured = dyldMeasureHostPageSize(fd, 0x10000, plainMmap, &probes, &reason);
+		const uint64_t measured = dyldMeasureHostPageSize(fd, plainMmap, &probes, &reason);
 		if ( pageSize < 0x10000 ) {
 			CHECK("the measured page size is the kernel's", measured == pageSize);
 			CHECK("one probe per doubling from 4096 was made", probes == __builtin_ctzll(pageSize) - 11);
 		}
-		CHECK("a file no longer than the accepted offset tells nothing: size 0, reason 0", (dyldMeasureHostPageSize(fd, pageSize, plainMmap, &probes, &reason) == 0) && (reason == 0));
-		CHECK("a failure other than EINVAL stops the probe: size 0, that errno", (dyldMeasureHostPageSize(fd, 0x10000, epermMmap, &probes, &reason) == 0) && (reason == EPERM) && (probes == 1));
-		CHECK("a descriptor that cannot be mapped is not read as a size", (dyldMeasureHostPageSize(-1, 0x10000, plainMmap, &probes, &reason) == 0) && (reason == EBADF));
-		// NOT covered: that mapSegments calls it with its own fd and fileLen, the cache, and the log; a ppc guest run proves those
+		// the size of a thin ppc umbrella dylib, shorter than a 16K page
+		std::string shortPath;
+		const int shortFd = makeFile(shortPath);
+		if ( ftruncate(shortFd, 12932) != 0 ) {
+			perror("ftruncate");
+			exit(2);
+		}
+		CHECK("a file shorter than a page still tells the kernel's page size", dyldMeasureHostPageSize(shortFd, plainMmap, &probes, &reason) == pageSize);
+		CHECK("a short file on a 16K host measures 16K in three probes", (dyldMeasureHostPageSize(shortFd, sixteenKMmap, &probes, &reason) == 0x4000) && (probes == 3));
+		close(shortFd);
+		CHECK("a failure other than EINVAL stops the probe: size 0, that errno", (dyldMeasureHostPageSize(fd, epermMmap, &probes, &reason) == 0) && (reason == EPERM) && (probes == 1));
+		CHECK("a descriptor that cannot be mapped is not read as a size", (dyldMeasureHostPageSize(-1, plainMmap, &probes, &reason) == 0) && (reason == EBADF));
+		// NOT covered: that mapSegments calls it with its own fd, the cache, and the log; a ppc guest run proves those
 	}
 
 	// the top of the reservation: dyld sizes it from vmsize, a file size past it must not reach the neighbour
