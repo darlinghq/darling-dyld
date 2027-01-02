@@ -59,6 +59,10 @@
   #include "RosettaSupport.h"
 #endif
 
+#if BUILDING_DYLD && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+  #include "src/DarlingDylibArena.h"
+#endif
+
 #if TARGET_OS_EXCLAVEKIT
   #include <liblibc/plat/dyld/exclaves_dyld.h>
 #endif
@@ -1601,6 +1605,57 @@ static bool getUuidFromFd(RuntimeState& state, int fd, uint64_t sliceOffset, cha
 }
 #endif
 
+#if BUILDING_DYLD && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+// Linux arm64 hands out 48-bit VAs, but libobjc keeps only 47 bits of a class_rw_t pointer.
+// Claim a deterministic system-library slot by install name, or fall back to the low-VA arena.
+static vm_address_t darlingReserveLowAddress(RuntimeState& state, int fd, uint64_t sliceOffset, size_t vmSpace)
+{
+    static uintptr_t nextDylibAddr = DARLING_DYLIB_ARENA_BASE;
+    const auto mapFixed = [](uintptr_t slot, size_t slotSize) -> int {
+        vm_address_t fixedAddr = slot;
+        return ::vm_allocate(mach_task_self(), &fixedAddr, (vm_size_t)slotSize,
+                             VM_FLAGS_FIXED | VM_MAKE_TAG(VM_MEMORY_DYLIB)) == KERN_SUCCESS;
+    };
+
+    mach_header_64 mh;
+    if ( state.config.syscall.pread(fd, &mh, sizeof(mh), (size_t)sliceOffset) == (ssize_t)sizeof(mh)
+         && mh.magic == MH_MAGIC_64 && mh.filetype == MH_DYLIB
+         && mh.sizeofcmds >= sizeof(dylib_command) && mh.sizeofcmds <= 65536 ) {
+        uint8_t cmdsBuf[mh.sizeofcmds];
+        if ( state.config.syscall.pread(fd, cmdsBuf, mh.sizeofcmds, (size_t)(sliceOffset + sizeof(mh))) == (ssize_t)mh.sizeofcmds ) {
+            const char* installName = nullptr;
+            uint32_t offset = 0;
+            for ( uint32_t i = 0; i < mh.ncmds; ++i ) {
+                if ( offset + sizeof(load_command) > mh.sizeofcmds )
+                    break;
+                const load_command* cmd = (const load_command*)(cmdsBuf + offset);
+                if ( cmd->cmdsize < sizeof(load_command) || cmd->cmdsize > mh.sizeofcmds - offset )
+                    break;
+                if ( cmd->cmd == LC_ID_DYLIB ) {
+                    if ( cmd->cmdsize >= sizeof(dylib_command) ) {
+                        const dylib_command* id = (const dylib_command*)cmd;
+                        uint32_t nameOff = id->dylib.name.offset;
+                        if ( nameOff >= sizeof(dylib_command) && nameOff < cmd->cmdsize
+                             && memchr((const char*)cmd + nameOff, '\0', cmd->cmdsize - nameOff) != nullptr )
+                            installName = (const char*)cmd + nameOff;
+                    }
+                    break;
+                }
+                offset += cmd->cmdsize;
+            }
+            uintptr_t slot = darling_dylib_system_claim(installName, vmSpace, mapFixed);
+            if ( slot != 0 )
+                return (vm_address_t)slot;
+        }
+    }
+
+    uintptr_t slot = darling_dylib_arena_claim(&nextDylibAddr, vmSpace, mapFixed);
+    if ( slot != 0 )
+        return (vm_address_t)slot;
+    return 0;
+}
+#endif
+
 const MachOAnalyzer* Loader::mapSegments(Diagnostics& diag, RuntimeState& state, const char* path, int fd, uint64_t vmSpace,
                                          const CodeSignatureInFile& codeSignature, bool hasCodeSignature,
                                          const Array<Region>& regions, bool neverUnloads, bool prebuilt, const FileValidationInfo& fileValidation)
@@ -1662,7 +1717,14 @@ const MachOAnalyzer* Loader::mapSegments(Diagnostics& diag, RuntimeState& state,
 
     // reserve address range
     vm_address_t  loadAddress = 0;
-    kern_return_t r           = ::vm_allocate(mach_task_self(), &loadAddress, (vm_size_t)vmSpace, VM_FLAGS_ANYWHERE);
+    kern_return_t r           = KERN_FAILURE;
+#if BUILDING_DYLD && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+    loadAddress = darlingReserveLowAddress(state, fd, sliceOffset, (size_t)vmSpace);
+    if ( loadAddress != 0 )
+        r = KERN_SUCCESS;
+#endif
+    if ( r != KERN_SUCCESS )
+        r = ::vm_allocate(mach_task_self(), &loadAddress, (vm_size_t)vmSpace, VM_FLAGS_ANYWHERE);
     if ( r != KERN_SUCCESS ) {
         diag.error("vm_allocate(size=0x%0llX) failed with result=%d", vmSpace, r);
         return nullptr;

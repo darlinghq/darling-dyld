@@ -28,6 +28,7 @@ include_directories(${CMAKE_SOURCE_DIR}/src/external/darlingserver/include)
 foreach (dir other-tools cache_builder libdyld lsl mach_o common dyld include/mach-o include darling/include)
 	include_directories(BEFORE ${DYLD4}/${dir})
 endforeach ()
+include_directories(AFTER ${CMAKE_CURRENT_SOURCE_DIR})
 
 # The superproject enables ASM-ATT (the host's GNU as), which claims .s files; these are Darwin assembly
 # that needs the preprocessor.
