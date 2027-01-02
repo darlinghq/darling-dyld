@@ -243,7 +243,7 @@ inline uint64_t MachOLoaded::ChainedFixupPointerOnDisk::Arm64e::signPointer(uint
     }
     assert(0 && "invalid signing key");
     return unsignedAddr;
-#elif defined(__aarch64__) || defined(__arm64__)
+#elif defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
     return darling_arm64e_sign_pointer(unsignedAddr, loc, addrDiv, diversity, key);
 #else
     (void)loc; (void)addrDiv; (void)diversity; (void)key;

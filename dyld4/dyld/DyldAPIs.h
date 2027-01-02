@@ -343,6 +343,9 @@ private:
     bool                        validLoader(const Loader* maybeLoader);
     mach_o::PlatformAndVersions getImagePlatformAndVersions(const mach_o::UnsafeHeader* hdr);
     bool                        addressLookupsDisabled(const char* symbolName=nullptr) const;
+#if !__has_feature(ptrauth_calls) && defined(DARLING) && (defined(__aarch64__) || defined(__arm64__))
+    void*                       darlingSignCodeForArm64eCaller(void* target, const void* callerAddress);
+#endif
 };
 
 } // namespace dyld4
