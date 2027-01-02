@@ -1955,6 +1955,23 @@ void ImageLoaderMachOClassic::doBindJustLazies(const LinkContext& context, DyldS
 	this->bindIndirectSymbolPointers(context, false, true);
 }
 
+// Interposing is registered before the images are bound, so the __interpose section has the addend of an external relocation
+// where the address of the function will be.  Find the function that the relocation names.
+uintptr_t ImageLoaderMachOClassic::interposeReplacee(const LinkContext& context, const uintptr_t* location)
+{
+	const uintptr_t relocBase = this->getRelocBase();
+	const relocation_info* const relocsStart = (struct relocation_info*)(&fLinkEditBase[fDynamicInfo->extreloff]);
+	const relocation_info* const relocsEnd = &relocsStart[fDynamicInfo->nextrel];
+	for (const relocation_info* reloc=relocsStart; reloc < relocsEnd; ++reloc) {
+		if ( (reloc->r_length == RELOC_SIZE) && (reloc->r_type == POINTER_RELOC) && (reloc->r_address + relocBase == (uintptr_t)location) ) {
+			const ImageLoader* image = NULL;
+			return this->resolveUndefined(context, &fSymbolTable[reloc->r_symbolnum], this->usesTwoLevelNameSpace(), true, false, &image);
+		}
+	}
+	// a function of this image, whose address has been adjusted by rebase()
+	return *location;
+}
+
 void ImageLoaderMachOClassic::doInterpose(const LinkContext& context)
 {
 	if ( context.verboseInterposing )

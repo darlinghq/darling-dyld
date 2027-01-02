@@ -2,7 +2,9 @@
 # have. This test cuts the token functions and the version set mapping out of dyld3/APIs.cpp, runs them natively against
 # stand-ins for the image's version and the platform, and checks that the wrappers and dyld_priv.h name all four.
 # Mutants of the functions must each fail.
-# usage: ruby tests/dyld-version-tokens.rb [checkout]
+# It then checks how dyld_program_sdk_at_least, dyld_sdk_at_least and the token check round between the entries of the
+# version set table, with the stand-in table and with the generated VersionMap.h of AvailabilityVersions.
+# usage: ruby tests/dyld-version-tokens.rb [checkout [VersionMap.h]]
 require 'tmpdir'
 require 'open3'
 
@@ -34,7 +36,7 @@ def definition(text, head)
   to = text.index("\n}\n", from) or abort "end of #{head} not found"
   text[from..(to + 2)]
 end
-CODE = ['bool dyld_sdk_at_least(', 'bool dyld_minos_at_least(', 'static uint64_t programVersionToken(', 'uint64_t dyld_get_program_sdk_version_token()',
+CODE = ['dyld_platform_t dyld_get_base_platform(', 'bool dyld_sdk_at_least(', 'bool dyld_minos_at_least(', 'static uint64_t programVersionToken(', 'uint64_t dyld_get_program_sdk_version_token()',
         'uint64_t dyld_get_program_minos_version_token()', 'dyld_platform_t dyld_version_token_get_platform(',
         'bool dyld_version_token_at_least('].map { |head| definition(APIS, head) }.join("\n")
 # the host compiler has no blocks: the same code with a lambda
@@ -50,10 +52,15 @@ PRELUDE = <<~'CPP'
   #include <assert.h>
   #include <algorithm>
   #include <iterator>
+  #include <vector>
+  #define VIS_HIDDEN
   typedef uint32_t dyld_platform_t;
   typedef struct { dyld_platform_t platform; uint32_t version; } dyld_build_version_t;
   struct mach_header {};
-  enum { PLATFORM_MACOS = 1, PLATFORM_IOS = 2, PLATFORM_TVOS = 3, PLATFORM_WATCHOS = 4, PLATFORM_BRIDGEOS = 5 };
+  enum { PLATFORM_MACOS = 1, PLATFORM_IOS = 2, PLATFORM_TVOS = 3, PLATFORM_WATCHOS = 4, PLATFORM_BRIDGEOS = 5,
+         PLATFORM_MACCATALYST = 6, PLATFORM_IOSSIMULATOR = 7, PLATFORM_TVOSSIMULATOR = 8, PLATFORM_WATCHOSSIMULATOR = 9,
+         PLATFORM_VISIONOS = 11, PLATFORM_VISIONOSSIMULATOR = 12 };
+  //TABLE
   struct VersionSetEntry {
       uint32_t set, macos, ios, watchos, tvos, bridgeos;
       bool operator<(const uint32_t& other) const { return set < other; }
@@ -62,13 +69,14 @@ PRELUDE = <<~'CPP'
   static const VersionSetEntry sVersionMap[] = {
       { 0x007e60901, 0x000d0000, 0x00100000, 0x00090000, 0x00200000, 0x00070000 },
       { 0x007e70901, 0x000e0000, 0x00110000, 0x000a0000, 0x00210000, 0x00080000 } };
+  //END TABLE
   static dyld_platform_t sActive = PLATFORM_MACOS;
   static uint32_t sImagePlatform = PLATFORM_MACOS, sImageSdk = 0x000f0400, sImageMinOS = 0x000c0000;
   static struct mach_header sMain;
   dyld_platform_t dyld_get_active_platform() { return sActive; }
   struct mach_header* _NSGetMachExecuteHeader() { return &sMain; }
   namespace dyld3 {
-  dyld_platform_t dyld_get_base_platform(dyld_platform_t p) { return p == 6 ? (dyld_platform_t)PLATFORM_IOS : p; }
+  dyld_platform_t dyld_get_base_platform(dyld_platform_t);
   template<class F> void dyld_get_image_versions(const struct mach_header* mh, F callback) {
       assert(mh == &sMain);
       callback((dyld_platform_t)sImagePlatform, sImageSdk, sImageMinOS);
@@ -146,10 +154,10 @@ Dir.mktmpdir do |dir|
   check('the PowerPC client answers an empty token as dyld4 does', status.success?, out)
 end
 
-def run(mapping, code)
+def run(mapping, code, driver = DRIVER, prelude = PRELUDE)
   Dir.mktmpdir do |dir|
     # the real table is a std::array
-    File.write("#{dir}/t.cpp", PRELUDE + mapping.gsub(/sVersionMap\.(begin|end)\(\)/, 'std::\1(sVersionMap)') + lambdas(code) + DRIVER)
+    File.write("#{dir}/t.cpp", prelude + mapping.gsub(/sVersionMap\.(begin|end)\(\)/, 'std::\1(sVersionMap)') + lambdas(code) + driver)
     out, status = Open3.capture2e(ENV.fetch('CXX', 'c++'), '-std=c++17', "#{dir}/t.cpp", '-o', "#{dir}/t")
     return [false, out] unless status.success?
     out, status = Open3.capture2e("#{dir}/t")
@@ -173,11 +181,140 @@ MUTANTS = {
   'the SDK check maps for macOS only' => ["retval = false;\n    version = mapFromVersionSet(version, ::dyld_get_active_platform());",
                                           "retval = false;\n    version = mapFromVersionSet(version, PLATFORM_MACOS);"],
   'the platform is not compared' => ['dyld3::dyld_get_base_platform(tokenVersion.platform) == version.platform', 'true'],
+  'Mac Catalyst is based on macOS' => ['case PLATFORM_MACCATALYST:               return PLATFORM_IOS;',
+                                       'case PLATFORM_MACCATALYST:               return PLATFORM_MACOS;'],
 }.freeze
 MUTANTS.each do |desc, (from, to)|
   abort "mutant '#{desc}' matches nothing" unless (MAPPING + CODE).include?(from)
   ok, out = run(MAPPING.sub(from, to), CODE.sub(from, to))
   # it must build and then fail an expectation, not fail to compile
+  check("mutant fails: #{desc}", !ok && out.include?('FAIL line'), out)
+end
+
+# Rounding between the table's entries. The program checks of libdyld keep the program's version as the last set it
+# reaches (rounded down); the other checks take the first entry at or after the set asked for (rounded up). With rising
+# columns both give the same answer, which met() states without either method.
+from = APIS.index('struct VIS_HIDDEN VersionSPIDispatcher {') or abort 'VersionSPIDispatcher not found'
+to = APIS.index('uint32_t dyld_get_program_min_os_version()', from) or abort 'end of the program checks not found'
+PROGRAM = APIS[from...to]
+
+ROUNDING = <<~'CPP'
+  }
+  using namespace dyld3;
+  static bool met(uint32_t VersionSetEntry::*column, uint32_t version, uint32_t set)
+  {
+      for (const auto& e : sVersionMap)
+          if (e.set >= set) return version >= e.*column;
+      return false;
+  }
+  #define EXPECT(cond) do { if ( !(cond) ) { printf("FAIL line %d: %s (platform %u, sdk %#x, minos %#x, asked %#x)\n", \
+      __LINE__, #cond, sActive, sImageSdk, sImageMinOS, asked); return 1; } } while (0)
+  int main()
+  {
+      const struct { dyld_platform_t platform, base; uint32_t VersionSetEntry::*column; } programs[] = {
+          { PLATFORM_MACOS, PLATFORM_MACOS, &VersionSetEntry::macos }, { PLATFORM_IOS, PLATFORM_IOS, &VersionSetEntry::ios },
+          { PLATFORM_MACCATALYST, PLATFORM_IOS, &VersionSetEntry::ios }, { PLATFORM_TVOS, PLATFORM_TVOS, &VersionSetEntry::tvos } };
+      uint32_t asked = 0;
+      for (const auto& program : programs) {
+          const auto column = program.column;
+          sActive = sImagePlatform = program.platform;
+          const dyld_platform_t base = program.base;
+          std::vector<uint32_t> versions, sets;
+          uint32_t lastVersion = 0, lastSet = 0;
+          for (const auto& e : sVersionMap) {
+              for (int d = -1; d <= 1; ++d) {
+                  if (e.*column) versions.push_back(e.*column + d);
+                  sets.push_back(e.set + d);
+              }
+              lastVersion = e.*column; lastSet = e.set;
+          }
+          versions.push_back(lastVersion + 0x10000);
+          sets.push_back(lastSet + 0x10000);
+          for (size_t i = 0; i < versions.size(); ++i) {
+              const uint32_t sdk = versions[i], minos = versions[(i + versions.size() / 2) % versions.size()];
+              sImageSdk = sdk; sImageMinOS = minos;
+              // the program checks cache the program's versions: read them again
+              if (i == 0) {
+                  // the first call of either program check reads them itself
+                  VersionSPIDispatcher::dyld_program_sdk_at_least_active = &VersionSPIDispatcher::dyld_program_sdk_at_least_slow;
+                  EXPECT(dyld_program_sdk_at_least((dyld_build_version_t){base, sdk}));
+                  VersionSPIDispatcher::dyld_program_minos_at_least_active = &VersionSPIDispatcher::dyld_program_minos_at_least_slow;
+                  EXPECT(dyld_program_minos_at_least((dyld_build_version_t){base, minos}));
+              }
+              VersionSPIDispatcher::setupFastPath();
+              const uint64_t sdkToken = dyld_get_program_sdk_version_token();
+              const uint64_t minosToken = dyld_get_program_minos_version_token();
+              for (uint32_t q : sets) {
+                  asked = q;
+                  const dyld_build_version_t set = { 0xffffffff, q };
+                  EXPECT(dyld_program_sdk_at_least(set) == met(column, sdk, q));
+                  EXPECT(dyld_program_minos_at_least(set) == met(column, minos, q));
+                  EXPECT(dyld_sdk_at_least(&sMain, set) == met(column, sdk, q));
+                  EXPECT(dyld_minos_at_least(&sMain, set) == met(column, minos, q));
+                  EXPECT(dyld_version_token_at_least(sdkToken, set) == met(column, sdk, q));
+                  EXPECT(dyld_version_token_at_least(minosToken, set) == met(column, minos, q));
+              }
+              // a version number of the platform is compared as it is, inside and above the table
+              for (int d = 0; d <= 1; ++d) {
+                  const dyld_build_version_t wantSdk = { base, sdk + d }, wantMinos = { base, minos + d };
+                  asked = sdk + d;
+                  EXPECT(dyld_program_sdk_at_least(wantSdk) == !d);
+                  EXPECT(dyld_program_sdk_at_least((dyld_build_version_t){program.platform, sdk + d}) == !d);
+                  EXPECT(dyld_sdk_at_least(&sMain, wantSdk) == !d);
+                  EXPECT(dyld_version_token_at_least(sdkToken, wantSdk) == !d);
+                  asked = minos + d;
+                  EXPECT(dyld_program_minos_at_least(wantMinos) == !d);
+                  EXPECT(dyld_program_minos_at_least((dyld_build_version_t){program.platform, minos + d}) == !d);
+                  EXPECT(dyld_minos_at_least(&sMain, wantMinos) == !d);
+                  EXPECT(dyld_version_token_at_least(minosToken, wantMinos) == !d);
+              }
+          }
+      }
+      return 0;
+  }
+CPP
+
+# setupFastPath and the dispatch pointers are private; the driver uses them for each program version
+ROUNDED = CODE + "\n" + PROGRAM.sub('private:', '')
+ok, out = run(MAPPING, ROUNDED, ROUNDING)
+check('sets are rounded as described with the stand-in table', ok, out)
+
+table = ARGV.fetch(1, File.join(ROOT, '../AvailabilityVersions/gen/usr/local/include/dyld/VersionMap.h'))
+if ARGV.size > 1 || File.exist?(table)
+  real = PRELUDE.sub(/^ *\/\/TABLE\n.*\/\/END TABLE\n/m) { "#include \"#{File.realpath(table)}\"\n" }
+  ok, out = run(MAPPING, ROUNDED, ROUNDING, real)
+  check("sets are rounded as described with #{table}", ok, out)
+else
+  puts "SKIP the real table: no #{table} (pass VersionMap.h as the second argument)"
+end
+
+ROUNDING_MUTANTS = {
+  'the program version is rounded up' => ['if (newVersionSetVersion > version) { break; }',
+                                          'if (newVersionSetVersion > version) { candidateVersionEquivalent = i.set; break; }'],
+  'an entry equal to the program version is not reached' => ['if (newVersionSetVersion > version)', 'if (newVersionSetVersion >= version)'],
+  'a program above the table meets later sets' => ['return candidateVersionEquivalent;',
+                                                   'return version > newVersionSetVersion ? 0xffffffff : candidateVersionEquivalent;'],
+  'a program check needs more than the set' => ['return (currentVersion >= version.version);', 'return (currentVersion > version.version);'],
+  'a version check needs more than the set' => ['sdk_version >= version.version', 'sdk_version > version.version'],
+  'the set asked for is rounded down' => ["if (i == sVersionMap.end()) return { .platform = 0, .version = 0xffffffff };",
+                                          'if (i != std::begin(sVersionMap) && (i == std::end(sVersionMap) || i->set != version.version)) --i;'],
+  'a set above the table is the last entry' => ["if (i == sVersionMap.end()) return { .platform = 0, .version = 0xffffffff };",
+                                                'if (i == std::end(sVersionMap)) --i;'],
+  'a version number is clamped to the table' => ['currentVersion = sdkFastPathData.version;',
+                                                 'currentVersion = std::min(sdkFastPathData.version, (std::end(sVersionMap) - 1)->macos);'],
+  'the program checks read macOS for iOS' => ['newVersionSetVersion = i.ios;', 'newVersionSetVersion = i.macos;'],
+  'the other checks read macOS for iOS' => ['.version = i->ios', '.version = i->macos'],
+  'the program checks read watchOS for tvOS' => ['newVersionSetVersion = i.tvos;', 'newVersionSetVersion = i.watchos;'],
+  'the other checks read watchOS for tvOS' => ['.version = i->tvos', '.version = i->watchos'],
+  'a Mac Catalyst number is not the program check\'s platform' => ['== sdkFastPathData.activePlatform', '== sdkFastPathData.platform'],
+  'the first program SDK check answers no' => ['return dyld_program_sdk_at_least_fast(version);', 'return false;'],
+  'the first program minimum check reads the SDK' => ['return dyld_program_minos_at_least_fast(version);',
+                                                      'return dyld_program_sdk_at_least_fast(version);'],
+  'the program minimum is read from the SDK' => ['findVersionSetEquuivalent(min_version)', 'findVersionSetEquuivalent(sdk_version)'],
+}.freeze
+ROUNDING_MUTANTS.each do |desc, (from, to)|
+  abort "mutant '#{desc}' matches nothing" unless (MAPPING + ROUNDED).include?(from)
+  ok, out = run(MAPPING.gsub(from, to), ROUNDED.gsub(from, to), ROUNDING)
   check("mutant fails: #{desc}", !ok && out.include?('FAIL line'), out)
 end
 
