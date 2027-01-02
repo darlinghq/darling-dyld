@@ -1,5 +1,5 @@
 # The dyld4 data SPIs the shared cache's libobjc imports (_dyld_for_objc_header_opt_ro/rw, _dyld_objc_class_count,
-# _dyld_lookup_section_info): the class-count row in dyldAPIs.cpp's lookup table, the declarations, the definitions, and
+# _dyld_lookup_section_info) and the Swift prespecialized data SPI (answers NULL): the class-count row in dyldAPIs.cpp's lookup table, the declarations, the definitions, and
 # the behaviour of the real function bodies against a synthetic objc_opt_t, with mutants that must fail. The section
 # lookup itself is main's _dyld_lookup_section_info, replayed against hand-built mach headers by
 # tests/dyld-section-info.rb.
@@ -89,6 +89,61 @@ check('dyldAPIs.cpp includes the shared section helper', APIS.match?(/^#include 
 check('dyldAPIs.cpp defines _dyld_objc_class_count', APIS.match?(/^uint32_t _dyld_objc_class_count\(\)/))
 check('dyldAPIs.cpp defines _dyld_lookup_section_info', APIS.match?(/^struct _dyld_section_info_result _dyld_lookup_section_info\(/))
 
+# --- the Swift prespecialized data SPI the cache's libswiftCore calls during Foundation init -----------------
+# dyld4 answers nullptr when the cache has no prespecialization data, and Darling's loader never has any.
+check('dyld_priv.h declares _dyld_get_swift_prespecialized_data once',
+      DYLDPRIV.scan(/^extern const void\* _dyld_get_swift_prespecialized_data\(void\);/).size == 1)
+SWIFT_SIG = 'const void* _dyld_get_swift_prespecialized_data(void)'
+check('libsystem defines _dyld_get_swift_prespecialized_data once', WRAPPERS.scan(/^#{Regexp.escape(SWIFT_SIG)}\n\{/).size == 1)
+swift_from = WRAPPERS.index("#{SWIFT_SIG}\n{") or abort 'libsystem _dyld_get_swift_prespecialized_data not found'
+SWIFT_FUNCTION = WRAPPERS[swift_from..(WRAPPERS.index("\n}\n", swift_from) + 2)]
+SWIFT_SOURCE = <<~'CPP' + SWIFT_FUNCTION + <<~'CPP2'
+  #include <stdio.h>
+  #include <stddef.h>
+  bool gUseDyld3 = false;
+CPP
+  int main()
+  {
+    int failures = 0;
+    for ( int dyld3 = 0; dyld3 < 2; ++dyld3 ) {
+      gUseDyld3 = dyld3 != 0;
+      if ( _dyld_get_swift_prespecialized_data() != nullptr ) {
+        printf("FAIL non-NULL answer with gUseDyld3=%d\n", dyld3);
+        ++failures;
+      }
+    }
+    if ( failures == 0 )
+      printf("ok NULL in the dyld2 and the dyld3 path\n");
+    return failures != 0;
+  }
+CPP2
+
+# The exported symbol, as the object file of an arm64 Mach-O translation unit has it: the header's prototype in C linkage
+# followed by the definition, so a hidden visibility on either, or a lost C linkage, shows. Swift guards its use of the
+# SPI with the define that upstream dyld_priv.h puts next to the prototype.
+check('dyld_priv.h defines DYLD_GET_SWIFT_PRESPECIALIZED_DATA_DEFINED next to the prototype',
+      DYLDPRIV.include?("extern const void* _dyld_get_swift_prespecialized_data(void);\n#define DYLD_GET_SWIFT_PRESPECIALIZED_DATA_DEFINED 1\n"))
+SWIFT_PROTOTYPE = DYLDPRIV[/^extern const void\* _dyld_get_swift_prespecialized_data\(void\);$/] or abort 'swift prototype not found'
+SWIFT_SYMBOL = '__dyld_get_swift_prespecialized_data'
+
+def build_swift_source(dir, source)
+  exe = "#{dir}/swift_spi"
+  File.write("#{dir}/swift_spi.cpp", source)
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-O1', '-Wall', '-Werror', '-o', exe, "#{dir}/swift_spi.cpp")
+  return [false, "build failed:\n#{out}"] unless status.success?
+  out, status = Open3.capture2e(exe)
+  [status.success?, out]
+end
+
+def swift_symbol_listing(dir, prototype, function)
+  File.write("#{dir}/swift_symbol.cpp", "#include <stddef.h>\nextern \"C\" {\n#{prototype}\n}\n#{function}")
+  out, status = Open3.capture2e('clang++', '-std=c++17', '-target', 'aarch64-apple-darwin20', '-c', "#{dir}/swift_symbol.cpp", '-o', "#{dir}/swift_symbol.o")
+  return [false, "build failed:\n#{out}"] unless status.success?
+  out, status = Open3.capture2e('llvm-nm', '-m', "#{dir}/swift_symbol.o")
+  return [false, "llvm-nm failed:\n#{out}"] unless status.success?
+  [out.lines.any? { |l| l =~ /\(__TEXT,__text\) external #{SWIFT_SYMBOL}$/ }, out]
+end
+
 # --- behaviour: the real function bodies against a synthetic objc_opt_t ----------------------------
 # The bodies are cut out of dyld3/APIs.cpp (libdyld) and src/dyldAPIsInLibSystem.cpp and compiled against
 # stubs for the loader state they read.
@@ -115,6 +170,16 @@ BEHAVIOUR_DRIVER = <<~'CPP'
   struct AllImagesStub { const objc_opt::objc_opt_t* dyldCacheObjCOpt() const { return gCurrentOpt; } } gAllImages;
   static const objc_opt::objc_opt_t* gObjCOpt = nullptr;
   static bool gUseDyld3 = false;
+  #define DYLD_NO_LOCK_THIS_BLOCK
+  #define __ptrauth_dyld_function_ptr
+  // The loader's answer for the class count: what the dyld2 branch of libSystem must report, whatever its own table says.
+  static uint32_t gLoaderCount = 0;
+  static uint32_t loaderCount() { return gLoaderCount; }
+  static void dyld_func_lookup_and_resign(const char* name, uint32_t (**address)(void))
+  {
+    if ( strcmp(name, "__dyld_objc_class_count") != 0 ) abort();
+    *address = loaderCount;
+  }
   namespace dyld3 {
   @@D3@@
   }
@@ -162,17 +227,21 @@ BEHAVIOUR_DRIVER = <<~'CPP'
     CHECK(_dyld_for_objc_header_opt_ro() == buf + 0x100);
     CHECK(_dyld_for_objc_header_opt_rw() == buf + 0x200);
     CHECK(_dyld_objc_class_count() == 10);
-    // ... and reads its own copy of the table under dyld2
+    // ... and under dyld2 reads its own copy of the table for the header_opt SPIs, while the class count
+    // is the loader's answer, which is 0 for a libobjc that is not the cache's whatever the copy holds
     gUseDyld3 = false;
     gCurrentOpt = nullptr;
     gObjCOpt = opt;
     CHECK(_dyld_for_objc_header_opt_ro() == buf + 0x100);
     CHECK(_dyld_for_objc_header_opt_rw() == buf + 0x200);
-    CHECK(_dyld_objc_class_count() == 10);
+    gLoaderCount = 0;
+    CHECK(_dyld_objc_class_count() == 0);
+    gLoaderCount = 77;
+    CHECK(_dyld_objc_class_count() == 77);
     gObjCOpt = nullptr;
     CHECK(_dyld_for_objc_header_opt_ro() == nullptr);
     CHECK(_dyld_for_objc_header_opt_rw() == nullptr);
-    CHECK(_dyld_objc_class_count() == 0);
+    CHECK(_dyld_objc_class_count() == 77);
     if ( failures != 0 )
       return 1;
     printf("all objc data SPI cases pass\n");
@@ -195,7 +264,8 @@ Dir.mktmpdir('dyld-objc-data-apis-') do |dir|
   next unless ok
   # Each mutant must fail the same driver.
   mutants = [
-    ['libSystem _dyld_objc_class_count returns 0', :sys, '_dyld_objc_class_count(void)', /return \(classes != nullptr\) \? classes->classCount\(\) : 0;/, 'return 0;'],
+    ['libSystem _dyld_objc_class_count answers from its own table', :sys, '_dyld_objc_class_count(void)', /return p\(\);/, 'return (gObjCOpt != nullptr) ? gObjCOpt->classOpt()->classCount() : 0;'],
+    ['libSystem _dyld_objc_class_count asks the wrong loader row', :sys, '_dyld_objc_class_count(void)', /"__dyld_objc_class_count"/, '"__dyld_objc_class_countx"'],
     ['libdyld _dyld_for_objc_header_opt_rw returns null', :d3, '_dyld_for_objc_header_opt_rw()', /return \(opt != nullptr\) \? opt->headeropt_rw\(\) : nullptr;/, 'return nullptr;'],
     ['libdyld _dyld_for_objc_header_opt_ro returns null', :d3, '_dyld_for_objc_header_opt_ro()', /return \(opt != nullptr\) \? opt->headeropt_ro\(\) : nullptr;/, 'return nullptr;'],
   ]
@@ -206,6 +276,29 @@ Dir.mktmpdir('dyld-objc-data-apis-') do |dir|
     abort "mutant text not found: #{name}" if mutated == fns
     ok, out = which == :sys ? run_behaviour(dir, D3_FNS, mutated) : run_behaviour(dir, mutated, SYS_FNS)
     abort "mutant does not compile: #{name}\n#{out}" if out.start_with?('build failed')
+    check("mutant killed: #{name}", !ok)
+  end
+
+  ok, out = build_swift_source(dir, SWIFT_SOURCE)
+  check('the Swift prespecialized data SPI answers NULL', ok, out)
+  ok, out = swift_symbol_listing(dir, SWIFT_PROTOTYPE, SWIFT_FUNCTION)
+  check('the Swift prespecialized data SPI is an external, defined symbol with C linkage', ok, out)
+  [
+    ['the Swift prespecialized data SPI answers NULL', 'return NULL;', 'return (const void*)0x1;'],
+    ['the dyld3 path of the Swift SPI answers NULL', 'return NULL;', 'return gUseDyld3 ? (const void*)0x1 : NULL;'],
+  ].each do |name, from, to|
+    abort "mutant text not found: #{name}" unless SWIFT_SOURCE.include?(from)
+    ok, out = build_swift_source(dir, SWIFT_SOURCE.sub(from, to))
+    abort "mutant does not compile: #{name}\n#{out}" if out.start_with?('build failed')
+    check("mutant killed: #{name}", !ok)
+  end
+  [
+    ['a hidden prototype hides the Swift SPI', SWIFT_PROTOTYPE.sub('extern ', 'extern __attribute__((visibility("hidden"))) '), SWIFT_FUNCTION],
+    ['a hidden definition hides the Swift SPI', SWIFT_PROTOTYPE, SWIFT_FUNCTION.sub('const void*', '__attribute__((visibility("hidden"))) const void*')],
+    ['the Swift SPI needs its C linkage', '', SWIFT_FUNCTION],
+  ].each do |name, prototype, function|
+    ok, out = swift_symbol_listing(dir, prototype, function)
+    abort "mutant does not compile: #{name}\n#{out}" if out.start_with?('build failed') || out.start_with?('llvm-nm failed')
     check("mutant killed: #{name}", !ok)
   end
 end
