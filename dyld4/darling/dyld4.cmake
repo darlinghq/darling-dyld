@@ -5,9 +5,6 @@
 if (BUILD_TARGET_32BIT OR DARLING_PPC)
 	message(FATAL_ERROR "DARLING_DYLD4 needs a build without i386 and ppc (-DTARGET_i386=OFF, DARLING_PPC=OFF)")
 endif ()
-if (TARGET_ARM64)
-	message(FATAL_ERROR "DARLING_DYLD4 does not build for arm64 yet: libSystem's __dyld_get_tsd_base needs a replacement first")
-endif ()
 
 set(DYLD4 ${CMAKE_CURRENT_SOURCE_DIR}/dyld4)
 
