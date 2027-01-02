@@ -136,6 +136,8 @@ namespace dyld {
 #ifdef DARLING
 	// whether Darling's SealImages setting applies to this process
 	bool						darlingSealImages();
+	// whether nothing is gained by registering an image's code signature
+	bool						darlingSkipsCodeSignatures();
 #endif
 
 #if SUPPORT_ACCELERATE_TABLES

@@ -217,6 +217,9 @@ extern bool gEnableSharedCacheDataConst;
 #ifdef DARLING
 #include <darling/emulation/common/dc_image_snapshot.h>
 #include <darling/emulation/linux_premigration/ext/for-sysconfig.h>
+extern "C" {
+#include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
+}
 
 // What Darling's code signing configuration (held by darlingserver, see
 // `dserver_system_config_t`) asks of this process. It is worked out once,
@@ -227,6 +230,8 @@ static struct {
 	bool snapshotImages;
 	// make the read-only segments of images immutable
 	bool sealImages;
+	// the configuration turns code signing off and seals nothing
+	bool signingOff;
 } sDarlingCodeSigning;
 
 // Whether the process's entitlements set `key` to true. The entitlements
@@ -319,6 +324,9 @@ int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
 	if ( __darling_get_system_config(&config) != 0 )
 		return 0;
 
+	// not merely "not enforce": under "warn" signatures are still verified
+	sDarlingCodeSigning.signingOff = (config.code_signing_policy == dserver_code_signing_policy_off) && !config.seal_images;
+
 	const bool enforce = (config.code_signing_policy == dserver_code_signing_policy_enforce);
 	if ( !enforce && !config.seal_images )
 		return 0;
@@ -354,6 +362,13 @@ namespace dyld {
 	bool darlingSealImages()
 	{
 		return sDarlingCodeSigning.sealImages;
+	}
+
+	bool darlingSkipsCodeSignatures()
+	{
+		// The fcntl refuses by the policy the process was exec'd with, which may predate the
+		// configuration. F_CHECK_LV asks for it too, and the answer is cached.
+		return sDarlingCodeSigning.signingOff && (cs_own_policy() == dserver_code_signing_policy_off);
 	}
 }
 #endif // DARLING
